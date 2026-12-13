@@ -87,6 +87,9 @@ def test_all_device_kernel_sources_inline_self_contained(monkeypatch):
     for kname in ("fast_rmsnorm_reader.cpp", "fast_rmsnorm_compute.cpp", "fast_rmsnorm_writer.cpp"):
         txt = aux._wave4_src(kname)
         assert '#include "dense_ops.h"' not in txt and len(txt) > 200
+    assert "TensorAccessorArgs<5>()" in aux._wave4_src("fast_rmsnorm_reader.cpp")
+    assert "TensorAccessorArgs<1>()" in aux._wave4_src("fast_rmsnorm_writer.cpp")
+    assert "TensorAccessorArgs<8>()" not in aux._wave4_src("fast_rmsnorm_writer.cpp")
 
     for kname, role in (
         ("bh_reduce_add_rmsnorm_compute.cpp", None),

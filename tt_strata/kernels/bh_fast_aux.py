@@ -301,9 +301,10 @@ def mhc_rms_flat(hyper_4xh, eps: float, *, hc: int = 4, cores: int = 32, memory_
             _cb(crs, 6, ttnn.float32, FP32_TILE, 1),
             _cb(crs, 7, ttnn.float32, FP32_TILE, 1),
             _cb(crs, 16, ttnn.bfloat16, BF_TILE, max_own),
+            _cb(crs, 17, ttnn.bfloat16, BF_TILE, max_own),
         ]
         ct_r = [int(kt_h), int(hc), int(np_tiles)] + list(ttnn.TensorAccessorArgs(hyper_4xh).get_compile_time_args())
-        ct_w = list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
+        ct_w = [0] + list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
         ct_c = [int(np_tiles), 0, 0, 0, 0]  # NP, HAS_W=0, HAS_RES=0, HAS_SCALAR=0, OUT_FP32=0
 
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
