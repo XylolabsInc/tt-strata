@@ -7,9 +7,7 @@
 
 # tt-strata
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![ttnn](https://img.shields.io/badge/ttnn-0.83.0-5B2C83)](https://github.com/tenstorrent/tt-metal/releases/tag/v0.83.0)
-[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-models-FFD21E)](https://huggingface.co/Xylolabs)
+[License](LICENSE) · [ttnn 0.83.0](https://github.com/tenstorrent/tt-metal/releases/tag/v0.83.0) · [Hugging Face](https://huggingface.co/Xylolabs)
 
 </div>
 
@@ -36,7 +34,7 @@ of the top-5 token IDs in rank order across the 248,320-token vocabulary with lo
 
 | Subpackage | Contents |
 |---|---|
-| `tt_strata/format/` | `.strata` v1.2 superblock codecs (`S1.5`, `S2_K`, `S3_K`, `S4_K`, `S5_K`, `S6_K`, `S2_E8P`, `S8_K`), 256x8 E8P lattice codebook, FWHT-128 rotation, Full-Hessian Block-OBS with alternating scale refinement, 16 KiB-aligned container writer and SHA-256 reader (`strata_core.py`), plus Tensix tile packing and CPU reference MoE (`tensix_format.py`) |
+| `tt_strata/format/` | `.strata` v1.2 superblock codecs (`S1.5`, `S2_K`, `S3_K`, `S4_K`, `S5_K`, `S6_K`, `S2_E8P`, `S8_K`), 256x8 E8P lattice codebook, FWHT-128 rotation, Hessian-guided quantization with alternating scale refinement, 16 KiB-aligned container writer and SHA-256 reader (`strata_core.py`), plus Tensix tile packing and CPU reference MoE (`tensix_format.py`) |
 | `tt_strata/quant/` | Generic Tensix DRAM-budget Lagrangian MCKP codec planner (`mckp_plan.py`), single-GPU and sharded multi-GPU `.strata` v1.2 builders (`build_strata.py`, `shard_strata.py`), tokenizer / vision / PLE GGUF sidecar packer (`pack_sidecars.py`), and teacher-forced KL evaluator (`eval_strata.py`) |
 | `tt_strata/kernels/` | Self-contained zero-semaphore Blackhole device kernels (`cpp/*.cpp`) and Python launchers: mixed-precision Strata MoE decode and batched prefill (`strata_moe.py`, `strata_moe_prefill.py`), hardware-FPU 1-pass and 2-pass KDA recurrence (`bh_kda_fast.py`), 4-stream Sinkhorn-Knopp mHC (`bh_sinkhorn_mhc.py`), dual-NOC reduce-add-RMSNorm, MLA prep/pack, clamped SwiGLU, gated add, shard argmax, GDN gates (`bh_fast_aux.py`), group-limited sigmoid routing (`bh_group_router.py`), and 160-dim PLE gather (`ple_gather_160.py`) |
 | `tt_strata/runners/` | 4-chip `TP4+EP4`, `TP2+PP2`, and `PP4` runners for `Qwen/Qwen3.8-Flash-Next` (`qwen38_runner.py`), `inclusionAI/Ling-3.2-air` (`ling32_runner.py`), and `zai-org/GLM-5.3-Flash` (`glm53_runner.py`), shared Megatron TP4+EP4 mesh ops (`bh_tp4_ops.py`), KDA/MLA/mHC blocks (`bh_kda_mla.py`), and configurable paths (`paths.py`) |
