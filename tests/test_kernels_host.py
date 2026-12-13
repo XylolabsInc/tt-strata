@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Host tests for tt_strata.format.tensix_format and self-contained tt_strata.kernels."""
+
+import importlib
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import numpy as np
+import torch
+
+from tt_strata.format import tensix_format as sf
+from tt_strata.kernels import ple_gather_160 as ple160
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_tensix_format_fwht_codecs_and_ref_moe():
+    h = sf.get_h128(dtype=torch.float32)
+    assert h.shape == (128, 128)
+    assert torch.allclose(h @ h.T, torch.eye(128), atol=1e-5)
+
+    x = torch.randn(3, 256)
+    assert torch.allclose(sf.fwht128(sf.fwht128(x)), x, atol=1e-5)
+
+    w = torch.randn(64, 128)
+    for codec in (sf.CODEC_S15, sf.CODEC_S2K, sf.CODEC_S3K):
+        codes, scales = sf.quantize_to_strata_codes(w, codec)
+        dq = sf.dequantize_strata_codes(codes, scales, codec)
+        assert dq.shape == w.shape and torch.isfinite(dq).all()
+        assert torch.corrcoef(torch.stack([w.flatten(), dq.flatten()]))[0, 1] > 0.7
+
+    scales = torch.ones((64, 4), dtype=torch.bfloat16)
+    assert sf.pack_scales_compact_bank(scales).dtype == torch.uint8
+    w_s3, h_s3 = sf.pack_strata_bank_codes(torch.zeros((128, 64), dtype=torch.int8), sf.CODEC_S3K)
+    assert w_s3.dtype == torch.uint8 and h_s3 is not None and h_s3.dtype == torch.uint8
+    assert sf.pack_bfp2c_tiles(torch.ones((32, 32), dtype=torch.int8)).numel() == 256
+
+    torch.manual_seed(0)
+    H, I, E, k = 128, 128, 4, 2
+    y, xr, hr = sf.strata_moe_layer_ref(
+        torch.randn(1, H),
+        torch.randn(E, 2 * I, H) * 0.05,
+        torch.randn(E, H, I) * 0.05,
+        torch.ones((E, I), dtype=torch.bfloat16),
+        torch.tensor([0, 2], dtype=torch.long),
+        torch.tensor([0.6, 0.4], dtype=torch.float32),
+    )
+    assert y.shape == (1, H) and xr.shape == (1, H) and hr.shape == (k, I) and torch.isfinite(y).all()
+
+
+def test_ple_gather_160_host_packers():
+    codes4 = np.arange(35 * 80, dtype=np.uint8).reshape(35, 80)
+    scales = np.ones((35, 5), dtype=np.uint16) * 0x3F80
+    assert ple160.pack_ple_pages_160(codes4, scales, is_int4=True).shape == (2, ple160.PAGE_WORDS_INT4)
+
+    codes2 = np.arange(35 * 40, dtype=np.uint8).reshape(35, 40)
+    assert ple160.pack_ple_pages_160(codes2, scales, is_int4=False).shape == (2, ple160.PAGE_WORDS_INT2)
+
+    meta = ple160.pack_meta_host([1, 2, 3], list(range(16)), list(range(100, 116)))
+    assert meta.shape == (1, 80) and meta.dtype == torch.int32
+
+
+def test_all_device_kernel_sources_inline_self_contained(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ttnn", MagicMock(name="ttnn"))
+    for name in list(sys.modules):
+        if name.startswith("tt_strata.kernels."):
+            monkeypatch.delitem(sys.modules, name)
+
+    sm = importlib.import_module("tt_strata.kernels.strata_moe")
+    smp = importlib.import_module("tt_strata.kernels.strata_moe_prefill")
+    aux = importlib.import_module("tt_strata.kernels.bh_fast_aux")
+    kf = importlib.import_module("tt_strata.kernels.bh_kda_fast")
+    smhc = importlib.import_module("tt_strata.kernels.bh_sinkhorn_mhc")
+    gr = importlib.import_module("tt_strata.kernels.bh_group_router")
+    p160 = importlib.import_module("tt_strata.kernels.ple_gather_160")
+
+    for txt in (
+        sm._source("strata_moe_gu.cpp", "STRATA_GU_READER"),
+        sm._source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"),
+        smp._source("strata_moe_gu_bfp4_batch.cpp", "STRATA_BGU_READER"),
+        smhc._col_source("MHC_COL_READER"),
+    ):
+        assert '#include "strata_compat.h"' not in txt and len(txt) > 500
+
+    for kname in ("fast_rmsnorm_reader.cpp", "fast_rmsnorm_compute.cpp", "fast_rmsnorm_writer.cpp"):
+        txt = aux._wave4_src(kname)
+        assert '#include "dense_ops.h"' not in txt and len(txt) > 200
+
+    for kname, role in (
+        ("bh_reduce_add_rmsnorm_compute.cpp", None),
+        ("bh_rar_v2_compute.cpp", None),
+        ("bh_mla_prep_pack.cpp", "STRATA_MLA_QROPE_COMPUTE"),
+        ("bh_mla_prep_pack.cpp", "STRATA_MLA_KV_COMPUTE"),
+    ):
+        txt = aux._src_dense(kname, role)
+        assert '#include "dense_ops.h"' not in txt
+        if role:
+            assert f"#define {role} 1" in txt
+
+    for kname in (
+        "bh_softmax_topk.cpp",
+        "bh_gdn_gates.cpp",
+        "bh_gdn_gates_sfpu_reader.cpp",
+        "bh_gdn_gates_sfpu_compute.cpp",
+        "bh_gdn_gates_sfpu_writer.cpp",
+        "bh_kda_fscale_concat.cpp",
+        "bh_mhc_rms_flat_reader.cpp",
+        "bh_mhc_proj_partial_reader.cpp",
+        "bh_mhc_proj_partial_compute.cpp",
+        "bh_mhc_proj_partial_writer.cpp",
+        "bh_sinkhorn_reduce_4x4.cpp",
+        "bh_sinkhorn_fpu_reader.cpp",
+        "bh_sinkhorn_fpu_compute.cpp",
+        "bh_sinkhorn_fpu_writer.cpp",
+        "bh_mhc_mix_reader.cpp",
+        "bh_mhc_mix_compute.cpp",
+        "bh_mhc_mix_writer.cpp",
+        "bh_clamped_swiglu_reader.cpp",
+        "bh_clamped_swiglu_compute.cpp",
+        "bh_clamped_swiglu_writer.cpp",
+        "bh_gated_add.cpp",
+        "bh_local_max16.cpp",
+        "bh_reduce_add_rmsnorm_reader.cpp",
+        "bh_reduce_add_rmsnorm_writer.cpp",
+        "bh_rar_v2_reader.cpp",
+        "bh_rar_v2_writer.cpp",
+    ):
+        assert len(aux._src(kname)) > 100
+
+    for kname in (
+        "bh_kda_step_reader.cpp",
+        "bh_kda_step_compute.cpp",
+        "bh_kda_step_writer.cpp",
+        "bh_kda_gnorm_reader.cpp",
+        "bh_kda_gnorm_compute.cpp",
+        "bh_kda_gnorm_writer.cpp",
+        "bh_kda_1pass_reader.cpp",
+        "bh_kda_1pass_compute.cpp",
+        "bh_kda_1pass_writer.cpp",
+    ):
+        assert len(kf._src(kname)) > 100
+
+    assert len(gr._KERNEL_SRC) > 100
+    for role in ("GRL_READER", "GRL_COMPUTE", "GRL_WRITER"):
+        assert f"#define {role} 1" in gr._grl_src(role)
+    assert len(p160._source()) > 100
+
+    # Ensure no kernel module uses .resolve().parent / (breaks symlinked installs/caches)
+    for py in (ROOT / "tt_strata/kernels").glob("*.py"):
+        assert ".resolve().parent" not in py.read_text(), py.name

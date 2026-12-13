@@ -1,0 +1,583 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""100% On-NPU Batched Expert-Grouped Strata BFP4_R MoE Prefill for Blackhole (EP1 / EP2 / EP4).
+
+Reuses the EXACT SAME .bh_ep4/.bh_ep2/.bh_ep1 DRAM weight tensors as decode (zero extra DRAM weights!).
+Eliminates the 512x serial token loop during pp512 by:
+  1) 1-core BRISC local-expert bucketing (bh_moe_bucket.cpp) -> <=32 tokens/bucket
+  2) Batched FWHT-128 via 1 TT-NN matmul
+  3) 80-core batched 32-row BFP4_R gate_up + SwiGLU (strata_moe_gu_bfp4_batch.cpp)
+  4) Batched FWHT-128 on H_bkt via 1 TT-NN matmul
+  5) 80-core batched 32-row BFP4_R down_proj (strata_moe_dn_bfp4_batch.cpp)
+  6) 80-core direct TILE->TILE weighted FP32 scatter-add (bh_moe_scatter.cpp)
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import struct
+import sys
+import ttnn
+
+from tt_strata.kernels import strata_moe as sm
+
+KERNELS = Path(__file__).parent / "cpp"
+TILE = 32
+BF_TILE = 2048
+FP32_TILE = 4096
+U32_TILE = 4096
+BFP4_TB = 576
+BFP8_TB = 1088
+
+_SOURCES: dict[tuple[str, str], str] = {}
+_PROGRAMS: dict = {}
+
+
+def _source(filename: str, role_define: str | None = None) -> str:
+    key = (filename, role_define or "")
+    if key not in _SOURCES:
+        txt = (KERNELS / filename).read_text()
+        if '#include "strata_compat.h"' in txt:
+            compat = (KERNELS / "strata_compat.h").read_text()
+            txt = txt.replace('#include "strata_compat.h"', compat)
+        _SOURCES[key] = f"#define {role_define} 1\n{txt}" if role_define else txt
+    return _SOURCES[key]
+
+
+def _cb(cores, index: int, dtype, page_size: int, pages: int):
+    return ttnn.CBDescriptor(
+        total_size=page_size * pages,
+        core_ranges=cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_size)
+        ],
+    )
+
+
+def _fwht128_batched_tile(x_tile, h128, *, rows_pad: int, dim: int):
+    """Exact ZERO-transpose batched FWHT-128 over [1, 1, rows_pad, dim] TILE tensor -> [1, 1, rows_pad, dim] RM."""
+    n_blk = dim // 128
+    # Contiguous zero-copy reshape: [rows_pad, dim] == [rows_pad // 32, 32 * n_blk, 128]!
+    rm = ttnn.to_layout(x_tile, ttnn.ROW_MAJOR_LAYOUT)
+    r4 = ttnn.reshape(rm, (1, rows_pad // TILE, TILE * n_blk, 128))
+    t_in = ttnn.to_layout(r4, ttnn.TILE_LAYOUT); ttnn.deallocate(rm)
+    ck = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+    t_out = ttnn.matmul(t_in, h128, compute_kernel_config=ck); ttnn.deallocate(t_in)
+    rm_o = ttnn.to_layout(t_out, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(t_out)
+    return ttnn.reshape(rm_o, (1, 1, rows_pad, dim))
+
+
+def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: int):
+    """1-core BRISC on-NPU local expert bucketer -> (bkt_hdr, bkt_desc, bkt_w)."""
+    dev = ids_rm.device()
+    E, banks = int(P["E"]), int(P["banks"])
+    assert E <= 576 and T <= 512 and max_buckets <= 768
+    hdr = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, 32]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    desc = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, max_buckets, 64]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    bw = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, max_buckets, 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+
+    key = ("bh_moe_bucket", id(dev), E, k, banks, max_buckets, str(ids_rm.memory_config()), str(w_rm.memory_config()))
+    prog = _PROGRAMS.get(key)
+    rt = [
+        ids_rm.buffer_address(), w_rm.buffer_address(), P["gu_meta"].buffer_address(),
+        hdr.buffer_address(), desc.buffer_address(), bw.buffer_address(), int(T),
+    ]
+    if prog is None:
+        c0 = ttnn.CoreCoord(0, 0)
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c0, c0)])
+        cbs = [_cb(cores, 0, ttnn.uint32, 4096, 68)]
+        ct = [E, int(k), banks, int(max_buckets)]
+        for t in (ids_rm, w_rm, P["gu_meta"], hdr, desc, bw):
+            ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ra = ttnn.RuntimeArgs()
+        ra[0][0] = rt
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("bh_moe_bucket.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct,
+                    runtime_args=ra,
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        prog.kernels[0].runtime_args[0][0] = rt
+
+    ttnn.generic_op([ids_rm, w_rm, P["gu_meta"], hdr, desc, bw], prog)
+    return hdr, desc, bw
+
+
+def _gate_up_bfp4_batch(x_rot_rm, P: dict, hdr, desc, *, max_buckets: int, exp_cpb: int = 10, swiglu_limit: float | None = None):
+    dev = x_rot_rm.device()
+    H, I, banks = int(P["H"]), int(P["I"]), int(P["banks"])
+    kt, pairs = H // TILE, I // TILE
+    kw = 8
+    nc = 6
+    assert kt % kw == 0
+    lim_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
+
+    h_bkt = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, max_buckets * TILE, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    work = sm._place_cores(dev, banks, exp_cpb)
+    gu_ps = int(P.get("gu_ps", 1))
+    key = ("strata_bgu_bfp4", id(dev), H, I, banks, exp_cpb, max_buckets, lim_bits, gu_ps)
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+        x_row_bytes = kt * 64
+        scr_pages = (1024 + 32 * x_row_bytes + 4095) // 4096
+        w_step = kw * nc
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
+            _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_step),
+            _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
+            _cb(cores, 11, ttnn.uint32, 4096, scr_pages),
+            _cb(cores, 12, ttnn.uint32, 4096, 1),
+            _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w_step),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, 6),
+        ]
+        ct_r = [kt, kw, nc, exp_cpb, banks, pairs, gu_ps]
+        for t in (x_rot_rm, P["gu_meta"], hdr, desc):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = [exp_cpb, banks, pairs, gu_ps]
+        for t in (h_bkt, hdr, desc):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [kt, kw, lim_bits, gu_ps]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, b, j in work:
+            rd[c.x][c.y] = [x_rot_rm.buffer_address(), P["gu"].buffer_address(), P["gu_meta"].buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, j, b & 3]
+            wr[c.x][c.y] = [h_bkt.buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, j]
+            cp[c.x][c.y] = []
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu_bfp4_batch.cpp", "STRATA_BGU_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_r, runtime_args=rd, config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu_bfp4_batch.cpp", "STRATA_BGU_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_w, runtime_args=wr, config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu_bfp4_batch.cpp", "STRATA_BGU_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_c, runtime_args=cp,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=sm._moe_fidelity(), math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
+                    ),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+        for c, b, j in work:
+            rd[c.x][c.y] = [x_rot_rm.buffer_address(), P["gu"].buffer_address(), P["gu_meta"].buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, j, b & 3]
+            wr[c.x][c.y] = [h_bkt.buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, j]
+
+    ttnn.generic_op([x_rot_rm, P["gu"], P["gu_meta"], hdr, desc, h_bkt], prog)
+    return h_bkt
+
+
+def _down_bfp4_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
+    dev = h_rot_bkt.device()
+    H, I, banks, cpb = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["dn_cpb"])
+    it, ht = I // TILE, H // TILE
+    kw = 4
+    assert it % kw == 0
+    core_slices = P["core_slices"]
+    max_nc = max(s[2] for s in core_slices)
+    assert max_nc <= 4
+
+    y_bkt = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    work = sm._place_cores(dev, banks, cpb)
+    key = ("strata_bdn_bfp4", id(dev), H, I, banks, cpb, max_buckets)
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+        w_step = kw * max_nc
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
+            _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_step),
+            _cb(cores, 10, ttnn.bfloat16, BF_TILE, 2),
+            _cb(cores, 11, ttnn.uint32, 4096, 1),
+            _cb(cores, 12, ttnn.uint32, 4096, 1),
+            _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w_step),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, max(2 * max_nc, 4)),
+        ]
+        ct_r = [it, kw, max_nc, banks]
+        for t in (h_rot_bkt, P["dn_meta"], hdr, desc):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = [ht]
+        for t in (y_bkt, hdr):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [it, kw, max_nc]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for (c, b, _j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+            assert sb == b
+            rd[c.x][c.y] = [h_rot_bkt.buffer_address(), P["dn"].buffer_address(), P["dn_meta"].buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, coff, ncols, b & 3]
+            wr[c.x][c.y] = [y_bkt.buffer_address(), hdr.buffer_address(), gcol0, ncols]
+            cp[c.x][c.y] = []
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn_bfp4_batch.cpp", "STRATA_BDN_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_r, runtime_args=rd, config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn_bfp4_batch.cpp", "STRATA_BDN_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_w, runtime_args=wr, config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn_bfp4_batch.cpp", "STRATA_BDN_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_c, runtime_args=cp,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=sm._moe_fidelity(), math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
+                    ),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+        for (c, b, _j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+            rd[c.x][c.y] = [h_rot_bkt.buffer_address(), P["dn"].buffer_address(), P["dn_meta"].buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, coff, ncols, b & 3]
+            wr[c.x][c.y] = [y_bkt.buffer_address(), hdr.buffer_address(), gcol0, ncols]
+
+    ttnn.generic_op([h_rot_bkt, P["dn"], P["dn_meta"], hdr, desc, y_bkt], prog)
+    return y_bkt
+
+
+def _scatter_add_buckets(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int, max_buckets: int):
+    dev = y_bkt.device()
+    ht = H // TILE
+    y_out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, t_pad, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    g = dev.compute_with_storage_grid_size()
+    ncores = min(ht, g.x * g.y)
+    all_cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)][:ncores]
+    q, rem = divmod(ht, ncores)
+    spans = []
+    c0 = 0
+    for i, c in enumerate(all_cores):
+        cnt = q + (1 if i < rem else 0)
+        spans.append((c, c0, cnt))
+        c0 += cnt
+
+    key = ("bh_moe_scatter", id(dev), ht, max_buckets, t_pad)
+    prog = _PROGRAMS.get(key)
+    yb_a, h_a, d_a, bw_a, yo_a = y_bkt.buffer_address(), hdr.buffer_address(), desc.buffer_address(), bw.buffer_address(), y_out.buffer_address()
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in all_cores])
+        cbs = [_cb(cores, 0, ttnn.uint32, 4096, 64)]
+        ct = [ht, int(max_buckets)]
+        for t in (y_bkt, hdr, desc, bw, y_out):
+            ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ra = ttnn.RuntimeArgs()
+        for c, ct0, cnt in spans:
+            ra[c.x][c.y] = [yb_a, h_a, d_a, bw_a, yo_a, int(T), int(t_pad), ct0, cnt]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("bh_moe_scatter.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct, runtime_args=ra, config=ttnn.ReaderConfigDescriptor(),
+                )
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        ra = prog.kernels[0].runtime_args
+        for c, ct0, cnt in spans:
+            ra[c.x][c.y] = [yb_a, h_a, d_a, bw_a, yo_a, int(T), int(t_pad), ct0, cnt]
+
+    ttnn.generic_op([y_bkt, hdr, desc, bw, y_out], prog)
+    return y_out
+
+
+def moe_prefill_bfp4_ep(
+    x_tile,
+    P: dict,
+    ids_rm,
+    w_rm,
+    *,
+    T: int,
+    k: int,
+    h128=None,
+    gu_exp_cpb: int = 10,
+    swiglu_limit: float | None = None,
+    reduce: bool = True,
+):
+    """100% on-NPU batched expert-grouped BFP4_R Strata MoE prefill for T <= 512 tokens!
+
+    x_tile: [1, 1, t_pad, H] BF16 TILE_LAYOUT (replicated across chips)
+    ids_rm: [1, 1, T, 32] uint16 ROW_MAJOR_LAYOUT (replicated)
+    w_rm:   [1, 1, T, 32] bfloat16 ROW_MAJOR_LAYOUT (replicated)
+    Returns: [1, 1, t_pad, H] BF16 TILE_LAYOUT (reduced if reduce=True, or local partial if reduce=False).
+    """
+    dev = x_tile.device()
+    H, I = int(P["H"]), int(P["I"])
+    E_loc = int(P["E_loc"])
+    chips = int(P.get("chips", 1))
+    t_pad = int(x_tile.shape[-2])
+    if h128 is None:
+        h128 = sm.fwht128_matrix(dev)
+
+    # Worst-case local buckets (every local expert gets >=1 bucket + ceiling overflow):
+    max_buckets = min(768, E_loc + (T * k) // TILE + 8)
+    # Round max_buckets to multiple of 16 for tidy cache keys across varying T!
+    max_buckets = min(768, ((max_buckets + 15) // 16) * 16)
+
+    hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
+    x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
+    h_bkt = _gate_up_bfp4_batch(x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit)
+    ttnn.deallocate(x_rot_rm)
+
+    h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I)
+    ttnn.deallocate(h_bkt)
+    h_rot_bkt = ttnn.to_layout(h_rot_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(h_rot_rm)
+
+    y_bkt = _down_bfp4_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
+    ttnn.deallocate(h_rot_bkt)
+
+    y_loc = _scatter_add_buckets(y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets)
+    ttnn.deallocate(y_bkt); ttnn.deallocate(hdr); ttnn.deallocate(desc); ttnn.deallocate(bw)
+
+    if not reduce or chips <= 1:
+        return y_loc
+    return sm.reduce_sum_mesh(y_loc, chips)
+
+
+def _gate_up_mckp_batch(x_rot_rm, P: dict, hdr, desc, *, max_buckets: int, exp_cpb: int = 3, swiglu_limit: float | None = None):
+    dev = x_rot_rm.device()
+    H, I, banks, gu_ps = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["gu_ps"])
+    kt, pairs = H // TILE, I // TILE
+    nc = 6
+    np_cnt = kt // 64
+    assert kt % 64 == 0, f"MCKP batched gate_up expects KT % 64 == 0, got {kt}"
+    lim_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
+
+    h_bkt = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, max_buckets * TILE, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    cpb = gu_ps * exp_cpb
+    work = sm._place_cores(dev, banks, cpb)
+    key = ("strata_bmgu_mckp", id(dev), H, I, banks, gu_ps, exp_cpb, max_buckets, lim_bits)
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+        x_row_bytes = kt * 64
+        scr_pages = (1024 + 16 * x_row_bytes + 4095) // 4096
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
+            _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+            _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
+            _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
+            _cb(cores, 7, ttnn.bfloat16, BF_TILE, 16),
+            _cb(cores, 8, ttnn.float32, FP32_TILE, nc),
+            _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
+            _cb(cores, 11, ttnn.uint32, 4096, scr_pages),
+            _cb(cores, 12, ttnn.uint32, 4096, 1),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, 6),
+        ]
+        ct_r = [kt, nc, exp_cpb, banks, pairs, gu_ps]
+        for t in (x_rot_rm, P["gu_meta"], hdr, desc):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = [exp_cpb, banks, pairs, gu_ps]
+        for t in (h_bkt, hdr, desc):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [kt, lim_bits]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, b, j in work:
+            ps, j_exp = divmod(j, exp_cpb)
+            rd[c.x][c.y] = [x_rot_rm.buffer_address(), P["gu"].buffer_address(), P["gu_meta"].buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, ps, j_exp, b & 3]
+            wr[c.x][c.y] = [h_bkt.buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, ps, j_exp]
+            cp[c.x][c.y] = []
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu_mckp_batch.cpp", "STRATA_BMGU_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_r, runtime_args=rd, config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu_mckp_batch.cpp", "STRATA_BMGU_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_w, runtime_args=wr, config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu_mckp_batch.cpp", "STRATA_BMGU_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_c, runtime_args=cp,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=sm._moe_fidelity(), math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
+                    ),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+        for c, b, j in work:
+            ps, j_exp = divmod(j, exp_cpb)
+            rd[c.x][c.y] = [x_rot_rm.buffer_address(), P["gu"].buffer_address(), P["gu_meta"].buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, ps, j_exp, b & 3]
+            wr[c.x][c.y] = [h_bkt.buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, ps, j_exp]
+
+    ttnn.generic_op([x_rot_rm, P["gu"], P["gu_meta"], hdr, desc, h_bkt], prog)
+    return h_bkt
+
+
+def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
+    dev = h_rot_bkt.device()
+    H, I, banks, cpb = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["dn_cpb"])
+    it, ht = I // TILE, H // TILE
+    assert it == 64, f"MCKP batched down_proj expects IT=64, got {it}"
+    core_slices = P["core_slices"]
+    bank_cols = P["bank_cols"]
+    max_nc = max(s[2] for s in core_slices)
+    assert max_nc <= 4
+
+    y_bkt = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    work = sm._place_cores(dev, banks, cpb)
+    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets)
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
+            _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+            _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
+            _cb(cores, 6, ttnn.bfloat16, BF_TILE, max_nc),
+            _cb(cores, 7, ttnn.bfloat16, BF_TILE, 16),
+            _cb(cores, 8, ttnn.float32, FP32_TILE, max_nc),
+            _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
+            _cb(cores, 11, ttnn.uint32, 4096, 1),
+            _cb(cores, 12, ttnn.uint32, 4096, 1),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, max(2 * max_nc, 4)),
+        ]
+        ct_r = [it, max_nc, banks]
+        for t in (h_rot_bkt, P["dn_meta"], hdr, desc):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = [ht]
+        for t in (y_bkt, hdr):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [it, max_nc]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for (c, b, _j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+            assert sb == b
+            rd[c.x][c.y] = [h_rot_bkt.buffer_address(), P["dn"].buffer_address(), P["dn_meta"].buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, coff, ncols, bank_cols[b][1], b & 3]
+            wr[c.x][c.y] = [y_bkt.buffer_address(), hdr.buffer_address(), gcol0, ncols]
+            cp[c.x][c.y] = []
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn_mckp_batch.cpp", "STRATA_BMDN_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_r, runtime_args=rd, config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn_mckp_batch.cpp", "STRATA_BMDN_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_w, runtime_args=wr, config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn_mckp_batch.cpp", "STRATA_BMDN_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_c, runtime_args=cp,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=sm._moe_fidelity(), math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
+                    ),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+        for (c, b, _j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+            rd[c.x][c.y] = [h_rot_bkt.buffer_address(), P["dn"].buffer_address(), P["dn_meta"].buffer_address(), hdr.buffer_address(), desc.buffer_address(), b, coff, ncols, bank_cols[b][1], b & 3]
+            wr[c.x][c.y] = [y_bkt.buffer_address(), hdr.buffer_address(), gcol0, ncols]
+
+    ttnn.generic_op([h_rot_bkt, P["dn"], P["dn_meta"], hdr, desc, y_bkt], prog)
+    return y_bkt
+
+
+def moe_prefill_mckp_ep(
+    x_tile,
+    P: dict,
+    ids_rm,
+    w_rm,
+    *,
+    T: int,
+    k: int,
+    h128=None,
+    gu_exp_cpb: int = 3,
+    swiglu_limit: float | None = None,
+    reduce: bool = True,
+):
+    """100% on-NPU batched expert-grouped mixed S2_K + S3_K Strata MoE prefill for GLM-5.3-Flash (T <= 512)!"""
+    dev = x_tile.device()
+    H, I = int(P["H"]), int(P["I"])
+    E_loc = int(P["E_loc"])
+    chips = int(P.get("chips", 1))
+    t_pad = int(x_tile.shape[-2])
+    if h128 is None:
+        h128 = sm.fwht128_matrix(dev)
+
+    max_buckets = min(768, E_loc + (T * k) // TILE + 8)
+    max_buckets = min(768, ((max_buckets + 15) // 16) * 16)
+
+    hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
+    x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
+    h_bkt = _gate_up_mckp_batch(x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit)
+    ttnn.deallocate(x_rot_rm)
+
+    h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I)
+    ttnn.deallocate(h_bkt)
+    h_rot_bkt = ttnn.to_layout(h_rot_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(h_rot_rm)
+
+    y_bkt = _down_mckp_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
+    ttnn.deallocate(h_rot_bkt)
+
+    y_loc = _scatter_add_buckets(y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets)
+    ttnn.deallocate(y_bkt); ttnn.deallocate(hdr); ttnn.deallocate(desc); ttnn.deallocate(bw)
+
+    if not reduce or chips <= 1:
+        return y_loc
+    return sm.reduce_sum_mesh(y_loc, chips)

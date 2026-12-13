@@ -1,0 +1,1688 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""0-semaphore Blackhole auxiliary fused kernels for 4-chip Strata models.
+
+All kernels have semaphores=[] and zero NOC multicast:
+  1. softmax_topk_router:   [1,1,R,E] FP32 logits -> (ids_u16 [1,1,R,32], w_bf16 [1,1,R,32]) in L1/DRAM
+                            (replaces 13 router ops on Qwen3.8-Flash-Next x 48L = 624 ops eliminated!)
+  2. gdn_gates_fused:       (ab_bf16, dt_bias_rm, a_neg_rm) -> (gdec_f32, beta_f32)
+                            (replaces 8 GDN gate ops on Qwen3.8-Flash-Next x 36L = 288 ops eliminated!)
+  3. kda_fscale_concat:     (conv_3d, f_raw, dt_rm, ea_rm) -> x_kda [1, 1, 4*QL] BF16 TILE
+                            (replaces 5 KDA f-scale+concat ops on Ling-3.2/GLM-5.3 x 35L/34L!)
+  4. mhc_rms_flat:          hyper_4xh [1,1,4,H] -> flat_n [1,1,1,4*H] BF16 TILE
+                            (reuses wave4 fast_rmsnorm_compute + writer; replaces 12 ops x 90 = 1,080 ops on GLM-5.3!)
+  5. mhc_collapse:          (pre_row [1,1,1,4], hyper_4xh [1,1,4,H]) -> [1,1,1,H] BF16 TILE (32-core FPU)
+  6. mhc_inject:            (hyper_4xh, branch, post, comb_t) -> [1,1,4,H] BF16 TILE (32-core FPU fused!)
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import struct
+import sys
+
+KERNELS = Path(__file__).parent / "cpp"
+
+TILE = 32
+BF_TILE = 2048
+FP32_TILE = 4096
+
+_SRCS: dict[str, str] = {}
+_PROGRAMS: dict = {}
+
+
+def _src(name: str) -> str:
+    if name not in _SRCS:
+        _SRCS[name] = (KERNELS / name).read_text()
+    return _SRCS[name]
+
+
+def _wave4_src(name: str) -> str:
+    k = "w4:" + name
+    if k not in _SRCS:
+        from tt_strata.kernels._source import load_cpp
+        _SRCS[k] = load_cpp(name)
+    return _SRCS[k]
+
+
+def _bits(v: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def _dev_key(dev) -> int:
+    return int(dev.id()) if hasattr(dev, "id") else id(dev)
+
+
+def _cb(cores, index: int, dtype, page_size: int, pages: int):
+    import ttnn
+    return ttnn.CBDescriptor(
+        total_size=page_size * pages,
+        core_ranges=cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_size)
+        ],
+    )
+
+
+def softmax_topk_router(logits_f32_tile, *, E: int, top_k: int, real_n: int = 1, sg_slot_id: int = 0, memory_config=None):
+    """Fused 0-semaphore BRISC Softmax-TopK router: logits [1,1,R,E] FP32 TILE -> (ids_u16, w_bf16) [1,1,real_n,32] RM."""
+    import ttnn
+
+    dev = logits_f32_tile.device()
+    mc = memory_config if memory_config is not None else (ttnn.L1_MEMORY_CONFIG if real_n == 1 else ttnn.DRAM_MEMORY_CONFIG)
+    ids_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, real_n, 32]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, dev, mc)
+    w_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, real_n, 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, mc)
+
+    g = dev.compute_with_storage_grid_size()
+    ncores = 1 if real_n == 1 else min(real_n, g.x * g.y, 64)
+    coords = [ttnn.CoreCoord(i % g.x, i // g.x) for i in range(ncores)]
+    base_r, rem_r = divmod(real_n, ncores)
+    splits = [(i * base_r + min(i, rem_r), base_r + (1 if i < rem_r else 0)) for i in range(ncores)]
+
+    key = (
+        "bh_softmax_topk",
+        _dev_key(dev),
+        int(E),
+        int(top_k),
+        int(sg_slot_id),
+        int(real_n),
+        int(ncores),
+        str(logits_f32_tile.memory_config()),
+        str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    la, ia, wa = logits_f32_tile.buffer_address(), ids_out.buffer_address(), w_out.buffer_address()
+    if prog is None:
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        cbs = [_cb(crs, 0, ttnn.float32, FP32_TILE, 2)]
+        ct = [int(E), int(top_k), int(sg_slot_id)]
+        for t in (logits_f32_tile, ids_out, w_out):
+            ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ra = ttnn.RuntimeArgs()
+        for c, (r0, rc) in zip(coords, splits):
+            ra[c.x][c.y] = [la, ia, wa, r0, rc]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_softmax_topk.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct,
+                    runtime_args=ra,
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        ra = prog.kernels[0].runtime_args
+        for c, (r0, rc) in zip(coords, splits):
+            r = ra[c.x][c.y]
+            r[0], r[1], r[2], r[3], r[4] = la, ia, wa, r0, rc
+
+    ttnn.generic_op([logits_f32_tile, ids_out, w_out], prog)
+    return ids_out, w_out
+
+
+def gdn_gates_fused(ab_bf16_tile, dt_bias_f32_rm, a_neg_f32_rm, *, nv: int):
+    """Fused 0-semaphore 1-core BRISC GDN gates: (ab [1,1,1,64], dt_rm, an_rm) -> (gdec [1,1,1,32], beta [1,1,1,32]) FP32 TILE."""
+    import ttnn
+
+    dev = ab_bf16_tile.device()
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    gdec_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, 32]), ttnn.float32, ttnn.TILE_LAYOUT, dev, mc)
+    beta_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, 32]), ttnn.float32, ttnn.TILE_LAYOUT, dev, mc)
+
+    key = (
+        "bh_gdn_gates",
+        _dev_key(dev),
+        int(nv),
+        str(ab_bf16_tile.memory_config()),
+        str(dt_bias_f32_rm.memory_config()),
+        str(a_neg_f32_rm.memory_config()),
+    )
+    prog = _PROGRAMS.get(key)
+    rt = [
+        ab_bf16_tile.buffer_address(),
+        dt_bias_f32_rm.buffer_address(),
+        a_neg_f32_rm.buffer_address(),
+        gdec_out.buffer_address(),
+        beta_out.buffer_address(),
+    ]
+    if prog is None:
+        c0 = ttnn.CoreCoord(0, 0)
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c0, c0)])
+        cbs = [_cb(crs, 0, ttnn.float32, FP32_TILE, 3)]
+        ct = [int(nv)]
+        for t in (ab_bf16_tile, dt_bias_f32_rm, a_neg_f32_rm, gdec_out, beta_out):
+            ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ra = ttnn.RuntimeArgs()
+        ra[0][0] = rt
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_gdn_gates.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct,
+                    runtime_args=ra,
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        prog.kernels[0].runtime_args[0][0] = rt
+
+    ttnn.generic_op([ab_bf16_tile, dt_bias_f32_rm, a_neg_f32_rm, gdec_out, beta_out], prog)
+    return gdec_out, beta_out
+
+
+def kda_fscale_concat(conv_3d, f_raw, dt_rm, ea_rm, *, ql: int, cores: int = 32, f_tile_off: int = 0, memory_config=None):
+    """Fused 0-semaphore multicore KDA f-scale + concat: (conv [1,1,3*ql], f_raw [1,1,1,ql], dt_rm, ea_rm) -> x_kda [1,1,4*ql] BF16 TILE."""
+    import ttnn
+
+    dev = conv_3d.device()
+    qt = ql // TILE
+    tot_t = 4 * qt
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 4 * ql]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+
+    g = dev.compute_with_storage_grid_size()
+    nc = max(1, min(int(cores), tot_t, g.x * g.y))
+    coords = [ttnn.CoreCoord(i % g.x, i // g.x) for i in range(nc)]
+    base, rem = divmod(tot_t, nc)
+    splits = [(i * base + min(i, rem), base + (1 if i < rem else 0)) for i in range(nc)]
+
+    key = (
+        "bh_kda_fscale_concat",
+        _dev_key(dev),
+        int(qt),
+        int(nc),
+        str(conv_3d.memory_config()),
+        str(f_raw.memory_config()),
+        str(dt_rm.memory_config()),
+        str(ea_rm.memory_config()),
+    )
+    prog = _PROGRAMS.get(key)
+    addrs = [
+        conv_3d.buffer_address(),
+        f_raw.buffer_address(),
+        dt_rm.buffer_address(),
+        ea_rm.buffer_address(),
+        out.buffer_address(),
+    ]
+    if prog is None:
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        cbs = [_cb(crs, 0, ttnn.bfloat16, BF_TILE, 2)]
+        ct = [int(qt)]
+        for t in (conv_3d, f_raw, dt_rm, ea_rm, out):
+            ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ra = ttnn.RuntimeArgs()
+        for c, (t0, nt) in zip(coords, splits):
+            ra[c.x][c.y] = addrs + [t0, nt, int(f_tile_off)]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_kda_fscale_concat.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct,
+                    runtime_args=ra,
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        ra = prog.kernels[0].runtime_args
+        for c, (t0, nt) in zip(coords, splits):
+            r = ra[c.x][c.y]
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7] = addrs[0], addrs[1], addrs[2], addrs[3], addrs[4], t0, nt, int(f_tile_off)
+
+    ttnn.generic_op([conv_3d, f_raw, dt_rm, ea_rm, out], prog)
+    return out
+
+
+def mhc_rms_flat(hyper_4xh, eps: float, *, hc: int = 4, cores: int = 32, memory_config=None):
+    """Fused 0-semaphore multicore 4-stream RMSNorm + Flatten: [1,1,4,H] -> [1,1,1,4*H] BF16 TILE.
+
+    Reuses wave4 fast_rmsnorm_compute.cpp + fast_rmsnorm_writer.cpp verbatim (FP32 FPU sum-of-squares + SFPU rsqrt).
+    """
+    import ttnn
+
+    dev = hyper_4xh.device()
+    h_dim = int(hyper_4xh.shape[-1])
+    kt_h = h_dim // TILE
+    kt_flat = hc * kt_h
+    np_tiles = math.ceil(kt_flat / TILE)
+    mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, hc * h_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+
+    g = dev.compute_with_storage_grid_size()
+    nc = max(1, min(int(cores), kt_flat, g.x * g.y))
+    coords = [ttnn.CoreCoord(i % g.x, i // g.x) for i in range(nc)]
+    base, rem = divmod(kt_flat, nc)
+    max_own = base + (1 if rem else 0)
+    splits = [(i * base + min(i, rem), base + (1 if i < rem else 0)) for i in range(nc)]
+
+    eps_b = _bits(eps)
+    inv_k_b = _bits(1.0 / (hc * h_dim))
+    one_b = _bits(1.0)
+    x_addr, y_addr = hyper_4xh.buffer_address(), y.buffer_address()
+
+    key = (
+        "bh_mhc_rms_flat",
+        _dev_key(dev),
+        int(kt_h),
+        int(hc),
+        int(nc),
+        str(hyper_4xh.memory_config()),
+        str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        scr_bytes = kt_h * (2 * hc * 32)
+        cbs = [
+            _cb(crs, 0, ttnn.bfloat16, BF_TILE, np_tiles),
+            _cb(crs, 1, ttnn.bfloat16, BF_TILE, max_own),
+            _cb(crs, 3, ttnn.uint8, scr_bytes, 1),
+            _cb(crs, 4, ttnn.bfloat16, BF_TILE, 1),
+            _cb(crs, 5, ttnn.float32, FP32_TILE, np_tiles),
+            _cb(crs, 6, ttnn.float32, FP32_TILE, 1),
+            _cb(crs, 7, ttnn.float32, FP32_TILE, 1),
+            _cb(crs, 16, ttnn.bfloat16, BF_TILE, max_own),
+        ]
+        ct_r = [int(kt_h), int(hc), int(np_tiles)] + list(ttnn.TensorAccessorArgs(hyper_4xh).get_compile_time_args())
+        ct_w = list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
+        ct_c = [int(np_tiles), 0, 0, 0, 0]  # NP, HAS_W=0, HAS_RES=0, HAS_SCALAR=0, OUT_FP32=0
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, (t0, n_own) in zip(coords, splits):
+            rd[c.x][c.y] = [x_addr, t0, n_own]
+            wr[c.x][c.y] = [y_addr, t0, n_own]
+            cp[c.x][c.y] = [n_own, eps_b, inv_k_b, one_b]
+
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+        )
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_mhc_rms_flat_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct_r,
+                    runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_wave4_src("fast_rmsnorm_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct_w,
+                    runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_wave4_src("fast_rmsnorm_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct_c,
+                    runtime_args=cp,
+                    config=ccfg,
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd = prog.kernels[0].runtime_args
+        wr = prog.kernels[1].runtime_args
+        cp = prog.kernels[2].runtime_args
+        for c, (t0, n_own) in zip(coords, splits):
+            r = rd[c.x][c.y]
+            r[0], r[1], r[2] = x_addr, t0, n_own
+            w = wr[c.x][c.y]
+            w[0], w[1], w[2] = y_addr, t0, n_own
+            k = cp[c.x][c.y]
+            k[0], k[1], k[2], k[3] = n_own, eps_b, inv_k_b, one_b
+
+    ttnn.generic_op([hyper_4xh, y], prog)
+    return y
+
+
+def _mhc_mix_op(a_tile, hyper_4xh, *, post_tile=None, branch_1xh=None, n_branch: int | None = None, out_rows: int = 1, cores: int = 32, memory_config=None):
+    import ttnn
+
+    dev = hyper_4xh.device()
+    has_branch = (post_tile is not None and branch_1xh is not None)
+    nb = (int(n_branch) if n_branch is not None else (1 if has_branch else 0)) if has_branch else 0
+    h_dim = int(hyper_4xh.shape[-1])
+    kt = h_dim // TILE
+    mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, out_rows, h_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+
+    g = dev.compute_with_storage_grid_size()
+    nc = max(1, min(int(cores), kt, g.x * g.y))
+    coords = [ttnn.CoreCoord(i % g.x, i // g.x) for i in range(nc)]
+    base, rem = divmod(kt, nc)
+    splits = [(i * base + min(i, rem), base + (1 if i < rem else 0)) for i in range(nc)]
+
+    p_t = post_tile if has_branch else a_tile
+    b_t = branch_1xh if has_branch else hyper_4xh
+    a_addr, h_addr = a_tile.buffer_address(), hyper_4xh.buffer_address()
+    p_addr, b_addr = p_t.buffer_address(), b_t.buffer_address()
+    o_addr = out.buffer_address()
+
+    key = (
+        "bh_mhc_mix_v2",
+        _dev_key(dev),
+        int(nb),
+        int(kt),
+        int(nc),
+        str(a_tile.memory_config()),
+        str(hyper_4xh.memory_config()),
+        str(p_t.memory_config()),
+        str(b_t.memory_config()),
+        str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        na = 2 if nb > 0 else 1
+        nh = 1 + nb
+        cbs = [
+            _cb(crs, 0, ttnn.bfloat16, BF_TILE, na),
+            _cb(crs, 1, ttnn.bfloat16, BF_TILE, 2 * nh),
+            _cb(crs, 16, ttnn.bfloat16, BF_TILE, 2),
+        ]
+        ct_r = [int(nb), int(kt)]
+        for t in (a_tile, hyper_4xh, p_t, b_t):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+        ct_c = [int(nb)]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, (t0, n_own) in zip(coords, splits):
+            rd[c.x][c.y] = [a_addr, h_addr, p_addr, b_addr, t0, n_own]
+            wr[c.x][c.y] = [o_addr, t0, n_own]
+            cp[c.x][c.y] = [n_own]
+
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+        )
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_mhc_mix_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct_r,
+                    runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_mhc_mix_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct_w,
+                    runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_mhc_mix_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct_c,
+                    runtime_args=cp,
+                    config=ccfg,
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd = prog.kernels[0].runtime_args
+        wr = prog.kernels[1].runtime_args
+        cp = prog.kernels[2].runtime_args
+        for c, (t0, n_own) in zip(coords, splits):
+            r = rd[c.x][c.y]
+            r[0], r[1], r[2], r[3], r[4], r[5] = a_addr, h_addr, p_addr, b_addr, t0, n_own
+            w = wr[c.x][c.y]
+            w[0], w[1], w[2] = o_addr, t0, n_own
+            cp[c.x][c.y][0] = n_own
+
+    ios = [a_tile, hyper_4xh, post_tile, branch_1xh, out] if has_branch else [a_tile, hyper_4xh, out]
+    ttnn.generic_op(ios, prog)
+    return out
+
+
+def mhc_collapse(pre_row, hyper_4xh, *, cores: int = 32, memory_config=None):
+    """32-core 0-semaphore FPU collapse: pre_row [1,1,1,4] @ hyper_4xh [1,1,4,H] -> [1,1,1,H] BF16 TILE."""
+    return _mhc_mix_op(pre_row, hyper_4xh, out_rows=1, cores=cores, memory_config=memory_config)
+
+
+def mhc_inject(hyper_4xh, branch_1xh, post_col, comb_t, *, cores: int = 32, memory_config=None):
+    """32-core 0-semaphore FPU fused inject: comb_t @ hyper_4xh + post_col @ branch_1xh -> [1,1,4,H] BF16 TILE."""
+    return _mhc_mix_op(
+        comb_t, hyper_4xh, post_tile=post_col, branch_1xh=branch_1xh,
+        out_rows=int(hyper_4xh.shape[-2]), cores=cores, memory_config=memory_config,
+    )
+
+
+def mhc_inject_reduce4(hyper_4xh, y_all_1x4h, post_col, comb_t, *, cores: int = 64, memory_config=None):
+    """0-semaphore FPU fused 4-chip reduce4 + inject: comb_t @ hyper + post_col @ sum_r(y_all[r]) -> [1,1,4,H]."""
+    return _mhc_mix_op(
+        comb_t, hyper_4xh, post_tile=post_col, branch_1xh=y_all_1x4h, n_branch=4,
+        out_rows=int(hyper_4xh.shape[-2]), cores=cores, memory_config=memory_config,
+    )
+
+
+def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: float = 1e-5, hc_eps: float = 1e-6, hc: int = 4, cores: int | None = None):
+    """Algebraic 2-kernel 0-semaphore MHC collapse:
+      1) 16/32-core FPU bh_mhc_proj_partial: computes partial (hyper @ W_fn^T) and partial sum(hyper^2)
+      2) 1-core BRISC bh_sinkhorn_reduce_4x4: reduces partials, scales by inv_rms, runs Q3.29 Sinkhorn (20 iters)
+    Returns (pre_row [1,1,1,4], post_bf [1,1,4,1], comb_t [1,1,4,4]) BF16 TILE.
+    """
+    import os
+    import struct
+    import ttnn
+
+    dev = hyper_4xh.device()
+    H = int(hyper_4xh.shape[-1])
+    kt_h = H // TILE
+    n_cores = int(cores if cores is not None else os.environ.get("STRATA_MHC_PROJ_CORES", "16"))
+    assert hc == 4 and n_cores in (16, 32) and kt_h % n_cores == 0, f"mhc_proj_sinkhorn unsupported H={H}, cores={n_cores}"
+    k_per = kt_h // n_cores  # 8 or 4
+    n_tiles = hc * k_per     # 32 or 16
+
+    part_buf = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, n_cores, 32]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG,
+    )
+    w_dt = fn_t.dtype
+    w_tb = 1088 if w_dt == ttnn.bfloat8_b else BF_TILE
+
+    grid = dev.compute_with_storage_grid_size()
+    coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n_cores)]
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+
+    h_addr = hyper_4xh.buffer_address()
+    w_addr = fn_t.buffer_address()
+    o_addr = part_buf.buffer_address()
+
+    key1 = (
+        "bh_mhc_proj_partial_v2", _dev_key(dev), kt_h, hc, n_cores, w_tb,
+        str(hyper_4xh.memory_config()), str(fn_t.memory_config()), str(part_buf.memory_config()),
+    )
+    prog1 = _PROGRAMS.get(key1)
+    if prog1 is None:
+        cbs = [
+            _cb(crs, 0, ttnn.bfloat16, BF_TILE, 8),     # cb_h
+            _cb(crs, 1, w_dt, w_tb, 8),                 # cb_w
+            _cb(crs, 2, ttnn.bfloat16, BF_TILE, 1),     # cb_hpack
+            _cb(crs, 3, ttnn.bfloat16, BF_TILE, 1),     # cb_one
+            _cb(crs, 4, ttnn.bfloat16, BF_TILE, 1),     # cb_scr (2 KB = 1 BF16 tile)
+            _cb(crs, 5, ttnn.float32, FP32_TILE, 1),    # cb_sq
+            _cb(crs, 6, ttnn.float32, FP32_TILE, 1),    # cb_rsum
+            _cb(crs, 16, ttnn.float32, FP32_TILE, 1),   # cb_proj
+            _cb(crs, 17, ttnn.float32, FP32_TILE, 1),   # cb_ssq
+            _cb(crs, 18, ttnn.float32, 128, 1),         # cb_out
+        ]
+        ct_r = (
+            [kt_h, hc, k_per, w_tb]
+            + list(ttnn.TensorAccessorArgs(hyper_4xh).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(fn_t).get_compile_time_args())
+        )
+        ct_w = list(ttnn.TensorAccessorArgs(part_buf).get_compile_time_args())
+        ct_c = [n_tiles]
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for ci, c in enumerate(coords):
+            rd[c.x][c.y] = [h_addr, w_addr, ci * k_per]
+            wr[c.x][c.y] = [o_addr, ci]
+            cp[c.x][c.y] = []
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        prog1 = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_mhc_proj_partial_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_mhc_proj_partial_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs, compile_time_args=ct_w, runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_mhc_proj_partial_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs, compile_time_args=ct_c, runtime_args=cp,
+                    config=ccfg,
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key1] = prog1
+    else:
+        rd = prog1.kernels[0].runtime_args
+        wr = prog1.kernels[1].runtime_args
+        for ci, c in enumerate(coords):
+            r = rd[c.x][c.y]
+            r[0], r[1], r[2] = h_addr, w_addr, ci * k_per
+            wr[c.x][c.y][0] = o_addr
+
+    ttnn.generic_op([hyper_4xh, fn_t, part_buf], prog1)
+
+    # Kernel 2: 1-core reduce + inv_rms + Q3.29 Sinkhorn
+    pre_row = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, 4]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG)
+    post_bf = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 4, 1]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG)
+    comb_t = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 4, 4]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG)
+
+    c0 = ttnn.CoreCoord(0, 0)
+    crs0 = ttnn.CoreRangeSet([ttnn.CoreRange(c0, c0)])
+    inv_n_bits = struct.unpack("<I", struct.pack("<f", 1.0 / float(hc * H)))[0]
+    eps_bits = struct.unpack("<I", struct.pack("<f", float(rms_eps)))[0]
+
+    use_fpu = (os.environ.get("STRATA_SINKHORN_FPU", "0") == "1" and n_cores == 16)
+    if use_fpu:
+        hc_eps_bits = struct.unpack("<I", struct.pack("<f", float(hc_eps)))[0]
+        key2 = (
+            "bh_sinkhorn_fpu_4x4", _dev_key(dev), n_cores, int(iters), eps_bits,
+            str(part_buf.memory_config()), str(params_rm.memory_config()),
+        )
+        prog2 = _PROGRAMS.get(key2)
+        ra_r = [part_buf.buffer_address(), params_rm.buffer_address(), inv_n_bits]
+        ra_w = [pre_row.buffer_address(), post_bf.buffer_address(), comb_t.buffer_address(), hc_eps_bits]
+        if prog2 is None:
+            ct_r2 = (
+                [n_cores]
+                + list(ttnn.TensorAccessorArgs(part_buf).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(params_rm).get_compile_time_args())
+            )
+            ct_w2 = (
+                [int(iters)]
+                + list(ttnn.TensorAccessorArgs(pre_row).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(post_bf).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(comb_t).get_compile_time_args())
+            )
+            rt_r2, rt_w2, rt_c2 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            rt_r2[0][0] = ra_r
+            rt_w2[0][0] = ra_w
+            rt_c2[0][0] = []
+            ccfg2 = ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                dst_full_sync_en=False,
+            )
+            utd = [ttnn.UnpackToDestMode.Default] * 64
+            utd[3] = utd[4] = utd[18] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            ccfg2.unpack_to_dest_mode = utd
+            cbs2 = [
+                _cb(crs0, 0, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 1, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 2, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 3, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 4, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 5, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 16, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 17, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 18, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 19, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 20, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 21, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 22, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 23, ttnn.bfloat16, BF_TILE, 3),
+            ]
+            prog2 = ttnn.ProgramDescriptor(
+                kernels=[
+                    ttnn.KernelDescriptor(
+                        kernel_source=_src("bh_sinkhorn_fpu_reader.cpp"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=crs0, compile_time_args=ct_r2, runtime_args=rt_r2,
+                        config=ttnn.ReaderConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=_src("bh_sinkhorn_fpu_writer.cpp"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=crs0, compile_time_args=ct_w2, runtime_args=rt_w2,
+                        config=ttnn.WriterConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=_src("bh_sinkhorn_fpu_compute.cpp"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=crs0, compile_time_args=[eps_bits], runtime_args=rt_c2,
+                        config=ccfg2,
+                    ),
+                ],
+                semaphores=[], cbs=cbs2,
+            )
+            _PROGRAMS[key2] = prog2
+        else:
+            r2 = prog2.kernels[0].runtime_args[0][0]
+            for idx, val in enumerate(ra_r): r2[idx] = val
+            w2 = prog2.kernels[1].runtime_args[0][0]
+            for idx, val in enumerate(ra_w): w2[idx] = val
+    else:
+        key2 = (
+            "bh_sinkhorn_reduce_4x4", _dev_key(dev), n_cores, int(iters),
+            str(part_buf.memory_config()), str(params_rm.memory_config()),
+        )
+        prog2 = _PROGRAMS.get(key2)
+        ra2 = [
+            part_buf.buffer_address(), params_rm.buffer_address(),
+            pre_row.buffer_address(), post_bf.buffer_address(), comb_t.buffer_address(),
+            inv_n_bits, eps_bits,
+        ]
+        if prog2 is None:
+            ct2 = (
+                [n_cores, int(iters)]
+                + list(ttnn.TensorAccessorArgs(part_buf).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(params_rm).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(pre_row).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(post_bf).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(comb_t).get_compile_time_args())
+            )
+            rt2 = ttnn.RuntimeArgs()
+            rt2[0][0] = ra2
+            prog2 = ttnn.ProgramDescriptor(
+                kernels=[
+                    ttnn.KernelDescriptor(
+                        kernel_source=_src("bh_sinkhorn_reduce_4x4.cpp"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=crs0, compile_time_args=ct2, runtime_args=rt2,
+                        config=ttnn.ReaderConfigDescriptor(),
+                    ),
+                ],
+                semaphores=[],
+                cbs=[_cb(crs0, 0, ttnn.float32, FP32_TILE, 4)],
+            )
+            _PROGRAMS[key2] = prog2
+        else:
+            r2 = prog2.kernels[0].runtime_args[0][0]
+            for idx, val in enumerate(ra2):
+                r2[idx] = val
+
+    ttnn.generic_op([part_buf, params_rm, pre_row, post_bf, comb_t], prog2)
+    ttnn.deallocate(part_buf)
+    return pre_row, post_bf, comb_t
+
+
+def gdn_gates_fused_sfpu(ab_tile, dt_bias_tile, a_neg_tile, *, out_mem=None, ab_tile_off: int = 0):
+    """1-core 0-semaphore hardware SFPU GDN gates:
+      gdec = a_neg * softplus(a + dt_bias), beta = sigmoid(b) -> (gdec [1,1,1,32], beta [1,1,1,32]) FP32 TILE.
+    """
+    import ttnn
+    dev = ab_tile.device()
+    mc = out_mem or ttnn.DRAM_MEMORY_CONFIG
+    gdec = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, 32]), ttnn.float32, ttnn.TILE_LAYOUT, dev, mc)
+    beta = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, 32]), ttnn.float32, ttnn.TILE_LAYOUT, dev, mc)
+
+    key = (
+        "bh_gdn_gates_sfpu",
+        id(dev),
+        str(ab_tile.memory_config()),
+        str(dt_bias_tile.memory_config()),
+        str(a_neg_tile.memory_config()),
+        str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        core = ttnn.CoreCoord(0, 0)
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
+        cbs = [
+            _cb(crs, 0, ttnn.bfloat16, 2048, 1),
+            _cb(crs, 1, ttnn.bfloat16, 2048, 1),
+            _cb(crs, 2, ttnn.float32, 4096, 1),
+            _cb(crs, 3, ttnn.float32, 4096, 1),
+            _cb(crs, 16, ttnn.float32, 4096, 1),
+            _cb(crs, 17, ttnn.float32, 4096, 1),
+        ]
+        ct_r = []
+        for t in (ab_tile, dt_bias_tile, a_neg_tile):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = []
+        for t in (gdec, beta):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        rd_rt = ttnn.RuntimeArgs(); rd_rt[0][0] = [0, 0, 0, 0]
+        wr_rt = ttnn.RuntimeArgs(); wr_rt[0][0] = [0, 0]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_gdn_gates_sfpu_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct_r,
+                    runtime_args=rd_rt,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_gdn_gates_sfpu_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=[],
+                    runtime_args=ttnn.RuntimeArgs(),
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=True,
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_gdn_gates_sfpu_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs,
+                    compile_time_args=ct_w,
+                    runtime_args=wr_rt,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+
+    prog.kernels[0].runtime_args[0][0][0] = ab_tile.buffer_address()
+    prog.kernels[0].runtime_args[0][0][1] = dt_bias_tile.buffer_address()
+    prog.kernels[0].runtime_args[0][0][2] = a_neg_tile.buffer_address()
+    prog.kernels[0].runtime_args[0][0][3] = int(ab_tile_off)
+    prog.kernels[2].runtime_args[0][0][0] = gdec.buffer_address()
+    prog.kernels[2].runtime_args[0][0][1] = beta.buffer_address()
+    ttnn.generic_op([ab_tile, dt_bias_tile, a_neg_tile, gdec, beta], prog)
+    return gdec, beta
+
+
+def _src_dense(name: str, role: str | None = None) -> str:
+    k = f"sd:{name}:{role or ''}"
+    if k not in _SRCS:
+        from tt_strata.kernels._source import load_cpp
+        _SRCS[k] = load_cpp(name, role)
+    return _SRCS[k]
+
+
+def _grid_coords(dev, n: int, *, skip_zero: bool = False):
+    import ttnn
+    g = dev.compute_with_storage_grid_size()
+    out = []
+    for y in range(int(g.y)):
+        for x in range(int(g.x)):
+            if skip_zero and x == 0 and y == 0:
+                continue
+            out.append(ttnn.CoreCoord(x, y))
+            if len(out) == n:
+                return out
+    raise RuntimeError(f"Need {n} cores on grid {g.x}x{g.y}")
+
+
+def reduce_add_rmsnorm(
+    y_in,
+    x_res,
+    w_norm,
+    eps: float,
+    *,
+    n_chips: int = 1,
+    cores: int = 16,
+    memory_config=None,
+):
+    """0-sem multicore Fused (Reduce4 or Single) + Residual Add + RMSNorm -> (x_new, h_norm) in L1!"""
+    import ttnn
+    dev = y_in.device()
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    H = int(x_res.shape[-1])
+    assert int(y_in.shape[-1]) == n_chips * H and H % TILE == 0
+    kt = H // TILE
+    np_cnt = (kt + 31) // 32
+    nc = min(int(cores), kt)
+
+    x_new = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    h_norm = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+
+    key = (
+        "bh_rar", _dev_key(dev), H, n_chips, nc,
+        str(y_in.memory_config()), str(x_res.memory_config()), str(w_norm.memory_config()), str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    coords = _grid_coords(dev, nc)
+    q, rem = divmod(kt, nc)
+    slices = []
+    cur = 0
+    for i in range(nc):
+        cnt = q + (1 if i < rem else 0)
+        slices.append((coords[i], cur, cnt))
+        cur += cnt
+
+    eps_b = _bits(eps)
+    inv_k_b = _bits(1.0 / float(H))
+
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        max_own = max(cnt for _, _, cnt in slices)
+        max_nd = (max_own + 31) // 32
+        scr_bytes = ((n_chips + 1) * kt * 128 + max_own * 64 + 63) & ~63
+        cbs = [
+            _cb(cr, 0, ttnn.bfloat16, BF_TILE, np_cnt),              # cb_xall
+            _cb(cr, 1, ttnn.bfloat16, BF_TILE, n_chips * np_cnt),    # cb_yall
+            _cb(cr, 2, ttnn.bfloat16, BF_TILE, max_nd),              # cb_xown
+            _cb(cr, 3, ttnn.bfloat16, BF_TILE, n_chips * max_nd),    # cb_yown
+            _cb(cr, 4, ttnn.bfloat16, BF_TILE, max_nd),              # cb_w
+            _cb(cr, 5, ttnn.bfloat16, BF_TILE, 1),                   # cb_one
+            _cb(cr, 6, ttnn.uint8, scr_bytes, 1),                    # cb_scr
+            _cb(cr, 7, ttnn.float32, FP32_TILE, np_cnt),             # cb_sq
+            _cb(cr, 8, ttnn.float32, FP32_TILE, 1),                  # cb_rsum
+            _cb(cr, 9, ttnn.float32, FP32_TILE, 1),                  # cb_f
+            _cb(cr, 16, ttnn.bfloat16, BF_TILE, max_nd),             # cb_out_x
+            _cb(cr, 17, ttnn.bfloat16, BF_TILE, max_nd),             # cb_out_h
+            _cb(cr, 18, ttnn.bfloat16, BF_TILE, 2 * max_own),        # cb_wscr
+        ]
+        ct_r = [kt, np_cnt, n_chips, 1, 1]
+        for t in (y_in, x_res, w_norm):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = [1]
+        for t in (x_new, h_norm):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [np_cnt, n_chips, 1, 1]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, t0, cnt in slices:
+            rd[c.x][c.y] = [y_in.buffer_address(), x_res.buffer_address(), w_norm.buffer_address(), t0, cnt]
+            wr[c.x][c.y] = [x_new.buffer_address(), h_norm.buffer_address(), t0, cnt]
+            cp[c.x][c.y] = [cnt, eps_b, inv_k_b]
+
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_reduce_add_rmsnorm_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_reduce_add_rmsnorm_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_w, runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_reduce_add_rmsnorm_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_c, runtime_args=cp,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=False,
+                    ),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for c, t0, cnt in slices:
+            prog.kernels[0].runtime_args[c.x][c.y] = [y_in.buffer_address(), x_res.buffer_address(), w_norm.buffer_address(), t0, cnt]
+            prog.kernels[1].runtime_args[c.x][c.y] = [x_new.buffer_address(), h_norm.buffer_address(), t0, cnt]
+            prog.kernels[2].runtime_args[c.x][c.y] = [cnt, eps_b, inv_k_b]
+    ttnn.generic_op([y_in, x_res, w_norm, x_new, h_norm], prog)
+    return x_new, h_norm
+
+
+def reduce4(y_all, *, x_res=None, cores: int = 16, memory_config=None):
+    """0-sem multicore ultra-fast L1 reduce4: y0 + y1 + y2 + y3 (+ optional x_res) -> [1,1,1,H] L1!"""
+    import ttnn
+    dev = y_all.device()
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    H = int(y_all.shape[-1]) // 4
+    assert int(y_all.shape[-1]) == 4 * H and H % TILE == 0
+    kt = H // TILE
+    nc = min(int(cores), kt)
+    has_res = 1 if x_res is not None else 0
+    x_ref = x_res if x_res is not None else y_all
+
+    y_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+
+    key = ("bh_r4", _dev_key(dev), H, nc, has_res, str(y_all.memory_config()), str(x_ref.memory_config()), str(mc))
+    prog = _PROGRAMS.get(key)
+    coords = _grid_coords(dev, nc)
+    q, rem = divmod(kt, nc)
+    slices = []
+    cur = 0
+    for i in range(nc):
+        cnt = q + (1 if i < rem else 0)
+        slices.append((coords[i], cur, cnt))
+        cur += cnt
+
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        max_own = max(cnt for _, _, cnt in slices)
+        max_nd = (max_own + 31) // 32
+        scr_bytes = (((4 + has_res) * max_own * 128) + 63) & ~63
+        cbs = [
+            _cb(cr, 2, ttnn.bfloat16, BF_TILE, max_nd),
+            _cb(cr, 3, ttnn.bfloat16, BF_TILE, 4 * max_nd),
+            _cb(cr, 6, ttnn.uint8, scr_bytes, 1),
+            _cb(cr, 16, ttnn.bfloat16, BF_TILE, max_nd),
+            _cb(cr, 18, ttnn.bfloat16, BF_TILE, max_own),
+        ]
+        ct_r = [kt, 1, 4, 0, has_res]
+        for t in (y_all, x_ref, y_all):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = [0]
+        for t in (y_out, y_out):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [1, 4, 0, has_res]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, t0, cnt in slices:
+            rd[c.x][c.y] = [y_all.buffer_address(), x_ref.buffer_address(), y_all.buffer_address(), t0, cnt]
+            wr[c.x][c.y] = [y_out.buffer_address(), y_out.buffer_address(), t0, cnt]
+            cp[c.x][c.y] = [cnt, 0, 0]
+
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_reduce_add_rmsnorm_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_reduce_add_rmsnorm_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_w, runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_reduce_add_rmsnorm_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_c, runtime_args=cp,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=False,
+                    ),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for c, t0, cnt in slices:
+            prog.kernels[0].runtime_args[c.x][c.y] = [y_all.buffer_address(), x_ref.buffer_address(), y_all.buffer_address(), t0, cnt]
+            prog.kernels[1].runtime_args[c.x][c.y] = [y_out.buffer_address(), y_out.buffer_address(), t0, cnt]
+    ins = [y_all, x_res, y_out] if x_res is not None else [y_all, y_out]
+    ttnn.generic_op(ins, prog)
+    return y_out
+
+
+def mla_prep_pack(
+    all_in,
+    cos_row,
+    sin_row,
+    kv_a_norm_w,
+    eps: float,
+    kv_shard,
+    *,
+    h_loc: int = 8,
+    kv_lora: int = 512,
+    qk_rope: int = 64,
+):
+    """18-core 0-sem Ling-3.2 Algebraic Fused MLA prep: all_in [1,1,1,5216] L1 -> (q_in [1,1,8,576] L1, kv_sh sharded L1)."""
+    import ttnn
+    dev = all_in.device()
+    assert kv_lora == 512 and qk_rope == 64 and h_loc <= 16
+    l_tiles = kv_lora // TILE   # 16
+    stride_t = (kv_lora + qk_rope) // TILE  # 18
+    kv_tile_off = h_loc * stride_t  # 144
+
+    q_in = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, h_loc, kv_lora + qk_rope]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    kv_sh = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 1, kv_lora + qk_rope]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, kv_shard
+    )
+
+    eps_b = _bits(eps)
+    inv_k_b = _bits(1.0 / float(kv_lora))
+    key = (
+        "bh_mla_prep", _dev_key(dev), h_loc, kv_lora, qk_rope,
+        str(all_in.memory_config()), str(cos_row.memory_config()), str(sin_row.memory_config()),
+        str(kv_a_norm_w.memory_config()), str(kv_shard),
+    )
+    prog = _PROGRAMS.get(key)
+    c_kv = ttnn.CoreCoord(0, 0)
+    other = _grid_coords(dev, l_tiles + 1, skip_zero=True)
+    c_copy = other[:l_tiles]
+    c_qrope = other[l_tiles]
+
+    if prog is None:
+        cr_kv = ttnn.CoreRangeSet([ttnn.CoreRange(c_kv, c_kv)])
+        cr_qr = ttnn.CoreRangeSet([ttnn.CoreRange(c_qrope, c_qrope)])
+        cr_cp = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in c_copy])
+
+        scr_kv = (l_tiles * 128 + l_tiles * 64 + 63) & ~63
+        cbs = [
+            # QCOPY cores: cb 0 scratch tile
+            _cb(cr_cp, 0, ttnn.bfloat16, BF_TILE, 1),
+            # QROPE core: cb 0..3 inputs, cb 16 out (2 tiles)
+            _cb(cr_qr, 0, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_qr, 1, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_qr, 2, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_qr, 3, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_qr, 16, ttnn.bfloat16, BF_TILE, 2),
+            # KV core (0,0): cb 0 pack, 1 w, 2 one, 3 scr, 4..7 rope, 8..10 fp32 norm, 16 out_c, 17 out_k
+            _cb(cr_kv, 0, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 1, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 2, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 3, ttnn.uint8, scr_kv, 1),
+            _cb(cr_kv, 4, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 5, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 6, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 7, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 8, ttnn.float32, FP32_TILE, 1),
+            _cb(cr_kv, 9, ttnn.float32, FP32_TILE, 1),
+            _cb(cr_kv, 10, ttnn.float32, FP32_TILE, 1),
+            _cb(cr_kv, 16, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 17, ttnn.bfloat16, BF_TILE, 2),
+        ]
+
+        ct_cp = [h_loc, stride_t]
+        for t in (all_in, q_in):
+            ct_cp.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_qr_r = [h_loc, stride_t, l_tiles]
+        for t in (all_in, cos_row, sin_row):
+            ct_qr_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_qr_w = [l_tiles]
+        ct_qr_w.extend(ttnn.TensorAccessorArgs(q_in).get_compile_time_args())
+        ct_kv_r = [kv_tile_off, l_tiles, 1]
+        for t in (all_in, kv_a_norm_w, cos_row, sin_row):
+            ct_kv_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+        rd_cp = ttnn.RuntimeArgs()
+        for t_idx, c in enumerate(c_copy):
+            rd_cp[c.x][c.y] = [all_in.buffer_address(), q_in.buffer_address(), t_idx]
+        rd_qr, wr_qr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        rd_qr[c_qrope.x][c_qrope.y] = [all_in.buffer_address(), cos_row.buffer_address(), sin_row.buffer_address()]
+        wr_qr[c_qrope.x][c_qrope.y] = [q_in.buffer_address()]
+        rd_kv, cp_kv, wr_kv = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        rd_kv[0][0] = [all_in.buffer_address(), kv_a_norm_w.buffer_address(), cos_row.buffer_address(), sin_row.buffer_address()]
+        cp_kv[0][0] = [eps_b, inv_k_b]
+        wr_kv[0][0] = [kv_sh.buffer_address()]
+
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_QCOPY_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_cp, compile_time_args=ct_cp, runtime_args=rd_cp,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_QROPE_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_qr, compile_time_args=ct_qr_r, runtime_args=rd_qr,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_QROPE_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_qr, compile_time_args=[], runtime_args=ttnn.RuntimeArgs(),
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                        fp32_dest_acc_en=True, dst_full_sync_en=False,
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_QROPE_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_qr, compile_time_args=ct_qr_w, runtime_args=wr_qr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_KV_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_kv, compile_time_args=ct_kv_r, runtime_args=rd_kv,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_KV_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_kv, compile_time_args=[1], runtime_args=cp_kv,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                        fp32_dest_acc_en=True, dst_full_sync_en=False,
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_KV_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_kv, compile_time_args=[l_tiles, 1], runtime_args=wr_kv,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for t_idx, c in enumerate(c_copy):
+            prog.kernels[0].runtime_args[c.x][c.y] = [all_in.buffer_address(), q_in.buffer_address(), t_idx]
+        prog.kernels[1].runtime_args[c_qrope.x][c_qrope.y] = [all_in.buffer_address(), cos_row.buffer_address(), sin_row.buffer_address()]
+        prog.kernels[3].runtime_args[c_qrope.x][c_qrope.y] = [q_in.buffer_address()]
+        prog.kernels[4].runtime_args[0][0] = [all_in.buffer_address(), kv_a_norm_w.buffer_address(), cos_row.buffer_address(), sin_row.buffer_address()]
+        prog.kernels[5].runtime_args[0][0] = [eps_b, inv_k_b]
+        prog.kernels[6].runtime_args[0][0] = [kv_sh.buffer_address()]
+    ttnn.generic_op([all_in, cos_row, sin_row, kv_a_norm_w, q_in, kv_sh], prog)
+    return q_in, kv_sh
+
+
+def glm53_mla_norms(qa_kva, qa_norm_w, kv_a_norm_w, eps: float, kv_shard, *, qa_dim: int = 2048, kv_lora: int = 512, cores: int = 16):
+    """17-core 0-sem GLM-5.3 parallel RMSNorm(q_a[2048]) + RMSNorm(kv_a[512])->sharded L1 kv_sh in 1 launch!"""
+    import ttnn
+    dev = qa_kva.device()
+    kt_q = qa_dim // TILE
+    np_q = (kt_q + 31) // 32
+    l_tiles = kv_lora // TILE
+    nc = min(int(cores), kt_q)
+
+    q_a_n = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 1, qa_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG
+    )
+    kv_sh = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 1, kv_lora]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, kv_shard
+    )
+    eps_b = _bits(eps)
+    inv_q_b = _bits(1.0 / float(qa_dim))
+    inv_k_b = _bits(1.0 / float(kv_lora))
+
+    key = (
+        "bh_g53_mlan", _dev_key(dev), qa_dim, kv_lora, nc,
+        str(qa_kva.memory_config()), str(qa_norm_w.memory_config()), str(kv_a_norm_w.memory_config()), str(kv_shard),
+    )
+    prog = _PROGRAMS.get(key)
+    c_kv = ttnn.CoreCoord(0, 0)
+    c_q = _grid_coords(dev, nc, skip_zero=True)
+    q_s, r_s = divmod(kt_q, nc)
+    slices = []
+    cur = 0
+    for i in range(nc):
+        cnt = q_s + (1 if i < r_s else 0)
+        slices.append((c_q[i], cur, cnt))
+        cur += cnt
+
+    if prog is None:
+        cr_kv = ttnn.CoreRangeSet([ttnn.CoreRange(c_kv, c_kv)])
+        cr_q = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in c_q])
+        max_own = max(cnt for _, _, cnt in slices)
+        max_nd = (max_own + 31) // 32
+        scr_q = (kt_q * 128 + max_own * 64 + 63) & ~63
+        scr_kv = (l_tiles * 128 + l_tiles * 64 + 63) & ~63
+        cbs = [
+            # Wave-5 fast_rmsnorm on cr_q
+            _cb(cr_q, 0, ttnn.bfloat16, BF_TILE, np_q),
+            _cb(cr_q, 1, ttnn.bfloat16, BF_TILE, max_nd),
+            _cb(cr_q, 2, ttnn.bfloat16, BF_TILE, max_nd),
+            _cb(cr_q, 3, ttnn.uint8, scr_q, 1),
+            _cb(cr_q, 4, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_q, 5, ttnn.float32, FP32_TILE, np_q),
+            _cb(cr_q, 6, ttnn.float32, FP32_TILE, 1),
+            _cb(cr_q, 7, ttnn.float32, FP32_TILE, 1),
+            _cb(cr_q, 16, ttnn.bfloat16, BF_TILE, max_nd),
+            _cb(cr_q, 17, ttnn.bfloat16, BF_TILE, max_own),
+            # STRATA_MLA_KV (HAS_ROPE=0) on cr_kv (0,0)
+            _cb(cr_kv, 0, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 1, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 2, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr_kv, 3, ttnn.uint8, scr_kv, 1),
+            _cb(cr_kv, 8, ttnn.float32, FP32_TILE, 1),
+            _cb(cr_kv, 9, ttnn.float32, FP32_TILE, 1),
+            _cb(cr_kv, 10, ttnn.float32, FP32_TILE, 1),
+            _cb(cr_kv, 16, ttnn.bfloat16, BF_TILE, 1),
+        ]
+        ct_qr = [kt_q, np_q, 1, 0, 0]
+        for t in (qa_kva, qa_norm_w, qa_kva):
+            ct_qr.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_qw = [0]
+        ct_qw.extend(ttnn.TensorAccessorArgs(q_a_n).get_compile_time_args())
+        ct_kvr = [kt_q, l_tiles, 0]
+        for t in (qa_kva, kv_a_norm_w, qa_kva, qa_kva):
+            ct_kvr.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+        rd_q, cp_q, wr_q = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, t0, cnt in slices:
+            rd_q[c.x][c.y] = [qa_kva.buffer_address(), qa_norm_w.buffer_address(), qa_kva.buffer_address(), t0, cnt]
+            cp_q[c.x][c.y] = [cnt, eps_b, inv_q_b, 0]
+            wr_q[c.x][c.y] = [q_a_n.buffer_address(), t0, cnt]
+        rd_kv, cp_kv, wr_kv = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        rd_kv[0][0] = [qa_kva.buffer_address(), kv_a_norm_w.buffer_address(), qa_kva.buffer_address(), qa_kva.buffer_address()]
+        cp_kv[0][0] = [eps_b, inv_k_b]
+        wr_kv[0][0] = [kv_sh.buffer_address()]
+
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_wave4_src("fast_rmsnorm_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_q, compile_time_args=ct_qr, runtime_args=rd_q,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_wave4_src("fast_rmsnorm_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_q, compile_time_args=[np_q, 1, 0, 0, 0], runtime_args=cp_q,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                        fp32_dest_acc_en=True, dst_full_sync_en=False,
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_wave4_src("fast_rmsnorm_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_q, compile_time_args=ct_qw, runtime_args=wr_q,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_KV_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_kv, compile_time_args=ct_kvr, runtime_args=rd_kv,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_KV_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_kv, compile_time_args=[0], runtime_args=cp_kv,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                        fp32_dest_acc_en=True, dst_full_sync_en=False,
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_KV_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr_kv, compile_time_args=[l_tiles, 0], runtime_args=wr_kv,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for c, t0, cnt in slices:
+            prog.kernels[0].runtime_args[c.x][c.y] = [qa_kva.buffer_address(), qa_norm_w.buffer_address(), qa_kva.buffer_address(), t0, cnt]
+            prog.kernels[1].runtime_args[c.x][c.y] = [cnt, eps_b, inv_q_b, 0]
+            prog.kernels[2].runtime_args[c.x][c.y] = [q_a_n.buffer_address(), t0, cnt]
+        prog.kernels[3].runtime_args[0][0] = [qa_kva.buffer_address(), kv_a_norm_w.buffer_address(), qa_kva.buffer_address(), qa_kva.buffer_address()]
+        prog.kernels[4].runtime_args[0][0] = [eps_b, inv_k_b]
+        prog.kernels[5].runtime_args[0][0] = [kv_sh.buffer_address()]
+    ttnn.generic_op([qa_kva, qa_norm_w, kv_a_norm_w, q_a_n, kv_sh], prog)
+    return q_a_n, kv_sh
+
+
+def pack_rows_mla(q_abs_flat, *, h_loc: int = 16, head_dim: int = 512):
+    """16-core 0-sem pack [1,1,1,h_loc*head_dim] L1 -> [1,1,h_loc,head_dim] L1 TILE (replaces to_layout+reshape)."""
+    import ttnn
+    dev = q_abs_flat.device()
+    assert h_loc <= 16 and head_dim % TILE == 0
+    nt = head_dim // TILE
+    q_in = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, h_loc, head_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    key = ("bh_pack_rows_mla", _dev_key(dev), h_loc, head_dim, str(q_abs_flat.memory_config()))
+    prog = _PROGRAMS.get(key)
+    coords = _grid_coords(dev, nt)
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        cbs = [_cb(cr, 0, ttnn.bfloat16, BF_TILE, 1)]
+        ct_r = [h_loc, nt]
+        for t in (q_abs_flat, q_in):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        rd = ttnn.RuntimeArgs()
+        for t_idx, c in enumerate(coords):
+            rd[c.x][c.y] = [q_abs_flat.buffer_address(), q_in.buffer_address(), t_idx]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_mla_prep_pack.cpp", "STRATA_MLA_QCOPY_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for t_idx, c in enumerate(coords):
+            prog.kernels[0].runtime_args[c.x][c.y] = [q_abs_flat.buffer_address(), q_in.buffer_address(), t_idx]
+    ttnn.generic_op([q_abs_flat, q_in], prog)
+    return q_in
+
+
+def gated_add(yr_loc, sh_loc, sg_tile, *, sg_tile_off: int = 0, cores: int = 40, memory_config=None):
+    """16-core 0-sem fused y = yr + sigmoid(sg[sg_tile_off, 0]) * sh in L1."""
+    import ttnn
+    dev = yr_loc.device()
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    H = int(yr_loc.shape[-1])
+    assert H % TILE == 0
+    kt = H // TILE
+    nc = min(int(cores), kt)
+    sg_fp32 = 1 if sg_tile.dtype == ttnn.float32 else 0
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+
+    key = ("bh_gadd", _dev_key(dev), H, nc, sg_fp32, str(yr_loc.memory_config()), str(sh_loc.memory_config()), str(sg_tile.memory_config()), str(mc))
+    prog = _PROGRAMS.get(key)
+    coords = _grid_coords(dev, nc)
+    q, rem = divmod(kt, nc)
+    slices = []
+    cur = 0
+    for i in range(nc):
+        cnt = q + (1 if i < rem else 0)
+        slices.append((coords[i], cur, cnt))
+        cur += cnt
+
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        max_own = max(cnt for _, _, cnt in slices)
+        scr_b = (((64 + 2 * max_own * 128 + 63) & ~63) + max_own * BF_TILE + 63) & ~63
+        cbs = [_cb(cr, 0, ttnn.uint8, scr_b, 1)]
+        ct_r = [sg_fp32]
+        for t in (yr_loc, sh_loc, sg_tile, out):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        rd = ttnn.RuntimeArgs()
+        for c, t0, cnt in slices:
+            rd[c.x][c.y] = [yr_loc.buffer_address(), sh_loc.buffer_address(), sg_tile.buffer_address(), out.buffer_address(), t0, cnt, int(sg_tile_off)]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_gated_add.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for c, t0, cnt in slices:
+            prog.kernels[0].runtime_args[c.x][c.y] = [yr_loc.buffer_address(), sh_loc.buffer_address(), sg_tile.buffer_address(), out.buffer_address(), t0, cnt, int(sg_tile_off)]
+    ttnn.generic_op([yr_loc, sh_loc, sg_tile, out], prog)
+    return out
+
+
+def local_max16(y_loc, v_loc: int, *, cores: int = 32):
+    """16-core 0-sem exact TP4 local argmax over [1, 1, 1, >=v_loc] BF16 TILE -> [1, 1, 16, 16] uint32 RM."""
+    import ttnn
+    dev = y_loc.device()
+    nt = (int(v_loc) + TILE - 1) // TILE
+    nc = min(int(cores), nt)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, nc, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    key = ("bh_lmax16", _dev_key(dev), int(v_loc), nc, str(y_loc.memory_config()))
+    prog = _PROGRAMS.get(key)
+    coords = _grid_coords(dev, nc)
+    q, rem = divmod(nt, nc)
+    slices = []
+    cur = 0
+    for i in range(nc):
+        cnt = q + (1 if i < rem else 0)
+        slices.append((coords[i], i, cur, cnt))
+        cur += cnt
+
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        cbs = [_cb(cr, 0, ttnn.uint8, 4224, 1)]
+        ct_r = [int(v_loc)]
+        for t in (y_loc, out):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        rd = ttnn.RuntimeArgs()
+        for c, cid, t0, cnt in slices:
+            rd[c.x][c.y] = [y_loc.buffer_address(), out.buffer_address(), cid, t0, cnt]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_local_max16.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for c, cid, t0, cnt in slices:
+            prog.kernels[0].runtime_args[c.x][c.y] = [y_loc.buffer_address(), out.buffer_address(), cid, t0, cnt]
+    ttnn.generic_op([y_loc, out], prog)
+    return out
+
+
+def clamped_swiglu(gu, limit: float, *, memory_config=None):
+    """Zero-semaphore multicore fused slice + clamp(g, max=lim) + clamp(u, -lim, lim) + silu(g)*u for [1,1,1,2*I] BF16."""
+    import struct, ttnn
+    dev = gu.device()
+    two_i = int(gu.shape[-1])
+    assert two_i % 64 == 0, f"clamped_swiglu: width {two_i} must be multiple of 64"
+    i_dim = two_i // 2
+    nt = i_dim // 32
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, i_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    lim_bits = 0 if (limit is None or float(limit) <= 0.0) else struct.unpack("<I", struct.pack("<f", float(limit)))[0]
+    key = ("bh_clamped_swiglu_v1", id(dev), nt, lim_bits, str(gu.memory_config()), str(mc))
+    prog = _PROGRAMS.get(key)
+    a_gu = gu.buffer_address()
+    a_out = out.buffer_address()
+    g_sz = dev.compute_with_storage_grid_size()
+    gx = int(g_sz.x)
+    coords = [ttnn.CoreCoord(t % gx, t // gx) for t in range(nt)]
+    if prog is None:
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        cbs = [
+            _cb(crs, 0, ttnn.bfloat16, 2048, 1),
+            _cb(crs, 1, ttnn.bfloat16, 2048, 1),
+            _cb(crs, 16, ttnn.bfloat16, 2048, 1),
+        ]
+        ct_r = [nt] + list(ttnn.TensorAccessorArgs(gu).get_compile_time_args())
+        ct_w = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+        ct_c = [lim_bits]
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for t, c in enumerate(coords):
+            rd[c.x][c.y] = [a_gu, t]
+            wr[c.x][c.y] = [a_out, t]
+            cp[c.x][c.y] = []
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_clamped_swiglu_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_clamped_swiglu_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs, compile_time_args=ct_w, runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_clamped_swiglu_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=crs, compile_time_args=ct_c, runtime_args=cp,
+                    config=ccfg,
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd = prog.kernels[0].runtime_args
+        wr = prog.kernels[1].runtime_args
+        for t, c in enumerate(coords):
+            rd[c.x][c.y][0] = a_gu
+            wr[c.x][c.y][0] = a_out
+    ttnn.generic_op([gu, out], prog)
+    return out
+
+
+def reduce_add_rmsnorm_v2(
+    y_all,
+    x_res,
+    w_norm,
+    eps: float,
+    *,
+    cores: int | None = None,
+    memory_config=None,
+):
+    """Dual-NOC zero-copy direct-to-dense 0-sem Fused Reduce4 + Residual Add + RMSNorm -> (x_new, h_norm) in L1!"""
+    import ttnn
+    dev = y_all.device()
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    H = int(x_res.shape[-1])
+    assert int(y_all.shape[-1]) == 4 * H and H % TILE == 0
+    if (
+        y_all.memory_config().buffer_type != ttnn.BufferType.L1
+        or x_res.memory_config().buffer_type != ttnn.BufferType.L1
+        or mc.buffer_type != ttnn.BufferType.L1
+    ):
+        return reduce_add_rmsnorm(y_all, x_res, w_norm, eps, n_chips=4, cores=(cores or 16), memory_config=mc)
+
+    kt = H // TILE
+    np_cnt = (kt + 31) // 32
+    # Partition each 32-tile group cleanly so EVERY core stays inside ONE single dense tile (my_pt = t0 >> 5)!
+    if cores is None:
+        nc_target = 10 if kt == 80 else (16 if kt == 128 else 16)
+    else:
+        nc_target = int(cores)
+    slices = []
+    # Split each dense tile group [g0, g1) into equal-sized chunks (e.g. 8 or 4 tiles/core)
+    if kt == 80 and nc_target in (5, 10, 20):
+        step = kt // nc_target
+        for i in range(nc_target):
+            slices.append((i * step, step))
+    elif kt % nc_target == 0 and (kt // nc_target) <= 32 and all(((i * (kt // nc_target)) >> 5) == (((i + 1) * (kt // nc_target) - 1) >> 5) for i in range(nc_target)):
+        step = kt // nc_target
+        for i in range(nc_target):
+            slices.append((i * step, step))
+    else:
+        # Generic boundary-safe partition (splits at 32-tile boundaries)
+        for pt in range(np_cnt):
+            g0 = pt * 32
+            g1 = min(kt, g0 + 32)
+            glen = g1 - g0
+            step = 8 if glen >= 8 else glen
+            pos = g0
+            while pos < g1:
+                cnt = min(step, g1 - pos)
+                slices.append((pos, cnt))
+                pos += cnt
+
+    nc = len(slices)
+    coords = _grid_coords(dev, nc)
+    x_new = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    h_norm = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+
+    key = (
+        "bh_rar_v2", _dev_key(dev), H, nc, tuple(slices),
+        str(y_all.memory_config()), str(x_res.memory_config()), str(w_norm.memory_config()), str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    eps_b = _bits(eps)
+    inv_k_b = _bits(1.0 / float(H))
+    ya, xa, wa = y_all.buffer_address(), x_res.buffer_address(), w_norm.buffer_address()
+    oxa, oha = x_new.buffer_address(), h_norm.buffer_address()
+
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        max_own = max(cnt for _, cnt in slices)
+        cbs = [
+            _cb(cr, 0, ttnn.bfloat16, BF_TILE, np_cnt),         # cb_y0
+            _cb(cr, 1, ttnn.bfloat16, BF_TILE, np_cnt),         # cb_y1
+            _cb(cr, 2, ttnn.bfloat16, BF_TILE, np_cnt),         # cb_x
+            _cb(cr, 3, ttnn.bfloat16, BF_TILE, np_cnt),         # cb_y2
+            _cb(cr, 4, ttnn.bfloat16, BF_TILE, np_cnt),         # cb_y3
+            _cb(cr, 5, ttnn.bfloat16, BF_TILE, 1),              # cb_w
+            _cb(cr, 6, ttnn.bfloat16, BF_TILE, 1),              # cb_one
+            _cb(cr, 7, ttnn.float32, FP32_TILE, np_cnt),        # cb_sq
+            _cb(cr, 8, ttnn.float32, FP32_TILE, 1),             # cb_rsum
+            _cb(cr, 9, ttnn.float32, FP32_TILE, 1),             # cb_f
+            _cb(cr, 10, ttnn.bfloat16, BF_TILE, 1),             # cb_xnew
+            _cb(cr, 16, ttnn.bfloat16, BF_TILE, 1),             # cb_out_x
+            _cb(cr, 17, ttnn.bfloat16, BF_TILE, 1),             # cb_out_h
+            _cb(cr, 18, ttnn.bfloat16, BF_TILE, 2 * max_own + 1), # cb_wscr
+        ]
+        ct_r = [kt, np_cnt]
+        ct_w = [kt, np_cnt] + list(ttnn.TensorAccessorArgs(w_norm).get_compile_time_args())
+        ct_c = [np_cnt]
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, (t0, cnt) in zip(coords, slices):
+            rd[c.x][c.y] = [ya, xa]
+            wr[c.x][c.y] = [ya, wa, oxa, oha, t0, cnt]
+            cp[c.x][c.y] = [t0 >> 5, eps_b, inv_k_b]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_rar_v2_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_rar_v2_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_w, runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_rar_v2_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct_c, runtime_args=cp,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=False,
+                    ),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for c, (t0, cnt) in zip(coords, slices):
+            prog.kernels[0].runtime_args[c.x][c.y] = [ya, xa]
+            prog.kernels[1].runtime_args[c.x][c.y] = [ya, wa, oxa, oha, t0, cnt]
+            prog.kernels[2].runtime_args[c.x][c.y] = [t0 >> 5, eps_b, inv_k_b]
+    ttnn.generic_op([y_all, x_res, w_norm, x_new, h_norm], prog)
+    return x_new, h_norm

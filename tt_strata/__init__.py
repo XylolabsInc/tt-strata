@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""tt-strata: Strata v1.2 mixed-precision quantization, Tensix Blackhole kernels, and 4-chip runners."""
+
+__version__ = "0.1.0"

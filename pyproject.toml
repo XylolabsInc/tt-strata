@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tt-strata"
+version = "0.1.0"
+description = "Strata v1.2 mixed-precision quantization, zero-semaphore Tenstorrent Blackhole kernels, and 4-chip TP4+EP4 runners"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+authors = [{ name = "Xylolabs" }]
+keywords = ["tenstorrent", "tensix", "blackhole", "ttnn", "strata", "quantization", "moe", "llm"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "numpy",
+  "torch>=2.6",
+]
+
+[project.optional-dependencies]
+quant = [
+  "huggingface_hub>=0.30",
+  "safetensors>=0.5",
+  "zstandard>=0.23",
+]
+tensix = [
+  "huggingface_hub>=0.30",
+  "safetensors>=0.5",
+  "tokenizers>=0.21",
+  "ttnn==0.83.0; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.8",
+]
+
+[project.scripts]
+tt-strata-mckp = "tt_strata.quant.mckp_plan:main"
+tt-strata-build = "tt_strata.quant.build_strata:main"
+tt-strata-shard = "tt_strata.quant.shard_strata:main"
+tt-strata-sidecars = "tt_strata.quant.pack_sidecars:main"
+tt-strata-eval = "tt_strata.quant.eval_strata:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["tt_strata"]
+
+[tool.hatch.build.targets.sdist]
+include = ["tt_strata", "tests", "README.md", "DEVELOPMENT.md", "LICENSE", "NOTICE", "ORIGINS.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"

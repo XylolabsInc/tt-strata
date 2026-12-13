@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Target #3 Streaming FP8 -> Blackhole Native MCKP_2.55 (S3_K + S2_K) Packer for zai-org/GLM-5.3-Flash.
+
+Geometry: 45L (3 dense L0..2 + 42 MoE L3..44), H=4096, I=2048, E=288, k=8, 34x KDA + 11x NoPE MLA + Sinkhorn mHC.
+DRAM budget on QuietBox (4 x 31.8 GiB Blackhole p300c, TP2xPP2 [22, 23]):
+  - --s3-frac 0.30 (MCKP_2.55, 2.626 bpw): 93.1 GiB experts + ~8.1 GiB backbone = ~25.8 GiB/chip (6.0 GiB free!)
+  - --s3-frac 0.50 (MCKP_2.85, 2.850 bpw): 101.0 GiB experts + ~8.1 GiB backbone = ~27.8 GiB/chip (4.0 GiB free!)
+
+Streams 62 FP8 shards from HuggingFace zai-org/GLM-5.3-Flash, deletes each temp shard immediately after packing
+(keeping NVMe well under 120 GiB!), preserves full resume via pack_state.json, and stores pre-quantized FWHT-128
+(S3_K / S2_K codes + G=64 BF16 scales) per layer for <2s/layer Blackhole EP2 loading!
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import sys
+import threading
+import time
+import urllib.request
+
+import numpy as np
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+from tt_strata.runners import paths as _paths
+
+
+def _sf():
+    _paths.ensure_kernels_on_path()
+    from tt_strata.format import tensix_format as sf
+
+    return sf
+
+REPO = "zai-org/GLM-5.3-Flash"
+BASE_URL = f"https://huggingface.co/{REPO}/resolve/main"
+PREFIX = "model.language_model."
+H = 4096
+I_MOE = 2048
+E_MOE = 288
+FIRST_MOE_LAYER = 3
+N_LAYERS = 45
+
+RE_EXP = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$")
+RE_LAYER = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
+
+
+def deq_fp8_block128(w_fp8: torch.Tensor, s_inv: torch.Tensor) -> torch.Tensor:
+    M, K = w_fp8.shape
+    bm, bk = s_inv.shape
+    s_exp = s_inv.float().repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)[:M, :K]
+    return w_fp8.float() * s_exp
+
+
+def layer_s3_quota(layer_id: int, global_s3_frac: float) -> int:
+    """Layer-sensitivity MCKP quota: prioritize early (L3..7) & late (L40..44) layers for S3_K!"""
+    # Compute smooth weights across 42 MoE layers (L3..44) normalized to global_s3_frac
+    ws = []
+    for l in range(FIRST_MOE_LAYER, N_LAYERS):
+        if l <= 7 or l >= 40:
+            ws.append(1.6)
+        elif l <= 12 or l >= 35:
+            ws.append(1.15)
+        else:
+            ws.append(0.75)
+    mean_w = sum(ws) / len(ws)
+    frac = min(1.0, max(0.0, global_s3_frac * (ws[layer_id - FIRST_MOE_LAYER] / mean_w)))
+    # Keep even count so EP2 (even/odd experts across chips 0,1) stays balanced!
+    q = int(round(frac * E_MOE / 2.0)) * 2
+    return min(E_MOE, max(0, q))
+
+
+def pack_expert_codes_bytes(w_gu: torch.Tensor, w_dn: torch.Tensor, codec: int) -> tuple[bytes, bytes, bytes, bytes]:
+    """FWHT-128 rotate + quantize (gu [4096,4096], dn [4096,2048]) to compact Strata S2_K or S3_K bytes.
+
+    Returns (q_gu_packed_bytes, sc_gu_u16_bytes, q_dn_packed_bytes, sc_dn_u16_bytes) in bit-packed
+    byte representation ready for fast zero-FWHT Blackhole DRAM packing!
+    """
+    sf = _sf()
+    assert codec in (sf.CODEC_S2K, sf.CODEC_S3K)
+    w_gu_r = sf.fwht128(w_gu.float())
+    w_dn_r = sf.fwht128(w_dn.float())
+    q_gu, sc_gu = sf.quantize_to_strata_codes(w_gu_r, codec)  # q: uint8 [2I, H], sc: bf16 [2I, H//64]
+    q_dn, sc_dn = sf.quantize_to_strata_codes(w_dn_r, codec)  # q: uint8 [H, I],  sc: bf16 [H, I//64]
+
+    def _bitpack(q_u8: torch.Tensor, c: int) -> bytes:
+        arr = q_u8.to(torch.uint8).numpy().reshape(-1)
+        if c == sf.CODEC_S2K:
+            # 4 x 2-bit codes per byte
+            a4 = arr.reshape(-1, 4)
+            packed = (a4[:, 0] | (a4[:, 1] << 2) | (a4[:, 2] << 4) | (a4[:, 3] << 6)).astype(np.uint8)
+            return packed.tobytes()
+        # S3_K: 2-bit low plane (4 per byte) + 1-bit high plane (8 per byte)
+        lo = (arr & 3).reshape(-1, 4)
+        lo_p = (lo[:, 0] | (lo[:, 1] << 2) | (lo[:, 2] << 4) | (lo[:, 3] << 6)).astype(np.uint8)
+        hi = ((arr >> 2) & 1).reshape(-1, 8)
+        hi_p = np.zeros(hi.shape[0], dtype=np.uint8)
+        for b in range(8):
+            hi_p |= (hi[:, b] << b).astype(np.uint8)
+        return lo_p.tobytes() + hi_p.tobytes()
+
+    sc_gu_b = sc_gu.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+    sc_dn_b = sc_dn.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+    return _bitpack(q_gu, codec), sc_gu_b, _bitpack(q_dn, codec), sc_dn_b
+
+
+def unpack_expert_codes_bytes(
+    q_gu_b: bytes, sc_gu_b: bytes, q_dn_b: bytes, sc_dn_b: bytes, codec: int, H_dim: int = H, I_dim: int = I_MOE
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Inverse of pack_expert_codes_bytes -> (q_gu [2I,H] u8, sc_gu [2I,H//64] bf16, q_dn [H,I] u8, sc_dn [H,I//64] bf16)."""
+    sf = _sf()
+    def _unbitpack(raw: bytes, n_elems: int, c: int) -> torch.Tensor:
+        if c == sf.CODEC_S2K:
+            p = np.frombuffer(raw, dtype=np.uint8)
+            out = np.empty((p.size, 4), dtype=np.uint8)
+            for j in range(4):
+                out[:, j] = (p >> (2 * j)) & 3
+            return torch.from_numpy(out.reshape(n_elems).copy())
+        n_lo = n_elems // 4
+        lo = np.frombuffer(raw[:n_lo], dtype=np.uint8)
+        hi = np.frombuffer(raw[n_lo:], dtype=np.uint8)
+        out = np.empty(n_elems, dtype=np.uint8)
+        for j in range(4):
+            out[j::4] = (lo >> (2 * j)) & 3
+        for b in range(8):
+            out[b::8] |= (((hi >> b) & 1) << 2).astype(np.uint8)
+        return torch.from_numpy(out.copy())
+
+    q_gu = _unbitpack(q_gu_b, 2 * I_dim * H_dim, codec).reshape(2 * I_dim, H_dim)
+    q_dn = _unbitpack(q_dn_b, H_dim * I_dim, codec).reshape(H_dim, I_dim)
+    sc_gu = torch.from_numpy(np.frombuffer(sc_gu_b, dtype=np.uint16).copy()).view(torch.bfloat16).reshape(2 * I_dim, H_dim // 64)
+    sc_dn = torch.from_numpy(np.frombuffer(sc_dn_b, dtype=np.uint16).copy()).view(torch.bfloat16).reshape(H_dim, I_dim // 64)
+    return q_gu, sc_gu, q_dn, sc_dn
+
+
+def save_layer_mckp_pack(out_dir: Path, layer_id: int, experts_raw: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]], global_s3_frac: float, pool: ThreadPoolExecutor):
+    """Assign S3_K vs S2_K across 288 experts by Frobenius norm salience & write layer_XX.mckp.bin + .json."""
+    quota = layer_s3_quota(layer_id, global_s3_frac)
+    # Balance even vs odd experts (EP2) cleanly!
+    even_e = sorted([e for e in range(E_MOE) if e % 2 == 0], key=lambda e: float(experts_raw[e][2].float().norm()), reverse=True)
+    odd_e = sorted([e for e in range(E_MOE) if e % 2 == 1], key=lambda e: float(experts_raw[e][2].float().norm()), reverse=True)
+    s3_set = set(even_e[: quota // 2]) | set(odd_e[: quota // 2])
+    sf = _sf()
+    codecs = [sf.CODEC_S3K if e in s3_set else sf.CODEC_S2K for e in range(E_MOE)]
+
+    def _one(e: int):
+        wg, wu, wd = experts_raw[e]
+        w_gu = torch.cat([wg, wu], dim=0).contiguous()
+        return e, codecs[e], pack_expert_codes_bytes(w_gu, wd, codecs[e])
+
+    records = []
+    bin_path = out_dir / f"layer_{layer_id:02d}.mckp.bin"
+    meta_path = out_dir / f"layer_{layer_id:02d}.mckp.json"
+    cur = 0
+    with open(bin_path, "wb") as fb:
+        for e, c_id, (qgu, sgu, qdn, sdn) in pool.map(_one, range(E_MOE)):
+            rec = {"e": e, "codec": c_id, "off": cur, "lens": [len(qgu), len(sgu), len(qdn), len(sdn)]}
+            fb.write(qgu); fb.write(sgu); fb.write(qdn); fb.write(sdn)
+            cur += sum(rec["lens"])
+            records.append(rec)
+    meta_path.write_text(json.dumps({"layer": layer_id, "H": H, "I": I_MOE, "E": E_MOE, "s3_count": len(s3_set), "bytes": cur, "records": records}))
+    return len(s3_set), cur
+
+
+def download_file(url: str, dst: Path, retries: int = 5):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "python-urllib/3"})
+            with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
+                while True:
+                    buf = r.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    f.write(buf)
+            tmp.replace(dst)
+            return
+        except Exception:
+            if attempt == retries - 1:
+                raise
+            time.sleep(min(2**attempt, 16))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-store", default=_paths.default_store_dir("glm53_store"))
+    ap.add_argument("--dl-tmp", default=_paths.default_cache_dir("glm53_dl_tmp"))
+    ap.add_argument("--s3-frac", type=float, default=0.30, help="Global S3_K fraction (0.30=MCKP_2.55 -> 25.8 GiB/chip; 0.50 -> 27.8 GiB/chip)")
+    ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if args.dry_run:
+        tot_s3 = sum(layer_s3_quota(l, args.s3_frac) for l in range(FIRST_MOE_LAYER, N_LAYERS))
+        tot_e = (N_LAYERS - FIRST_MOE_LAYER) * E_MOE
+        # Bytes per expert in Blackhole Fix A format: S2_K = 7.08 MB, S3_K = 10.22 MB
+        s2_b = int(2.25 / 8 * (3 * H * I_MOE))
+        s3_b = int(3.25 / 8 * (3 * H * I_MOE))
+        exp_gib = (tot_s3 * s3_b + (tot_e - tot_s3) * s2_b) / (1024**3)
+        print(json.dumps({
+            "model": REPO, "s3_frac_target": args.s3_frac, "s3_frac_actual": round(tot_s3 / tot_e, 4),
+            "s3_experts": tot_s3, "s2_experts": tot_e - tot_s3, "experts_gib": round(exp_gib, 2),
+            "per_chip_4xBH_gib_est": round(exp_gib / 4.0 + 2.5, 2), "free_per_chip_gib_est": round(31.8 - (exp_gib / 4.0 + 2.5), 2),
+        }, indent=2))
+        return
+
+    store = Path(args.out_store)
+    dl_tmp = Path(args.dl_tmp)
+    (store / "dense").mkdir(parents=True, exist_ok=True)
+    (store / "experts").mkdir(parents=True, exist_ok=True)
+    dl_tmp.mkdir(parents=True, exist_ok=True)
+
+    for fn in ("config.json", "tokenizer.json", "model.safetensors.index.json"):
+        p = store / fn
+        if not p.exists():
+            download_file(f"{BASE_URL}/{fn}", p)
+    idx = json.loads((store / "model.safetensors.index.json").read_text())["weight_map"]
+
+    state_path = store / "pack_state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+    done_shards = set(state["done_shards"])
+
+    # Group text keys by shard & count expected dense keys per layer (skip MTP layer >= N_LAYERS)
+    def _keep_key(k: str) -> bool:
+        if k == "lm_head.weight":
+            return True
+        if not k.startswith(PREFIX):
+            return False
+        m = RE_LAYER.match(k)
+        if m and int(m.group(1)) >= N_LAYERS:
+            return False
+        return True
+
+    all_shards = sorted({sh for k, sh in idx.items() if _keep_key(k)})
+    layer_dense_exp = defaultdict(set)
+    for k in idx:
+        if not _keep_key(k):
+            continue
+        if RE_EXP.match(k) or k.endswith(".weight_scale_inv"):
+            continue
+        m = RE_LAYER.match(k)
+        if m:
+            layer_dense_exp[int(m.group(1))].add(k)
+
+    todo_shards = [s for s in all_shards if s not in done_shards]
+    print(f"[GLM53] {len(done_shards)}/{len(all_shards)} shards done, {len(todo_shards)} remaining | s3_frac={args.s3_frac}", flush=True)
+
+    # Background 1-shard prefetch thread
+    q: queue.Queue = queue.Queue(maxsize=1)
+    dl_err = []
+
+    def _prefetch():
+        for sh in todo_shards:
+            dst = dl_tmp / sh
+            try:
+                t0 = time.time()
+                download_file(f"{BASE_URL}/{sh}", dst)
+                mbps = (dst.stat().st_size * 8 / 1e6) / max(time.time() - t0, 1e-6)
+                print(f"  [DL] {sh} ({dst.stat().st_size/1e6:.0f} MB @ {mbps:.0f} Mbps)", flush=True)
+                q.put((sh, dst))
+            except Exception as e:
+                dl_err.append((sh, repr(e)))
+                q.put(None)
+                return
+        q.put(None)
+
+    threading.Thread(target=_prefetch, daemon=True).start()
+
+    pending_dense: dict[int, dict[str, torch.Tensor]] = defaultdict(dict)
+    pending_global: dict[str, torch.Tensor] = {}
+    pending_fp8_scales: dict[str, torch.Tensor] = {}
+    pending_fp8_weights: dict[str, torch.Tensor] = {}
+    pending_exp: dict[int, dict[int, dict[str, torch.Tensor]]] = defaultdict(lambda: defaultdict(dict))
+
+    pool = ThreadPoolExecutor(max_workers=args.workers)
+    t_start = time.time()
+    n_done_run = 0
+    try:
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            sh, sh_path = item
+            with safe_open(str(sh_path), framework="pt", device="cpu") as f:
+                keys = list(f.keys())
+                for k in keys:
+                    if not _keep_key(k):
+                        continue
+                    t = f.get_tensor(k)
+                    me = RE_EXP.match(k)
+                    if me:
+                        lay, eid, proj, kind = int(me.group(1)), int(me.group(2)), me.group(3), me.group(4)
+                        pending_exp[lay][eid][f"{proj}.{kind}"] = t
+                        continue
+                    # Non-expert dense/global FP8 or BF16/F32
+                    if k.endswith(".weight_scale_inv"):
+                        base_k = k[: -len("_scale_inv")]
+                        if base_k in pending_fp8_weights:
+                            deq = deq_fp8_block128(pending_fp8_weights.pop(base_k), t).to(torch.bfloat16)
+                            ml = RE_LAYER.match(base_k)
+                            (pending_dense[int(ml.group(1))] if ml else pending_global)[base_k] = deq
+                        else:
+                            pending_fp8_scales[base_k] = t
+                    elif t.dtype == torch.float8_e4m3fn:
+                        if k in pending_fp8_scales:
+                            deq = deq_fp8_block128(t, pending_fp8_scales.pop(k)).to(torch.bfloat16)
+                            ml = RE_LAYER.match(k)
+                            (pending_dense[int(ml.group(1))] if ml else pending_global)[k] = deq
+                        else:
+                            pending_fp8_weights[k] = t
+                    else:
+                        ml = RE_LAYER.match(k)
+                        (pending_dense[int(ml.group(1))] if ml else pending_global)[k] = t
+
+            # Flush any complete MoE layer (all 288 experts x 6 tensors)
+            for lay in list(pending_exp.keys()):
+                ed = pending_exp[lay]
+                if len(ed) == E_MOE and all(len(v) == 6 for v in ed.values()):
+                    exps_f32 = {
+                        e: (
+                            deq_fp8_block128(ed[e]["gate_proj.weight"], ed[e]["gate_proj.weight_scale_inv"]),
+                            deq_fp8_block128(ed[e]["up_proj.weight"], ed[e]["up_proj.weight_scale_inv"]),
+                            deq_fp8_block128(ed[e]["down_proj.weight"], ed[e]["down_proj.weight_scale_inv"]),
+                        )
+                        for e in range(E_MOE)
+                    }
+                    del pending_exp[lay]
+                    s3_cnt, n_bytes = save_layer_mckp_pack(store / "experts", lay, exps_f32, args.s3_frac, pool)
+                    del exps_f32
+                    if lay not in state["done_layers_exp"]:
+                        state["done_layers_exp"].append(lay)
+                    print(f"  [GLM53 LAYER EXP DONE] L{lay:02d} (288/288: {s3_cnt} S3_K + {E_MOE-s3_cnt} S2_K = {n_bytes/1e9:.2f} GB)", flush=True)
+
+            # Flush any complete dense layer
+            for lay in list(pending_dense.keys()):
+                if len(pending_dense[lay]) == len(layer_dense_exp[lay]):
+                    save_file(pending_dense.pop(lay), str(store / f"dense/layer_{lay:02d}.safetensors"))
+
+            sh_path.unlink(missing_ok=True)
+            done_shards.add(sh)
+            n_done_run += 1
+            state["done_shards"] = sorted(done_shards)
+            state_path.write_text(json.dumps(state, indent=2))
+            el = time.time() - t_start
+            eta_m = (el / n_done_run) * (len(todo_shards) - n_done_run) / 60.0
+            print(f"[GLM53 {len(done_shards):2d}/{len(all_shards)}] {sh} done | exp_layers={len(state['done_layers_exp'])}/42 | elapsed={el/60:.1f}m ETA={eta_m:.1f}m", flush=True)
+    finally:
+        pool.shutdown(wait=True)
+        if pending_global:
+            gp = store / "dense/global.safetensors"
+            if gp.exists():
+                with safe_open(str(gp), framework="pt", device="cpu") as f:
+                    for k in f.keys():
+                        pending_global.setdefault(k, f.get_tensor(k))
+            save_file(pending_global, str(gp))
+        for lay, d in pending_dense.items():
+            lp = store / f"dense/layer_{lay:02d}.safetensors"
+            if lp.exists():
+                with safe_open(str(lp), framework="pt", device="cpu") as f:
+                    for k in f.keys():
+                        d.setdefault(k, f.get_tensor(k))
+            save_file(d, str(lp))
+
+    if dl_err:
+        raise RuntimeError(f"Download errors: {dl_err}")
+    print(f"PACK_GLM53_MCKP_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state['done_layers_exp'])}/42", flush=True)
+
+
+if __name__ == "__main__":
+    main()

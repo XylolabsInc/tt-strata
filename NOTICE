@@ -1,0 +1,12 @@
+tt-strata
+Copyright 2026 Xylolabs
+
+This product includes software developed at Xylolabs (https://github.com/XylolabsInc).
+
+The following bundled Tensix compute helper header follows upstream Tenstorrent tt-metal
+(https://github.com/tenstorrent/tt-metal, Apache License, Version 2.0):
+
+- tt_strata/kernels/cpp/dense_ops.h
+  Copyright (c) 2025-2026 Tenstorrent USA, Inc., modified by Xylolabs, 2026;
+  follows tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_silu.h and
+  models/demos/gpt_oss/tt/fused_decode/kernels/stream_gate_up_compute.cpp (v0.81.1).

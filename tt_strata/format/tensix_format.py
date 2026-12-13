@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Generalized Strata v1.2 format, FWHT-128, Fix A compact G=64 scale packing,
+and zero-waste shared tail code-tile packing for Blackhole Tensix."""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+TILE = 32
+GROUP_G = 64
+GT = GROUP_G // TILE
+FWHT_BLOCK = 128
+
+CODEC_BFP4_R = 0
+CODEC_S15 = 1
+CODEC_S2K = 2
+CODEC_S3K = 3
+
+CODEC_NAME = {
+    CODEC_BFP4_R: "BFP4_R",
+    CODEC_S15: "S1.5",
+    CODEC_S2K: "S2_K",
+    CODEC_S3K: "S3_K",
+}
+
+NPU_TILE_BYTES = {
+    CODEC_BFP4_R: 576,
+    CODEC_S15: 256,
+    CODEC_S2K: 256,
+    CODEC_S3K: 384,
+}
+
+_H128_CACHE: Dict[Tuple[str, torch.dtype], torch.Tensor] = {}
+
+
+def sylvester(n: int) -> torch.Tensor:
+    h = torch.tensor([[1.0]], dtype=torch.float64)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    return h
+
+
+def get_h128(device: torch.device | str = "cpu", dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    key = (str(device), dtype)
+    if key not in _H128_CACHE:
+        h = sylvester(FWHT_BLOCK) / math.sqrt(float(FWHT_BLOCK))
+        _H128_CACHE[key] = h.to(device=device, dtype=dtype).contiguous()
+    return _H128_CACHE[key]
+
+
+def fwht128(x: torch.Tensor) -> torch.Tensor:
+    *lead, k = x.shape
+    assert k % FWHT_BLOCK == 0, f"K={k} must be divisible by {FWHT_BLOCK}"
+    h = get_h128(x.device, x.dtype)
+    return torch.matmul(x.reshape(*lead, k // FWHT_BLOCK, FWHT_BLOCK), h).reshape(*lead, k)
+
+
+def dequantize_strata_codes(q: torch.Tensor, scales_g64: torch.Tensor, code: int) -> torch.Tensor:
+    s = scales_g64.float().repeat_interleave(GROUP_G, dim=1)
+    if code == CODEC_S15:
+        return q.float() * s
+    if code == CODEC_S2K:
+        return (2.0 * q.float() - 3.0) * s
+    if code == CODEC_S3K:
+        return (2.0 * q.float() - 7.0) * s
+    raise ValueError(f"Unsupported code: {code}")
+
+
+def quantize_to_strata_codes(W_rot: torch.Tensor, code: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    rows, cols = W_rot.shape
+    assert cols % GROUP_G == 0, W_rot.shape
+    w = W_rot.float().reshape(rows, cols // GROUP_G, GROUP_G)
+
+    if code == CODEC_S15:
+        s = w.abs().mean(dim=-1, keepdim=True).clamp_min(1e-8) * 1.4
+        for _ in range(4):
+            q = torch.clamp(torch.round(w / s), -1.0, 1.0)
+            num = (w * q).sum(dim=-1, keepdim=True)
+            den = (q * q).sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            s = (num / den).clamp_min(1e-8)
+        q = torch.clamp(torch.round(w / s), -1.0, 1.0).to(torch.int8)
+        return q.reshape(rows, cols), s.squeeze(-1).contiguous()
+
+    if code in (CODEC_S2K, CODEC_S3K):
+        bits = 2 if code == CODEC_S2K else 3
+        levels = (1 << bits) - 1
+        half = 0.5 * levels
+        amax = w.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+        eff = amax / half
+        for _ in range(4):
+            b = torch.clamp(torch.round(w / eff + half), 0.0, float(levels))
+            v = b - half
+            num = (w * v).sum(dim=-1, keepdim=True)
+            den = (v * v).sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            eff = (num / den).clamp_min(1e-8)
+        b = torch.clamp(torch.round(w / eff + half), 0.0, float(levels)).to(torch.int8)
+        return b.reshape(rows, cols), (0.5 * eff).squeeze(-1).contiguous()
+
+    raise ValueError(f"Unsupported quantize code: {code}")
+
+
+def _to_faces(mat_kn: torch.Tensor) -> torch.Tensor:
+    k, n = mat_kn.shape
+    assert k % TILE == 0 and n % TILE == 0, mat_kn.shape
+    return (
+        mat_kn.reshape(k // 32, 32, n // 32, 32)
+        .permute(0, 2, 1, 3)
+        .reshape(k // 32, n // 32, 2, 16, 2, 16)
+        .permute(0, 1, 2, 4, 3, 5)
+        .reshape(k // 32, n // 32, 1024)
+    )
+
+
+def pack_bfp2c_tiles(trits_kn: torch.Tensor) -> torch.Tensor:
+    v = _to_faces(trits_kn.to(torch.int16))
+    c = ((v < 0).to(torch.int16) * 2 + (v != 0).to(torch.int16)).to(torch.uint8)
+    return c[..., 0::4] | (c[..., 1::4] << 2) | (c[..., 2::4] << 4) | (c[..., 3::4] << 6)
+
+
+def pack_scales_compact_bank(scales_n_g: torch.Tensor) -> torch.Tensor:
+    """Fix A: Pack G=64 scales [bnc*32, G_cnt] with ZERO padding waste across NP passes.
+
+    Pass p has R_act = min(32, G_cnt - 32*p) active rows, stored as [bnc, R_act * 64] uint8:
+      - R_act <= 16: [Face0 (R_act*32 B), Face1 (R_act*32 B)]
+      - 16 < R_act <= 32: [Face0 (512 B), Face1 (512 B), Face2 ((R_act-16)*32 B), Face3 ((R_act-16)*32 B)]
+    """
+    n_out, g_cnt = scales_n_g.shape
+    assert n_out % TILE == 0
+    bnc = n_out // TILE
+    s_gn = scales_n_g.T.contiguous().to(torch.bfloat16)  # [g_cnt, n_out]
+    np_cnt = (g_cnt + 31) // 32
+    chunks = []
+    for p in range(np_cnt):
+        r0 = p * 32
+        r1 = min(g_cnt, r0 + 32)
+        r_act = r1 - r0
+        sub = s_gn[r0:r1].reshape(r_act, bnc, 32).permute(1, 0, 2).contiguous()  # [bnc, r_act, 32]
+        if r_act <= 16:
+            f0 = sub[:, :, :16].reshape(bnc, -1)
+            f1 = sub[:, :, 16:].reshape(bnc, -1)
+            pb = torch.cat([f0, f1], dim=1).contiguous().view(torch.uint8).reshape(-1)
+        else:
+            f0 = sub[:, :16, :16].reshape(bnc, -1)
+            f1 = sub[:, :16, 16:].reshape(bnc, -1)
+            f2 = sub[:, 16:, :16].reshape(bnc, -1)
+            f3 = sub[:, 16:, 16:].reshape(bnc, -1)
+            pb = torch.cat([f0, f1, f2, f3], dim=1).contiguous().view(torch.uint8).reshape(-1)
+        chunks.append(pb)
+    return torch.cat(chunks) if len(chunks) > 1 else chunks[0]
+
+
+def pack_strata_bank_codes(bits_kn_bank: torch.Tensor, codec: int) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Pack one bank slice [K, bnc*32] for S2_K or S3_K with zero-waste shared tail tiles.
+
+    Supports any KT = K // 32 divisible by 4 (e.g. 16, 20, 24, 64, 80, 128)!
+    Returns (w_bytes_u8, h_bytes_u8_or_None).
+    """
+    k, n = bits_kn_bank.shape
+    kt, bnc = k // TILE, n // TILE
+    assert kt % 4 == 0, f"KT={kt} must be a multiple of 4"
+    f = _to_faces(bits_kn_bank.to(torch.int64))  # [KT, bnc, 1024]
+    n_full16 = kt // 16
+    rem16 = kt % 16
+    assert rem16 in (0, 4, 8), f"Unsupported REM16={rem16} for KT={kt}"
+    n_full32 = kt // 32
+    has_half16 = (n_full16 & 1) != 0
+
+    lo = f & 3
+    w_parts = []
+    if n_full16 > 0:
+        lo16 = lo[: n_full16 * 16].reshape(n_full16, 16, bnc, 1024).permute(0, 2, 3, 1)
+        lo_w = torch.zeros((n_full16, bnc, 1024), dtype=torch.int64)
+        for j in range(16):
+            lo_w |= lo16[..., j] << (2 * j)
+        w_parts.append(lo_w.to(torch.uint32).contiguous().view(torch.uint8).reshape(-1))
+
+    if rem16 > 0:
+        c_per_lo = 16 // rem16
+        n_lo_tail = (bnc + c_per_lo - 1) // c_per_lo
+        lo_tail = torch.zeros((n_lo_tail, 1024), dtype=torch.int64)
+        k_base = n_full16 * 16
+        for c in range(bnc):
+            t = c // c_per_lo
+            k0 = (c % c_per_lo) * rem16
+            for j in range(rem16):
+                lo_tail[t] |= lo[k_base + j, c] << (2 * (k0 + j))
+        w_parts.append(lo_tail.to(torch.uint32).contiguous().view(torch.uint8).reshape(-1))
+
+    w_bytes = torch.cat(w_parts) if len(w_parts) > 1 else w_parts[0]
+    if codec == CODEC_S2K:
+        return w_bytes, None
+
+    assert codec == CODEC_S3K
+    hi = (f >> 2) & 1
+    h_parts = []
+    if n_full32 > 0:
+        hi32 = hi[: n_full32 * 32].reshape(n_full32, 32, bnc, 1024).permute(0, 2, 3, 1)
+        hi_w = torch.zeros((n_full32, bnc, 1024), dtype=torch.int64)
+        for j in range(32):
+            hi_w |= hi32[..., j] << j
+        h_parts.append(hi_w.to(torch.uint32).contiguous().view(torch.uint8).reshape(-1))
+
+    if has_half16:
+        n_half = (bnc + 1) // 2
+        hi_half = torch.zeros((n_half, 1024), dtype=torch.int64)
+        k_base = n_full32 * 32
+        for c in range(bnc):
+            t = c >> 1
+            h0 = (c & 1) * 16
+            for j in range(16):
+                hi_half[t] |= hi[k_base + j, c] << (h0 + j)
+        h_parts.append(hi_half.to(torch.uint32).contiguous().view(torch.uint8).reshape(-1))
+
+    if rem16 > 0:
+        c_per_hi = 32 // rem16
+        n_hi_tail = (bnc + c_per_hi - 1) // c_per_hi
+        hi_tail = torch.zeros((n_hi_tail, 1024), dtype=torch.int64)
+        k_base = n_full16 * 16
+        for c in range(bnc):
+            t = c // c_per_hi
+            h0 = (c % c_per_hi) * rem16
+            for j in range(rem16):
+                hi_tail[t] |= hi[k_base + j, c] << (h0 + j)
+        h_parts.append(hi_tail.to(torch.uint32).contiguous().view(torch.uint8).reshape(-1))
+
+    h_bytes = torch.cat(h_parts) if len(h_parts) > 1 else h_parts[0]
+    return w_bytes, h_bytes
+
+
+def strata_moe_layer_ref(
+    x: torch.Tensor,
+    w_gu_deq: torch.Tensor,
+    w_dn_deq: torch.Tensor,
+    inv_sxd: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    x_f = x.to(torch.bfloat16).float().reshape(1, -1)
+    x_rot = fwht128(x_f)
+    k = ids.numel()
+    H = x_f.shape[-1]
+    I = w_dn_deq.shape[-1]
+    h_rot_list = []
+    y = torch.zeros((1, H), dtype=torch.float32)
+    for s in range(k):
+        e = int(ids[s].item())
+        ws = float(weights[s].item())
+        gu = x_rot @ w_gu_deq[e].float().T
+        g, u = gu[:, :I], gu[:, I:]
+        h = F.silu(g) * u * ws
+        h_s = h * inv_sxd[e].to(torch.bfloat16).float().unsqueeze(0)
+        h_r = fwht128(h_s)
+        h_rot_list.append(h_r.squeeze(0))
+        y = y + h_r @ w_dn_deq[e].float().T
+    return y, x_rot, torch.stack(h_rot_list, dim=0)

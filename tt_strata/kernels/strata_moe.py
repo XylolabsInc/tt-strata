@@ -1,0 +1,2057 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""strata_moe.py: Generalized 100% on-NPU mixed-precision Strata v1.2 MoE ops for Blackhole.
+
+Supports arbitrary (H, I, E, k) shapes (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Ling-3.2-air, GLM-5.3-Flash),
+8 DRAM banks on Blackhole, Fix A compact G=64 scale tiles, and zero-waste S2_K/S3_K tail packing.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import math
+import os
+import struct
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import torch
+import ttnn
+
+from tt_strata.format.tensix_format import (
+    CODEC_BFP4_R,
+    CODEC_S15,
+    CODEC_S2K,
+    CODEC_S3K,
+    TILE,
+    get_h128,
+    pack_bfp2c_tiles,
+    pack_scales_compact_bank,
+    pack_strata_bank_codes,
+)
+
+KERNELS = Path(__file__).parent / "cpp"
+
+BF_TILE = 2048
+FP32_TILE = 4096
+U32_TILE = 4096
+BFP4_TB = 576
+BFP8_TB = 1088
+BFP2_TB = 320
+BFP2_DB = 256
+
+_SOURCES: Dict[Tuple[str, str], str] = {}
+_PROGRAMS: Dict[tuple, ttnn.ProgramDescriptor] = {}
+_H128_DEV: Dict[int, object] = {}
+
+
+def _source(filename: str, role_define: str) -> str:
+    key = (filename, role_define)
+    if key not in _SOURCES:
+        txt = (KERNELS / filename).read_text()
+        if '#include "strata_compat.h"' in txt:
+            txt = txt.replace('#include "strata_compat.h"', (KERNELS / "strata_compat.h").read_text())
+        _SOURCES[key] = f"#define {role_define} 1\n{txt}"
+    return _SOURCES[key]
+
+
+def _cb(cores, index: int, dtype, page_size: int, pages: int):
+    return ttnn.CBDescriptor(
+        total_size=page_size * pages,
+        core_ranges=cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_size)
+        ],
+    )
+
+
+def _dram_banks(device, max_banks: Optional[int] = None) -> int:
+    g = device.dram_grid_size()
+    n = int(g.x * g.y)
+    return min(n, max_banks) if max_banks else n
+
+
+def _bank_grid(banks: int):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))])
+
+
+def _place_cores(device, banks: int, cpb: int) -> List[Tuple[ttnn.CoreCoord, int, int]]:
+    g = device.compute_with_storage_grid_size()
+    assert g.x * g.y >= banks * cpb, f"Grid {g.x}x{g.y} too small for {banks}*{cpb}"
+    try:
+        best = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)
+    except (RuntimeError, AttributeError):
+        best = None
+    if best is None or len(best) < banks:
+        all_cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+        out: List[Tuple[ttnn.CoreCoord, int, int]] = []
+        idx = 0
+        for b in range(banks):
+            for j in range(cpb):
+                out.append((all_cores[idx], b, j))
+                idx += 1
+        return out
+    free = {(cx, cy) for cx in range(g.x) for cy in range(g.y)}
+    per_bank: List[List[ttnn.CoreCoord]] = [[] for _ in range(banks)]
+    for _j in range(cpb):
+        for b in range(banks):
+            o = best[b]
+            cx, cy = min(free, key=lambda f, o=o: (abs(f[0] - o.x) + abs(f[1] - o.y), f[1], f[0]))
+            free.discard((cx, cy))
+            per_bank[b].append(ttnn.CoreCoord(cx, cy))
+    out = []
+    for b in range(banks):
+        for j in range(cpb):
+            out.append((per_bank[b][j], b, j))
+    return out
+
+
+def _fwht_work_x(device, n_blocks: int) -> List[Tuple[ttnn.CoreCoord, int, int]]:
+    g = device.compute_with_storage_grid_size()
+    ncores = min(n_blocks, g.x * g.y)
+    while (n_blocks + ncores - 1) // ncores > 16:
+        ncores += 1
+    all_cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+    q, r = divmod(n_blocks, ncores)
+    out = []
+    cur = 0
+    for i in range(ncores):
+        cnt = q + (1 if i < r else 0)
+        out.append((all_cores[i], cur, cnt))
+        cur += cnt
+    return out
+
+
+def _fwht_work_sxd(device, k: int, I: int) -> List[Tuple[ttnn.CoreCoord, int, int]]:
+    """Assign each core <= 4 blocks belonging to EXACTLY ONE expert so inv_sxd read is 1 page and write is 1 barrier!"""
+    g = device.compute_with_storage_grid_size()
+    bpe = I // 128
+    splits = (bpe + 3) // 4
+    while k * splits > g.x * g.y and splits > 1:
+        splits -= 1
+    all_cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+    out = []
+    idx = 0
+    for s in range(k):
+        q, r = divmod(bpe, splits)
+        off = s * bpe
+        for sp in range(splits):
+            cnt = q + (1 if sp < r else 0)
+            out.append((all_cores[idx], off, cnt))
+            off += cnt
+            idx += 1
+    return out
+
+
+def _align64(n: int) -> int:
+    return (n + 63) & ~63
+
+
+def default_gu_ps(I: int, banks: int) -> int:
+    pairs = I // TILE
+    max_bp = (pairs + banks - 1) // banks
+    if max_bp <= 3:
+        return 1
+    if max_bp == 8:
+        return 4  # exact 2 pairs/core uniform!
+    return (max_bp + 2) // 3
+
+
+def default_dn_kw(I: int) -> int:
+    it = I // TILE
+    for kw in (8, 10, 6, 4):
+        if it % kw == 0 and (it // kw) % 2 == 0:
+            return kw
+    raise ValueError(f"Cannot pick even-NCH KW for I={I} (IT={it})")
+
+
+def _bfp4_tiles_bytes(w_kn: torch.Tensor) -> torch.Tensor:
+    k, n = w_kn.shape
+    assert k % TILE == 0 and n % TILE == 0, w_kn.shape
+    kt, nt = k // TILE, n // TILE
+    x = (
+        w_kn.float()
+        .reshape(kt, 32, nt, 32)
+        .permute(0, 2, 1, 3)
+        .reshape(kt, nt, 2, 16, 2, 16)
+        .permute(0, 1, 2, 4, 3, 5)
+        .reshape(kt, nt, 64, 16)
+    )
+    amax = x.abs().amax(dim=-1, keepdim=True)
+    nz = amax > 0
+    e_raw = torch.where(nz, torch.floor(torch.log2(amax.clamp_min(1e-38))) + 127.0, torch.zeros_like(amax))
+    e_raw = e_raw.clamp(0.0, 255.0)
+    e_step = torch.pow(2.0, e_raw - 129.0)
+    bump = nz & (torch.round(amax / e_step.clamp_min(1e-38)) >= 8.0) & (e_raw < 255.0)
+    exp = torch.where(bump, e_raw + 1.0, e_raw)
+    step = torch.pow(2.0, exp - 129.0)
+    mag = torch.where(nz, torch.round(x.abs() / step.clamp_min(1e-38)).clamp(0.0, 7.0), torch.zeros_like(x))
+    sgn = (x < 0) & (mag > 0)
+    nib = (sgn.to(torch.uint8) << 3) | mag.to(torch.uint8)
+    nib_flat = nib.reshape(kt, nt, 1024)
+    body = nib_flat[..., 0::2] | (nib_flat[..., 1::2] << 4)
+    head = exp.squeeze(-1).to(torch.uint8)
+    return torch.cat([head, body], dim=-1).contiguous()
+
+
+def bfp4_dequant_ref(bfp4_bytes: torch.Tensor) -> torch.Tensor:
+    kt, nt, _ = bfp4_bytes.shape
+    head = bfp4_bytes[..., :64].to(torch.int32)
+    body = bfp4_bytes[..., 64:]
+    lo = body & 0x0F
+    hi = body >> 4
+    nibs = torch.stack([lo, hi], dim=-1).reshape(kt, nt, 64, 16)
+    sgn = torch.where((nibs & 8) != 0, -1.0, 1.0)
+    mag = (nibs & 7).float()
+    scale = torch.where(head > 0, torch.pow(2.0, head.float() - 129.0), torch.zeros_like(head.float()))
+    vals = sgn * mag * scale.unsqueeze(-1)
+    return (
+        vals.reshape(kt, nt, 2, 2, 16, 16)
+        .permute(0, 2, 4, 1, 3, 5)
+        .reshape(kt * 32, nt * 32)
+        .contiguous()
+    )
+
+
+def fwht128_matrix(device):
+    key = id(device)
+    if key not in _H128_DEV:
+        h = get_h128("cpu", torch.bfloat16).reshape(1, 1, 128, 128).contiguous()
+        is_mesh = hasattr(device, "get_num_devices") and int(device.get_num_devices()) > 1
+        _H128_DEV[key] = ttnn.from_torch(
+            h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **({"mesh_mapper": ttnn.ReplicateTensorToMesh(device)} if is_mesh else {}),
+        )
+    return _H128_DEV[key]
+
+
+def _moe_fidelity():
+    # On Blackhole FPU, HiFi3 is 100% bit-identical to HiFi4 for BFP4/S2_K/S3_K (3-bit SrcA mantissa -> SrcA_lo==0)
+    # while eliminating the no-op 4th FPU phase (+13-27% speedup, max_diff=0.0).
+    f = os.environ.get("STRATA_FIDELITY", "hifi3").strip().lower()
+    if f == "hifi4":
+        return ttnn.MathFidelity.HiFi4
+    if f == "hifi3":
+        return ttnn.MathFidelity.HiFi3
+    if f == "hifi2":
+        return ttnn.MathFidelity.HiFi2
+    return ttnn.MathFidelity.LoFi
+
+
+def fwht128(x, h128=None, *, memory_config=None):
+    dev = x.device()
+    if h128 is None:
+        h128 = fwht128_matrix(dev)
+    H = int(x.shape[-1])
+    assert H % 128 == 0, H
+    n_blocks = H // 128
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    work = _fwht_work_x(dev, n_blocks)
+    key = ("fwht128_bh", id(dev), H, len(work), str(x.memory_config()), str(mc))
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, 4),
+            _cb(cores, 1, ttnn.bfloat16, BF_TILE, 16),
+            _cb(cores, 4, ttnn.bfloat16, BF_TILE, 28),
+            _cb(cores, 5, ttnn.bfloat16, BF_TILE, 16),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, 4),
+        ]
+        ct_r = [0, 1, 1, 0, 1024]
+        for t in (x, h128, x, x):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [0]
+        ct_w = [*ttnn.TensorAccessorArgs(y).get_compile_time_args()]
+        rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, sblk, nblk in work:
+            rd[c.x][c.y] = [x.buffer_address(), h128.buffer_address(), x.buffer_address(), x.buffer_address(), sblk, nblk]
+            wr[c.x][c.y] = [y.buffer_address(), sblk, nblk]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_fwht128.cpp", "STRATA_FWHT_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_r,
+                    runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_fwht128.cpp", "STRATA_FWHT_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_w,
+                    runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_fwht128.cpp", "STRATA_FWHT_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_c,
+                    runtime_args=ttnn.RuntimeArgs(),
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi2,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=True,
+                    ),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for c, sblk, nblk in work:
+            prog.kernels[0].runtime_args[c.x][c.y] = [
+                x.buffer_address(), h128.buffer_address(), x.buffer_address(), x.buffer_address(), sblk, nblk
+            ]
+            prog.kernels[1].runtime_args[c.x][c.y] = [y.buffer_address(), sblk, nblk]
+    ttnn.generic_op([x, h128, y], prog)
+    return y
+
+
+def fwht128_sxd(h, inv_sxd, ids, k: int, I: int, h128=None, *, ids32: bool = False, memory_config=None):
+    dev = h.device()
+    if h128 is None:
+        h128 = fwht128_matrix(dev)
+    assert I % 128 == 0
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, k * I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    work = _fwht_work_sxd(dev, k, I)
+    key = ("fwht128_sxd_bh", id(dev), k, I, len(work), bool(ids32), str(h.memory_config()), str(inv_sxd.memory_config()), str(ids.memory_config()), str(mc))
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, 4),
+            _cb(cores, 1, ttnn.bfloat16, BF_TILE, 16),
+            _cb(cores, 2, ttnn.bfloat16, BF_TILE, 4),
+            _cb(cores, 3, ttnn.bfloat16, BF_TILE, 4),
+            _cb(cores, 4, ttnn.bfloat16, BF_TILE, 28),
+            _cb(cores, 5, ttnn.bfloat16, BF_TILE, 16),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, 4),
+        ]
+        ct_r = [1, I // 128, k, int(ids32), I * 2]
+        for t in (h, h128, inv_sxd, ids):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [1]
+        ct_w = [*ttnn.TensorAccessorArgs(y).get_compile_time_args()]
+        rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, sblk, nblk in work:
+            rd[c.x][c.y] = [h.buffer_address(), h128.buffer_address(), inv_sxd.buffer_address(), ids.buffer_address(), sblk, nblk]
+            wr[c.x][c.y] = [y.buffer_address(), sblk, nblk]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_fwht128.cpp", "STRATA_FWHT_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_r,
+                    runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_fwht128.cpp", "STRATA_FWHT_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_w,
+                    runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_fwht128.cpp", "STRATA_FWHT_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_c,
+                    runtime_args=ttnn.RuntimeArgs(),
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi2,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=True,
+                    ),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for c, sblk, nblk in work:
+            prog.kernels[0].runtime_args[c.x][c.y] = [
+                h.buffer_address(), h128.buffer_address(), inv_sxd.buffer_address(), ids.buffer_address(), sblk, nblk
+            ]
+            prog.kernels[1].runtime_args[c.x][c.y] = [y.buffer_address(), sblk, nblk]
+    ttnn.generic_op([h, h128, inv_sxd, ids, y], prog)
+    return y
+
+
+def _dn_bank_cols(H: int, banks: int) -> List[Tuple[int, int]]:
+    nt = H // TILE
+    q, r = divmod(nt, banks)
+    out = []
+    c0 = 0
+    for b in range(banks):
+        nc = q + (1 if b < r else 0)
+        out.append((c0, nc))
+        c0 += nc
+    return out
+
+
+def _dn_core_slices(bank_cols: List[Tuple[int, int]], cpb: int) -> List[Tuple[int, int, int, int]]:
+    out = []
+    for b, (gc0, bnc) in enumerate(bank_cols):
+        q, r = divmod(bnc, cpb)
+        off = 0
+        for j in range(cpb):
+            nc = q + (1 if j < r else 0)
+            out.append((b, off, nc, gc0 + off))
+            off += nc
+    return out
+
+
+def pack_layer(
+    device,
+    experts_gu: Sequence[dict],
+    experts_dn: Sequence[dict],
+    inv_sxd: torch.Tensor,
+    *,
+    H: int,
+    I: int,
+    banks: Optional[int] = None,
+    gu_ps: Optional[int] = None,
+    dn_cpb: int = 5,
+    replicate_to: Optional[int] = None,
+) -> dict:
+    """Pack E mixed-codec experts into Blackhole DRAM with Fix A compact scales & zero-waste tails.
+
+    If `replicate_to` (e.g. 512) > len(experts_gu), packs unique experts first then physically tiles
+    their bank buffers to full `replicate_to` size so DRAM footprint & bank offsets match full E!
+    """
+    E_src = len(experts_gu)
+    E = replicate_to or E_src
+    assert len(experts_dn) == E_src and inv_sxd.shape == (E_src, I)
+    banks = banks or _dram_banks(device)
+    gu_ps = gu_ps or default_gu_ps(I, banks)
+    kt, it = H // TILE, I // TILE
+    pairs = it
+    q_p, r_p = divmod(pairs, banks)
+    assert ((pairs + banks - 1) // banks + gu_ps - 1) // gu_ps <= 3, "gu_ps too small: pc > 3"
+
+    # ---- Pack gate_up per bank ----
+    gu_bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(banks)]
+    gu_bank_off = [0] * banks
+    gu_meta = torch.zeros((E * banks, 16), dtype=torch.uint32)
+
+    def _encode_gu_expert(idx_and_ed):
+        e, ed = idx_and_ed
+        codec = int(ed["codec"])
+        per_bank = []
+        if codec == CODEC_BFP4_R:
+            wg = ed["w"][:I].T.contiguous()
+            wu = ed["w"][I:].T.contiguous()
+            tg = _bfp4_tiles_bytes(wg)
+            tu = _bfp4_tiles_bytes(wu)
+            t_all = torch.stack([tg, tu], dim=2).reshape(kt, 2 * pairs, BFP4_TB)
+            for b in range(banks):
+                rank = (b + banks - (e % banks)) % banks
+                b_pairs = q_p + (1 if rank < r_p else 0)
+                b_p0 = rank * q_p + min(rank, r_p)
+                sub_q, sub_r = divmod(b_pairs, gu_ps)
+                parts = []
+                for ps in range(gu_ps):
+                    pc = sub_q + (1 if ps < sub_r else 0)
+                    lp0 = ps * sub_q + min(ps, sub_r)
+                    if pc > 0:
+                        c0, c1 = 2 * (b_p0 + lp0), 2 * (b_p0 + lp0 + pc)
+                        parts.append(t_all[:, c0:c1].contiguous().reshape(-1))
+                per_bank.append((codec, torch.cat(parts), None, None))
+            return per_bank
+
+        qg = ed["q"][:I].T.contiguous()
+        qu = ed["q"][I:].T.contiguous()
+        q_inter = torch.stack(
+            [qg.reshape(H, pairs, TILE), qu.reshape(H, pairs, TILE)], dim=2
+        ).reshape(H, 2 * I)
+        sg = ed["scales"][:I]
+        su = ed["scales"][I:]
+        s_inter = torch.stack(
+            [sg.reshape(pairs, TILE, -1), su.reshape(pairs, TILE, -1)], dim=1
+        ).reshape(2 * I, -1)
+
+        t_s15 = pack_bfp2c_tiles(q_inter) if codec == CODEC_S15 else None
+        for b in range(banks):
+            rank = (b + banks - (e % banks)) % banks
+            b_pairs = q_p + (1 if rank < r_p else 0)
+            b_p0 = rank * q_p + min(rank, r_p)
+            c0, c1 = 2 * b_p0, 2 * (b_p0 + b_pairs)
+            sbytes = pack_scales_compact_bank(s_inter[c0 * TILE : c1 * TILE])
+            if codec == CODEC_S15:
+                sub_q, sub_r = divmod(b_pairs, gu_ps)
+                parts = []
+                for ps in range(gu_ps):
+                    pc = sub_q + (1 if ps < sub_r else 0)
+                    lp0 = ps * sub_q + min(ps, sub_r)
+                    if pc > 0:
+                        sc0, sc1 = 2 * (b_p0 + lp0), 2 * (b_p0 + lp0 + pc)
+                        parts.append(t_s15[:, sc0:sc1].contiguous().reshape(-1))
+                per_bank.append((codec, torch.cat(parts), sbytes, None))
+            else:
+                wb, hb = pack_strata_bank_codes(q_inter[:, c0 * TILE : c1 * TILE], codec)
+                per_bank.append((codec, wb, sbytes, hb))
+        return per_bank
+
+    n_workers = min(8, os.cpu_count() or 4)
+    # Note: if replicate_to > E_src, make sure E_src is a multiple of banks so bank rotation matches when tiling!
+    if replicate_to and replicate_to > E_src:
+        assert E_src % banks == 0, f"E_src={E_src} must be divisible by banks={banks} for exact replication"
+
+    for e0 in range(0, E_src, 32):
+        e1 = min(E_src, e0 + 32)
+        items = [(e, experts_gu[e]) for e in range(e0, e1)]
+        if n_workers > 1 and len(items) >= 4:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                batch_res = list(pool.map(_encode_gu_expert, items))
+        else:
+            batch_res = [_encode_gu_expert(it_e) for it_e in items]
+        for idx_b, per_bank in enumerate(batch_res):
+            e = e0 + idx_b
+            for b, (codec, wbytes, sbytes, hbytes) in enumerate(per_bank):
+                woff = gu_bank_off[b]
+                wpad = _align64(wbytes.numel())
+                if wpad > wbytes.numel():
+                    wbytes = torch.cat([wbytes, torch.zeros(wpad - wbytes.numel(), dtype=torch.uint8)])
+                gu_bank_chunks[b].append(wbytes)
+                gu_bank_off[b] += wpad
+
+                soff = 0
+                if sbytes is not None:
+                    soff = gu_bank_off[b]
+                    spad = _align64(sbytes.numel())
+                    if spad > sbytes.numel():
+                        sbytes = torch.cat([sbytes, torch.zeros(spad - sbytes.numel(), dtype=torch.uint8)])
+                    gu_bank_chunks[b].append(sbytes)
+                    gu_bank_off[b] += spad
+
+                hoff = 0
+                if hbytes is not None:
+                    hoff = gu_bank_off[b]
+                    hpad = _align64(hbytes.numel())
+                    if hpad > hbytes.numel():
+                        hbytes = torch.cat([hbytes, torch.zeros(hpad - hbytes.numel(), dtype=torch.uint8)])
+                    gu_bank_chunks[b].append(hbytes)
+                    gu_bank_off[b] += hpad
+
+                row_idx = e * banks + b
+                gu_meta[row_idx, 0] = codec
+                gu_meta[row_idx, 1] = woff
+                gu_meta[row_idx, 2] = soff
+                gu_meta[row_idx, 3] = hoff
+
+    # Physically replicate bank chunks to full E if requested
+    if E > E_src:
+        base_off = list(gu_bank_off)
+        base_bufs = [torch.cat(gu_bank_chunks[b]) for b in range(banks)]
+        for e in range(E_src, E):
+            src_e = e % E_src
+            rep_k = e // E_src
+            for b in range(banks):
+                delta = rep_k * base_off[b]
+                srow = src_e * banks + b
+                drow = e * banks + b
+                gu_meta[drow, 0] = gu_meta[srow, 0]
+                gu_meta[drow, 1] = int(gu_meta[srow, 1].item()) + delta
+                gu_meta[drow, 2] = (int(gu_meta[srow, 2].item()) + delta) if int(gu_meta[srow, 2].item()) else 0
+                gu_meta[drow, 3] = (int(gu_meta[srow, 3].item()) + delta) if int(gu_meta[srow, 3].item()) else 0
+        reps = E // E_src
+        rem = E % E_src
+        gu_flats_raw = []
+        for b in range(banks):
+            parts = [base_bufs[b]] * reps
+            if rem > 0:
+                end_b = int(gu_meta[rem * banks + b, 1].item())
+                parts.append(base_bufs[b][:end_b])
+            cat = torch.cat(parts)
+            gu_bank_off[b] = cat.numel()
+            gu_flats_raw.append(cat)
+    else:
+        gu_flats_raw = [torch.cat(gu_bank_chunks[b]) for b in range(banks)]
+
+    gu_max = max(gu_bank_off)
+    gu_r = 256
+    gu_wrow = _align64(-(-gu_max // gu_r))
+    gu_bank_size = gu_r * gu_wrow
+    gu_flats = []
+    for b in range(banks):
+        cat = gu_flats_raw[b]
+        if cat.numel() < gu_bank_size:
+            cat = torch.cat([cat, torch.zeros(gu_bank_size - cat.numel(), dtype=torch.uint8)])
+        gu_flats.append(cat.reshape(gu_r, gu_wrow))
+    gu_host = torch.stack(gu_flats, dim=1).reshape(gu_r, banks * gu_wrow).contiguous()
+    del gu_flats, gu_flats_raw, gu_bank_chunks
+    grid = _bank_grid(banks)
+    gu_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(grid, (gu_r, gu_wrow), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    gu_dev = ttnn.from_torch(gu_host, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc)
+    del gu_host
+    gu_meta_dev = ttnn.from_torch(
+        gu_meta.view(torch.uint8).reshape(E * banks, 64).contiguous(),
+        dtype=ttnn.uint8,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    # ---- Pack down_proj per bank ----
+    bank_cols = _dn_bank_cols(H, banks)
+    dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
+    core_slices = _dn_core_slices(bank_cols, dn_cpb)
+    dn_bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(banks)]
+    dn_bank_off = [0] * banks
+    dn_meta = torch.zeros((E * banks, 16), dtype=torch.uint32)
+
+    def _encode_dn_expert(ed):
+        codec = int(ed["codec"])
+        per_bank = []
+        if codec == CODEC_BFP4_R:
+            t_all = _bfp4_tiles_bytes(ed["w"].T.contiguous())
+            for b, (gc0, bnc) in enumerate(bank_cols):
+                parts = [
+                    t_all[:, gcol0 : gcol0 + nc].contiguous().reshape(-1)
+                    for sb, coff, nc, gcol0 in core_slices
+                    if sb == b and nc > 0
+                ]
+                per_bank.append((codec, torch.cat(parts), None, None))
+            return per_bank
+
+        q_kn = ed["q"].T.contiguous()  # [I, H]
+        sc = ed["scales"]  # [H, I // 64]
+        t_s15 = pack_bfp2c_tiles(q_kn) if codec == CODEC_S15 else None
+        for b, (gc0, bnc) in enumerate(bank_cols):
+            sbytes = pack_scales_compact_bank(sc[gc0 * TILE : (gc0 + bnc) * TILE])
+            if codec == CODEC_S15:
+                parts = [
+                    t_s15[:, gcol0 : gcol0 + nc].contiguous().reshape(-1)
+                    for sb, coff, nc, gcol0 in core_slices
+                    if sb == b and nc > 0
+                ]
+                per_bank.append((codec, torch.cat(parts), sbytes, None))
+            else:
+                wb, hb = pack_strata_bank_codes(q_kn[:, gc0 * TILE : (gc0 + bnc) * TILE], codec)
+                per_bank.append((codec, wb, sbytes, hb))
+        return per_bank
+
+    for e0 in range(0, E_src, 32):
+        e1 = min(E_src, e0 + 32)
+        if n_workers > 1 and (e1 - e0) >= 4:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                batch_dn = list(pool.map(_encode_dn_expert, experts_dn[e0:e1]))
+        else:
+            batch_dn = [_encode_dn_expert(ed) for ed in experts_dn[e0:e1]]
+        for idx_b, per_bank in enumerate(batch_dn):
+            e = e0 + idx_b
+            for b, (codec, wbytes, sbytes, hbytes) in enumerate(per_bank):
+                woff = dn_bank_off[b]
+                wpad = _align64(wbytes.numel())
+                if wpad > wbytes.numel():
+                    wbytes = torch.cat([wbytes, torch.zeros(wpad - wbytes.numel(), dtype=torch.uint8)])
+                dn_bank_chunks[b].append(wbytes)
+                dn_bank_off[b] += wpad
+
+                soff = 0
+                if sbytes is not None:
+                    soff = dn_bank_off[b]
+                    spad = _align64(sbytes.numel())
+                    if spad > sbytes.numel():
+                        sbytes = torch.cat([sbytes, torch.zeros(spad - sbytes.numel(), dtype=torch.uint8)])
+                    dn_bank_chunks[b].append(sbytes)
+                    dn_bank_off[b] += spad
+
+                hoff = 0
+                if hbytes is not None:
+                    hoff = dn_bank_off[b]
+                    hpad = _align64(hbytes.numel())
+                    if hpad > hbytes.numel():
+                        hbytes = torch.cat([hbytes, torch.zeros(hpad - hbytes.numel(), dtype=torch.uint8)])
+                    dn_bank_chunks[b].append(hbytes)
+                    dn_bank_off[b] += hpad
+
+                row_idx = e * banks + b
+                dn_meta[row_idx, 0] = codec
+                dn_meta[row_idx, 1] = woff
+                dn_meta[row_idx, 2] = soff
+                dn_meta[row_idx, 3] = hoff
+
+    if E > E_src:
+        base_off = list(dn_bank_off)
+        base_bufs = [torch.cat(dn_bank_chunks[b]) for b in range(banks)]
+        for e in range(E_src, E):
+            src_e = e % E_src
+            rep_k = e // E_src
+            for b in range(banks):
+                delta = rep_k * base_off[b]
+                srow = src_e * banks + b
+                drow = e * banks + b
+                dn_meta[drow, 0] = dn_meta[srow, 0]
+                dn_meta[drow, 1] = int(dn_meta[srow, 1].item()) + delta
+                dn_meta[drow, 2] = (int(dn_meta[srow, 2].item()) + delta) if int(dn_meta[srow, 2].item()) else 0
+                dn_meta[drow, 3] = (int(dn_meta[srow, 3].item()) + delta) if int(dn_meta[srow, 3].item()) else 0
+        reps = E // E_src
+        rem = E % E_src
+        dn_flats_raw = []
+        for b in range(banks):
+            parts = [base_bufs[b]] * reps
+            if rem > 0:
+                end_b = int(dn_meta[rem * banks + b, 1].item())
+                parts.append(base_bufs[b][:end_b])
+            cat = torch.cat(parts)
+            dn_bank_off[b] = cat.numel()
+            dn_flats_raw.append(cat)
+    else:
+        dn_flats_raw = [torch.cat(dn_bank_chunks[b]) for b in range(banks)]
+
+    dn_max = max(dn_bank_off)
+    dn_r = 256
+    dn_wrow = _align64(-(-dn_max // dn_r))
+    dn_bank_size = dn_r * dn_wrow
+    dn_flats = []
+    for b in range(banks):
+        cat = dn_flats_raw[b]
+        if cat.numel() < dn_bank_size:
+            cat = torch.cat([cat, torch.zeros(dn_bank_size - cat.numel(), dtype=torch.uint8)])
+        dn_flats.append(cat.reshape(dn_r, dn_wrow))
+    dn_host = torch.stack(dn_flats, dim=1).reshape(dn_r, banks * dn_wrow).contiguous()
+    del dn_flats, dn_flats_raw, dn_bank_chunks
+    dn_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(grid, (dn_r, dn_wrow), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    dn_dev = ttnn.from_torch(dn_host, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc)
+    del dn_host
+    dn_meta_dev = ttnn.from_torch(
+        dn_meta.view(torch.uint8).reshape(E * banks, 64).contiguous(),
+        dtype=ttnn.uint8,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    if E > E_src:
+        reps = (E + E_src - 1) // E_src
+        inv_sxd_full = inv_sxd.repeat(reps, 1)[:E].contiguous()
+    else:
+        inv_sxd_full = inv_sxd.contiguous()
+
+    inv_sxd_dev = ttnn.from_torch(
+        inv_sxd_full.to(torch.bfloat16).contiguous(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    return {
+        "E": E,
+        "H": H,
+        "I": I,
+        "banks": banks,
+        "gu_ps": gu_ps,
+        "dn_cpb": dn_cpb,
+        "bank_cols": bank_cols,
+        "core_slices": core_slices,
+        "gu": gu_dev,
+        "gu_meta": gu_meta_dev,
+        "dn": dn_dev,
+        "dn_meta": dn_meta_dev,
+        "inv_sxd": inv_sxd_dev,
+        "gu_bytes": banks * gu_bank_size,
+        "dn_bytes": banks * dn_bank_size,
+        "total_bytes": banks * (gu_bank_size + dn_bank_size) + E * I * 2,
+    }
+
+
+def gate_up(
+    x_rot,
+    P: dict,
+    ids,
+    w,
+    k: int,
+    *,
+    exp_cpb: int = 5,
+    ids32: bool = False,
+    swiglu_limit: Optional[float] = None,
+    memory_config=None,
+):
+    dev = x_rot.device()
+    H, I, banks, gu_ps = P["H"], P["I"], P["banks"], P["gu_ps"]
+    kt, it = H // TILE, I // TILE
+    kw = 8
+    nc = 6
+    np_cnt = ((kt // 2) + 31) // 32
+    g_sz = dev.compute_with_storage_grid_size()
+    max_exp_cpb = max(1, (int(g_sz.x) * int(g_sz.y)) // (banks * gu_ps))
+    exp_cpb = min(exp_cpb, max_exp_cpb)
+    lim_bits = 0 if (swiglu_limit is None or float(swiglu_limit) <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
+    total_cpb = gu_ps * exp_cpb
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    h = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, k * I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    work = _place_cores(dev, banks, total_cpb)
+
+    key = (
+        "strata_gu_bh",
+        str(_moe_fidelity()),
+        id(dev),
+        H,
+        I,
+        banks,
+        gu_ps,
+        k,
+        exp_cpb,
+        bool(ids32),
+        lim_bits,
+        str(x_rot.memory_config()),
+        str(ids.memory_config()),
+        str(w.memory_config()),
+        str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+        w4_pages = 2 * kw * nc  # 96
+        w2_pages = 2 * kw * nc  # 96
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
+            _cb(cores, 1, ttnn.bfloat16, BF_TILE, kt),
+            _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w4_pages),
+            _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w2_pages),
+            _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+            _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
+            _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
+            _cb(cores, 7, ttnn.float32, FP32_TILE, 2 * nc),
+            _cb(cores, 8, ttnn.float32, FP32_TILE, 2 * nc),
+            _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cores, 10, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cores, 11, ttnn.bfloat16, BF_TILE, 14),
+            _cb(cores, 12, ttnn.bfloat16, BF_TILE, 14),
+            _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w4_pages),
+            _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w2_pages),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, 12),
+        ]
+        ct_r = [kt, kw, nc, k, exp_cpb, banks, it, int(ids32), w2_pages, gu_ps]
+        for t in (x_rot, ids, w, P["gu_meta"]):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = [kt, kw, nc, k, exp_cpb, banks, it, int(ids32), w2_pages, gu_ps]
+        for t in (h, ids, P["gu_meta"]):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [kt, kw, lim_bits]
+
+        rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, b, idx_in_bank in work:
+            ps = idx_in_bank // exp_cpb
+            j_exp = idx_in_bank % exp_cpb
+            vc = b & 3
+            rd[c.x][c.y] = [
+                x_rot.buffer_address(),
+                P["gu"].buffer_address(),
+                P["gu_meta"].buffer_address(),
+                ids.buffer_address(),
+                w.buffer_address(),
+                b,
+                ps,
+                j_exp,
+                vc,
+            ]
+            wr[c.x][c.y] = [
+                h.buffer_address(),
+                P["gu"].buffer_address(),
+                P["gu_meta"].buffer_address(),
+                ids.buffer_address(),
+                b,
+                ps,
+                j_exp,
+                vc,
+            ]
+
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_r,
+                    runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_w,
+                    runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_c,
+                    runtime_args=ttnn.RuntimeArgs(),
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=_moe_fidelity(),
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=True,
+                    ),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+        for c, b, idx_in_bank in work:
+            ps = idx_in_bank // exp_cpb
+            j_exp = idx_in_bank % exp_cpb
+            vc = b & 3
+            rd[c.x][c.y] = [
+                x_rot.buffer_address(),
+                P["gu"].buffer_address(),
+                P["gu_meta"].buffer_address(),
+                ids.buffer_address(),
+                w.buffer_address(),
+                b,
+                ps,
+                j_exp,
+                vc,
+            ]
+            wr[c.x][c.y] = [
+                h.buffer_address(),
+                P["gu"].buffer_address(),
+                P["gu_meta"].buffer_address(),
+                ids.buffer_address(),
+                b,
+                ps,
+                j_exp,
+                vc,
+            ]
+
+    ttnn.generic_op([x_rot, P["gu"], P["gu_meta"], ids, w, h], prog)
+    return h
+
+
+def down(
+    h_rot,
+    P: dict,
+    ids,
+    k: int,
+    *,
+    ids32: bool = False,
+    memory_config=None,
+):
+    dev = h_rot.device()
+    H, I, banks, cpb = P["H"], P["I"], P["banks"], P["dn_cpb"]
+    it = I // TILE
+    kw = default_dn_kw(I)
+    nch = it // kw
+    core_slices = P["core_slices"]
+    bank_cols = P["bank_cols"]
+    nc_max = max(s[2] for s in core_slices)
+    assert nc_max <= 6, f"dn_cpb={cpb} gives nc_max={nc_max} > 6"
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    work = _place_cores(dev, banks, cpb)
+
+    key = (
+        "strata_dn_bh",
+        str(_moe_fidelity()),
+        id(dev),
+        H,
+        I,
+        banks,
+        k,
+        cpb,
+        kw,
+        bool(ids32),
+        str(h_rot.memory_config()),
+        str(ids.memory_config()),
+        str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+        uniq_nc = sorted({s[2] for s in core_slices if s[2] > 0})
+        nc_lcm = 1
+        for v in uniq_nc:
+            nc_lcm = math.lcm(nc_lcm, v)
+        w_mult = 2 if nch >= 4 else 1
+        w_pages = w_mult * nc_lcm * kw
+        stage_bytes = _align64(max(kw * nc_max * BFP2_DB, 4096))
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
+            _cb(cores, 1, ttnn.bfloat16, BF_TILE, it),
+            _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_pages),
+            _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w_pages),
+            _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+            _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
+            _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm),
+            _cb(cores, 7, ttnn.float32, FP32_TILE, nc_lcm),
+            _cb(cores, 8, ttnn.float32, FP32_TILE, nc_max),
+            _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cores, 10, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cores, 11, ttnn.bfloat16, BF_TILE, 22),
+            _cb(cores, 12, ttnn.float32, FP32_TILE, nc_max),
+            _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w_pages),
+            _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w_pages),
+            _cb(cores, 15, ttnn.bfloat16, BF_TILE, 18),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, nc_max),
+        ]
+        ct_r = [k, it, kw, nc_max, banks, int(ids32), w_pages, nc_lcm, stage_bytes]
+        for t in (h_rot, ids, P["dn_meta"]):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = [k, it, kw, banks, int(ids32), w_pages, stage_bytes]
+        for t in (y, ids, P["dn_meta"]):
+            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_c = [k, it, kw]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+            assert sb == b
+            vc = b & 3
+            rd[c.x][c.y] = [
+                h_rot.buffer_address(),
+                P["dn"].buffer_address(),
+                P["dn_meta"].buffer_address(),
+                ids.buffer_address(),
+                b,
+                coff,
+                ncols,
+                bank_cols[b][1],
+                vc,
+            ]
+            wr[c.x][c.y] = [
+                y.buffer_address(),
+                P["dn"].buffer_address(),
+                P["dn_meta"].buffer_address(),
+                ids.buffer_address(),
+                b,
+                coff,
+                gcol0,
+                ncols,
+                vc,
+            ]
+            cp[c.x][c.y] = [coff]
+
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_r,
+                    runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_w,
+                    runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct_c,
+                    runtime_args=cp,
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=_moe_fidelity(),
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=True,
+                    ),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd, wr, cp = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args, prog.kernels[2].runtime_args
+        for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+            vc = b & 3
+            rd[c.x][c.y] = [
+                h_rot.buffer_address(),
+                P["dn"].buffer_address(),
+                P["dn_meta"].buffer_address(),
+                ids.buffer_address(),
+                b,
+                coff,
+                ncols,
+                bank_cols[b][1],
+                vc,
+            ]
+            wr[c.x][c.y] = [
+                y.buffer_address(),
+                P["dn"].buffer_address(),
+                P["dn_meta"].buffer_address(),
+                ids.buffer_address(),
+                b,
+                coff,
+                gcol0,
+                ncols,
+                vc,
+            ]
+            cp[c.x][c.y] = [coff]
+
+    ttnn.generic_op([h_rot, P["dn"], P["dn_meta"], ids, y], prog)
+    return y
+
+
+def moe_layer(
+    x,
+    P: dict,
+    ids,
+    w,
+    k: int,
+    h128=None,
+    *,
+    gu_exp_cpb: int = 5,
+    ids32: bool = False,
+    swiglu_limit: Optional[float] = None,
+    memory_config=None,
+):
+    dev = x.device()
+    if h128 is None:
+        h128 = fwht128_matrix(dev)
+    x_rot = fwht128(x, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
+    h = gate_up(x_rot, P, ids, w, k, exp_cpb=gu_exp_cpb, ids32=ids32, swiglu_limit=swiglu_limit, memory_config=ttnn.L1_MEMORY_CONFIG)
+    ttnn.deallocate(x_rot)
+    h_rot = fwht128(h, h128, memory_config=ttnn.L1_MEMORY_CONFIG) if (P.get("is_bfp4_only") or P.get("inv_sxd_unit")) else fwht128_sxd(h, P["inv_sxd"], ids, k, P["I"], h128, ids32=ids32, memory_config=ttnn.L1_MEMORY_CONFIG)
+    ttnn.deallocate(h)
+    y = down(h_rot, P, ids, k, ids32=ids32, memory_config=memory_config or ttnn.L1_MEMORY_CONFIG)
+    ttnn.deallocate(h_rot)
+    return y
+
+
+
+def _append_extra_bfp4_experts(
+    gu_np,
+    gu_meta_np,
+    dn_np,
+    dn_meta_np,
+    gu_r: int,
+    gu_wrow: int,
+    dn_r: int,
+    dn_wrow: int,
+    extra_bfp4_experts,
+    *,
+    H: int,
+    I: int,
+    E: int,
+    chips: int,
+    banks: int,
+    gu_ps: int,
+    core_slices,
+):
+    """Append M extra FWHT-128 BFP4_R experts (e.g., fused shared experts) at global IDs E..E+M-1.
+
+    Each item in extra_bfp4_experts is (w_gate [I, H], w_up [I, H], w_down [H, I], target_chip).
+    Appends extra rows to gu/dn (keeping gu_wrow/dn_wrow unchanged so existing offsets stay exact!)
+    and marks CODEC_BFP4_R on target_chip and CODEC_SKIP=255 on all other chips.
+    """
+    import numpy as np
+    from tt_strata.format.tensix_format import fwht128 as _fwht128_cpu
+
+    if not extra_bfp4_experts:
+        return gu_np, gu_meta_np, dn_np, dn_meta_np, gu_r, dn_r, E
+
+    CODEC_SKIP = 255
+    C = max(int(chips), 1)
+    unsq = (gu_np.ndim == 2)
+    if unsq:
+        gu_np = gu_np[None, :, :]
+        gu_meta_np = gu_meta_np[None, :, :]
+        dn_np = dn_np[None, :, :]
+        dn_meta_np = dn_meta_np[None, :, :]
+    assert gu_np.shape == (C, gu_r, banks * gu_wrow), (gu_np.shape, C, gu_r, banks, gu_wrow)
+    assert dn_np.shape == (C, dn_r, banks * dn_wrow), (dn_np.shape, C, dn_r, banks, dn_wrow)
+
+    M = len(extra_bfp4_experts)
+    kt, it, pairs = H // TILE, I // TILE, I // TILE
+    q_p, r_p = divmod(pairs, banks)
+    dn_slices_per_b = [
+        [(gcol0, nc) for sb, coff, nc, gcol0 in core_slices if sb == b and nc > 0]
+        for b in range(banks)
+    ]
+
+    encoded = []  # (idx, c, e_glob, gu_blobs[banks], dn_blobs[banks])
+    gu_need = [[0] * banks for _ in range(C)]
+    dn_need = [[0] * banks for _ in range(C)]
+
+    for idx, (w_gate, w_up, w_down, target_chip) in enumerate(extra_bfp4_experts):
+        c = int(target_chip) % C
+        e_glob = E + idx
+        assert tuple(w_gate.shape) == (I, H), (w_gate.shape, (I, H))
+        assert tuple(w_up.shape) == (I, H), (w_up.shape, (I, H))
+        assert tuple(w_down.shape) == (H, I), (w_down.shape, (H, I))
+
+        wg_rot = _fwht128_cpu(w_gate.float())
+        wu_rot = _fwht128_cpu(w_up.float())
+        wd_rot = _fwht128_cpu(w_down.float())
+
+        tg = _bfp4_tiles_bytes(wg_rot.T.contiguous()).numpy()
+        tu = _bfp4_tiles_bytes(wu_rot.T.contiguous()).numpy()
+        g_e = np.stack([tg, tu], axis=2).reshape(kt, 2 * pairs, BFP4_TB)
+        d_e = _bfp4_tiles_bytes(wd_rot.T.contiguous()).numpy()
+
+        gu_blobs = []
+        dn_blobs = []
+        for b in range(banks):
+            rk = (b + banks - (e_glob % banks)) % banks
+            bp = q_p + (1 if rk < r_p else 0)
+            bp0 = rk * q_p + min(rk, r_p)
+            if gu_ps == 1:
+                c0, c1 = 2 * bp0, 2 * (bp0 + bp)
+                gb = np.ascontiguousarray(g_e[:, c0:c1, :]).reshape(-1)
+            else:
+                sub_q, sub_r = divmod(bp, gu_ps)
+                parts = []
+                for ps_i in range(gu_ps):
+                    pc_i = sub_q + (1 if ps_i < sub_r else 0)
+                    lp0 = ps_i * sub_q + min(ps_i, sub_r)
+                    if pc_i > 0:
+                        sc0, sc1 = 2 * (bp0 + lp0), 2 * (bp0 + lp0 + pc_i)
+                        parts.append(np.ascontiguousarray(g_e[:, sc0:sc1, :]).reshape(-1))
+                gb = np.concatenate(parts) if parts else np.zeros((0,), dtype=np.uint8)
+            gu_blobs.append(gb)
+            gu_need[c][b] += _align64(gb.size)
+
+            dparts = [
+                np.ascontiguousarray(d_e[:, gcol0 : gcol0 + nc, :]).reshape(-1)
+                for gcol0, nc in dn_slices_per_b[b]
+            ]
+            db = np.concatenate(dparts) if dparts else np.zeros((0,), dtype=np.uint8)
+            dn_blobs.append(db)
+            dn_need[c][b] += _align64(db.size)
+
+        encoded.append((idx, c, e_glob, gu_blobs, dn_blobs))
+
+    max_gu_ext = max(max(row) for row in gu_need)
+    max_dn_ext = max(max(row) for row in dn_need)
+    extra_gu_r = max(1, (max_gu_ext + gu_wrow - 1) // gu_wrow)
+    extra_dn_r = max(1, (max_dn_ext + dn_wrow - 1) // dn_wrow)
+
+    gu_ext_banks = np.zeros((C, banks, extra_gu_r * gu_wrow), dtype=np.uint8)
+    dn_ext_banks = np.zeros((C, banks, extra_dn_r * dn_wrow), dtype=np.uint8)
+    gu_meta_ext = np.zeros((C, M * banks, 16), dtype=np.uint32)
+    gu_meta_ext[:, :, 0] = CODEC_SKIP
+    dn_meta_ext = np.zeros((C, M * banks, 16), dtype=np.uint32)
+    dn_meta_ext[:, :, 0] = CODEC_SKIP
+
+    gu_base = gu_r * gu_wrow
+    dn_base = dn_r * dn_wrow
+    gu_off = [[0] * banks for _ in range(C)]
+    dn_off = [[0] * banks for _ in range(C)]
+
+    for idx, c, e_glob, gu_blobs, dn_blobs in encoded:
+        for b in range(banks):
+            gb = gu_blobs[b]
+            off = gu_off[c][b]
+            if gb.size:
+                gu_ext_banks[c, b, off : off + gb.size] = gb
+            gu_meta_ext[c, idx * banks + b, 0] = CODEC_BFP4_R
+            gu_meta_ext[c, idx * banks + b, 1] = gu_base + off
+            gu_off[c][b] += _align64(gb.size)
+
+            db = dn_blobs[b]
+            doff = dn_off[c][b]
+            if db.size:
+                dn_ext_banks[c, b, doff : doff + db.size] = db
+            dn_meta_ext[c, idx * banks + b, 0] = CODEC_BFP4_R
+            dn_meta_ext[c, idx * banks + b, 1] = dn_base + doff
+            dn_off[c][b] += _align64(db.size)
+
+    gu_ext = np.ascontiguousarray(
+        gu_ext_banks.reshape(C, banks, extra_gu_r, gu_wrow)
+        .transpose(0, 2, 1, 3)
+        .reshape(C, extra_gu_r, banks * gu_wrow)
+    )
+    dn_ext = np.ascontiguousarray(
+        dn_ext_banks.reshape(C, banks, extra_dn_r, dn_wrow)
+        .transpose(0, 2, 1, 3)
+        .reshape(C, extra_dn_r, banks * dn_wrow)
+    )
+    gu_new = np.ascontiguousarray(np.concatenate([gu_np, gu_ext], axis=1))
+    dn_new = np.ascontiguousarray(np.concatenate([dn_np, dn_ext], axis=1))
+    gu_meta_new = np.ascontiguousarray(
+        np.concatenate([gu_meta_np, gu_meta_ext.view(np.uint8).reshape(C, M * banks, 64)], axis=1)
+    )
+    dn_meta_new = np.ascontiguousarray(
+        np.concatenate([dn_meta_np, dn_meta_ext.view(np.uint8).reshape(C, M * banks, 64)], axis=1)
+    )
+    if unsq:
+        gu_new, gu_meta_new = gu_new[0], gu_meta_new[0]
+        dn_new, dn_meta_new = dn_new[0], dn_meta_new[0]
+    return gu_new, gu_meta_new, dn_new, dn_meta_new, gu_r + extra_gu_r, dn_r + extra_dn_r, E + M
+
+
+def pack_layer_from_bfp4_store(
+    device,
+    bfp4_bin_path,
+    *,
+    H: int = 2560,
+    I: int = 640,
+    E: int = 512,
+    chips: int = 1,
+    gu_ps: Optional[int] = None,
+    dn_cpb: int = 10,
+    max_banks: Optional[int] = None,
+    extra_bfp4_experts=None,
+) -> dict:
+    """Fast (fast host DMA) zero-FWHT loader from pre-packed experts/layer_XX.bfp4.bin into 1 chip (PP4) or 2-chip Mesh (EP2).
+
+    In EP2 (chips=2), each chip holds ONLY its E//2 local experts in DRAM (708 MB/layer/chip), while its
+    tiny 256 KB meta table is indexed by global expert ID (0..E-1) with CODEC_SKIP=255 for remote experts.
+    That allows 100% on-NPU routing (identical replicated ids_u16 on both chips, zero host routing/remapping!).
+    """
+    import numpy as np
+
+    CODEC_SKIP = 255
+    banks = _dram_banks(device, max_banks)
+    if gu_ps is None:
+        env_ps = os.environ.get("STRATA_GU_PS", "").strip()
+        gu_ps = int(env_ps) if env_ps else default_gu_ps(I, banks)
+    assert gu_ps >= 1, f"invalid gu_ps={gu_ps}"
+    kt, it, pairs = H // TILE, I // TILE, I // TILE
+    q_p, r_p = divmod(pairs, banks)
+    gu_exp_b = kt * (2 * pairs) * BFP4_TB
+    dn_exp_b = it * kt * BFP4_TB
+    exp_b = gu_exp_b + dn_exp_b
+
+    ps_sfx = "" if gu_ps == 1 else f"_ps{gu_ps}"
+    bfp4_ep_json = Path(str(bfp4_bin_path) + f".bh_ep{chips}{ps_sfx}.json")
+    bfp4_ep_bin = Path(str(bfp4_bin_path) + f".bh_ep{chips}{ps_sfx}.bin")
+    if chips in (2, 4) and bfp4_ep_json.exists() and bfp4_ep_bin.exists():
+        import json as _json
+        epm = _json.loads(bfp4_ep_json.read_text())
+        if int(epm["banks"]) == banks and int(epm["H"]) == H and int(epm["I"]) == I and int(epm["E"]) == E and int(epm.get("chips", chips)) == chips and int(epm.get("dn_cpb", dn_cpb)) == dn_cpb and int(epm.get("gu_ps", 1)) == gu_ps:
+            bank_cols = _dn_bank_cols(H, banks)
+            dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
+            core_slices = _dn_core_slices(bank_cols, dn_cpb)
+            gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
+            gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
+            raw_ep = np.fromfile(str(bfp4_ep_bin), dtype=np.uint8)
+            def _sl_np(name):
+                t = epm["tensors"][name]
+                return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
+            def _sl(name):
+                return torch.from_numpy(_sl_np(name))
+            def _small_page_sharded(arr_np, r0: int, w0: int):
+                # Bit-identical per-bank DRAM layout using <= 16 KiB sharded pages so 4-chip
+                # FDMeshCommandQueue write_sharded_buffer_to_core never stalls fetch_queue_reserve_back.
+                sub = 1
+                for cand in (32, 16, 12, 10, 8, 6, 5, 4, 3, 2):
+                    if w0 % (cand * 64) == 0 and (w0 // cand) <= 16384:
+                        sub = cand
+                        break
+                if sub == 1:
+                    for cand in (16, 8, 4, 2):
+                        if w0 % (cand * 64) == 0 and (w0 // cand) <= 32768:
+                            sub = cand
+                            break
+                if sub == 1:
+                    return torch.from_numpy(arr_np), r0, w0
+                w2 = w0 // sub
+                r2 = r0 * sub
+                re = np.ascontiguousarray(
+                    arr_np.reshape(chips, r0, banks, sub, w2)
+                    .transpose(0, 1, 3, 2, 4)
+                    .reshape(chips, r2, banks * w2)
+                )
+                return torch.from_numpy(re), r2, w2
+            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
+            E_tot = E
+            if extra_bfp4_experts:
+                gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
+                    gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, gu_wrow, dn_r, dn_wrow,
+                    extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
+                )
+            grid = _bank_grid(banks)
+            smap = ttnn.ShardTensorToMesh(device, dim=0)
+            rmap = ttnn.ReplicateTensorToMesh(device)
+            gu_t, gu_r_up, gu_w_up = _small_page_sharded(gu_arr, gu_r, gu_wrow)
+            gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r_up, gu_w_up), ttnn.ShardOrientation.ROW_MAJOR))
+            gu_dev = ttnn.from_torch(gu_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc, mesh_mapper=smap)
+            ttnn.synchronize_device(device)
+            del gu_t, gu_arr
+            gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_arr), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+            dn_t, dn_r_up, dn_w_up = _small_page_sharded(dn_arr, dn_r, dn_wrow)
+            dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r_up, dn_w_up), ttnn.ShardOrientation.ROW_MAJOR))
+            dn_dev = ttnn.from_torch(dn_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc, mesh_mapper=smap)
+            ttnn.synchronize_device(device)
+            del dn_t, dn_arr
+            dn_meta_dev = ttnn.from_torch(torch.from_numpy(dnm_arr), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+            inv_sxd_dev = ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rmap)
+            ttnn.synchronize_device(device)
+            del raw_ep, gum_arr, dnm_arr
+            per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + E_tot * I * 2
+            return {
+                "E": E_tot, "E_loc": E // chips, "chips": chips, "H": H, "I": I, "banks": banks,
+                "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
+                "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
+                "inv_sxd": inv_sxd_dev, "is_bfp4_only": True, "inv_sxd_unit": True,
+                "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
+            }
+    mm = np.memmap(str(bfp4_bin_path), dtype=np.uint8, mode="r", shape=(E, exp_b))
+    bank_cols = _dn_bank_cols(H, banks)
+    dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
+    core_slices = _dn_core_slices(bank_cols, dn_cpb)
+    assert E % chips == 0
+    E_loc = E // chips
+    gu_r = 256
+    dn_r = 256
+
+    def _build_one_rank(rank_id: int):
+        local_e = [e for e in range(E) if (e % chips) == rank_id]
+        raw = np.array(mm[local_e], copy=False)
+        gu_raw = raw[:, :gu_exp_b].reshape(E_loc, kt, 2 * pairs, BFP4_TB)
+        dn_raw = raw[:, gu_exp_b:].reshape(E_loc, it, kt, BFP4_TB)
+
+        # IMPORTANT: bank rotation in strata_moe_gu.cpp uses global e (rank_of<BANKS>(bank, e))!
+        gu_meta = np.zeros((E * banks, 16), dtype=np.uint32)
+        gu_meta[:, 0] = CODEC_SKIP
+        gu_bank_sizes = [0] * banks
+        for e_glob in local_e:
+            for b in range(banks):
+                rk = (b + banks - (e_glob % banks)) % banks
+                bp = q_p + (1 if rk < r_p else 0)
+                gu_bank_sizes[b] += _align64(kt * (2 * bp) * BFP4_TB)
+        gu_wrow = _align64(-(-max(gu_bank_sizes) // gu_r))
+        gu_bsize = gu_r * gu_wrow
+        gu_banks = np.zeros((banks, gu_bsize), dtype=np.uint8)
+        gu_off = [0] * banks
+        for li, e_glob in enumerate(local_e):
+            g_e = gu_raw[li]
+            for b in range(banks):
+                rk = (b + banks - (e_glob % banks)) % banks
+                bp = q_p + (1 if rk < r_p else 0)
+                bp0 = rk * q_p + min(rk, r_p)
+                off = gu_off[b]
+                if gu_ps == 1:
+                    c0, c1 = 2 * bp0, 2 * (bp0 + bp)
+                    blob = np.ascontiguousarray(g_e[:, c0:c1, :]).reshape(-1)
+                    gu_banks[b, off : off + blob.size] = blob
+                    sz = blob.size
+                else:
+                    sub_q, sub_r = divmod(bp, gu_ps)
+                    cur = off
+                    for ps_i in range(gu_ps):
+                        pc_i = sub_q + (1 if ps_i < sub_r else 0)
+                        lp0 = ps_i * sub_q + min(ps_i, sub_r)
+                        if pc_i > 0:
+                            sc0, sc1 = 2 * (bp0 + lp0), 2 * (bp0 + lp0 + pc_i)
+                            blob = np.ascontiguousarray(g_e[:, sc0:sc1, :]).reshape(-1)
+                            gu_banks[b, cur : cur + blob.size] = blob
+                            cur += blob.size
+                    sz = cur - off
+                gu_meta[e_glob * banks + b, 0] = CODEC_BFP4_R
+                gu_meta[e_glob * banks + b, 1] = off
+                gu_off[b] += _align64(sz)
+        gu_host = np.ascontiguousarray(gu_banks.reshape(banks, gu_r, gu_wrow).transpose(1, 0, 2).reshape(gu_r, banks * gu_wrow))
+
+        dn_meta = np.zeros((E * banks, 16), dtype=np.uint32)
+        dn_meta[:, 0] = CODEC_SKIP
+        dn_slices_per_b = [[(gcol0, nc) for sb, _coff, nc, gcol0 in core_slices if sb == b and nc > 0] for b in range(banks)]
+        dn_bank_sizes = [E_loc * _align64(it * bank_cols[b][1] * BFP4_TB) for b in range(banks)]
+        dn_wrow = _align64(-(-max(dn_bank_sizes) // dn_r))
+        dn_bsize = dn_r * dn_wrow
+        dn_banks = np.zeros((banks, dn_bsize), dtype=np.uint8)
+        dn_off = [0] * banks
+        for li, e_glob in enumerate(local_e):
+            d_e = dn_raw[li]
+            for b in range(banks):
+                off = dn_off[b]
+                cur = off
+                for gcol0, nc in dn_slices_per_b[b]:
+                    blob = np.ascontiguousarray(d_e[:, gcol0 : gcol0 + nc, :]).reshape(-1)
+                    dn_banks[b, cur : cur + blob.size] = blob
+                    cur += blob.size
+                dn_meta[e_glob * banks + b, 0] = CODEC_BFP4_R
+                dn_meta[e_glob * banks + b, 1] = off
+                dn_off[b] += _align64(cur - off)
+        dn_host = np.ascontiguousarray(dn_banks.reshape(banks, dn_r, dn_wrow).transpose(1, 0, 2).reshape(dn_r, banks * dn_wrow))
+        return gu_host, gu_meta.view(np.uint8).reshape(E * banks, 64), dn_host, dn_meta.view(np.uint8).reshape(E * banks, 64), gu_wrow, dn_wrow
+
+    grid = _bank_grid(banks)
+    E_tot = E
+    if chips == 1:
+        gu_h, gum_h, dn_h, dnm_h, gu_wrow, dn_wrow = _build_one_rank(0)
+        if extra_bfp4_experts:
+            gu_h, gum_h, dn_h, dnm_h, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
+                gu_h, gum_h, dn_h, dnm_h, gu_r, gu_wrow, dn_r, dn_wrow,
+                extra_bfp4_experts, H=H, I=I, E=E, chips=1, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
+            )
+        gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r, gu_wrow), ttnn.ShardOrientation.ROW_MAJOR))
+        dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r, dn_wrow), ttnn.ShardOrientation.ROW_MAJOR))
+        gu_dev = ttnn.from_torch(torch.from_numpy(gu_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc)
+        gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        dn_dev = ttnn.from_torch(torch.from_numpy(dn_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc)
+        dn_meta_dev = ttnn.from_torch(torch.from_numpy(dnm_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        inv_sxd_dev = ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        assert chips in (2, 4), f"Expected chips in (1, 2, 4), got {chips}"
+        ranks = [_build_one_rank(r) for r in range(chips)]
+        gu_wrow = max(x[4] for x in ranks)
+        dn_wrow = max(x[5] for x in ranks)
+        def _pad_w(arr, w):
+            if arr.shape[1] == banks * w:
+                return arr
+            out = np.zeros((arr.shape[0], banks * w), dtype=np.uint8)
+            old_w = arr.shape[1] // banks
+            out.reshape(arr.shape[0], banks, w)[:, :, :old_w] = arr.reshape(arr.shape[0], banks, old_w)
+            return out
+        gu_stack = np.stack([_pad_w(x[0], gu_wrow) for x in ranks], axis=0)
+        gum_stack = np.stack([x[1] for x in ranks], axis=0)
+        dn_stack = np.stack([_pad_w(x[2], dn_wrow) for x in ranks], axis=0)
+        dnm_stack = np.stack([x[3] for x in ranks], axis=0)
+        if extra_bfp4_experts:
+            gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
+                gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, gu_wrow, dn_r, dn_wrow,
+                extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
+            )
+        gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r, gu_wrow), ttnn.ShardOrientation.ROW_MAJOR))
+        dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r, dn_wrow), ttnn.ShardOrientation.ROW_MAJOR))
+        smap = ttnn.ShardTensorToMesh(device, dim=0)
+        rmap = ttnn.ReplicateTensorToMesh(device)
+        gu_dev = ttnn.from_torch(torch.from_numpy(gu_stack), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc, mesh_mapper=smap)
+        gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_stack), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+        dn_dev = ttnn.from_torch(torch.from_numpy(dn_stack), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc, mesh_mapper=smap)
+        dn_meta_dev = ttnn.from_torch(torch.from_numpy(dnm_stack), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+        inv_sxd_dev = ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rmap)
+
+    per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + E_tot * I * 2
+    return {
+        "E": E_tot,
+        "E_loc": E_loc,
+        "chips": chips,
+        "H": H,
+        "I": I,
+        "banks": banks,
+        "gu_ps": gu_ps,
+        "dn_cpb": dn_cpb,
+        "bank_cols": bank_cols,
+        "core_slices": core_slices,
+        "gu": gu_dev,
+        "gu_meta": gu_meta_dev,
+        "dn": dn_dev,
+        "dn_meta": dn_meta_dev,
+        "inv_sxd": inv_sxd_dev,
+        "is_bfp4_only": True,
+        "inv_sxd_unit": True,
+        "per_chip_bytes": per_chip_bytes,
+        "total_bytes": per_chip_bytes * chips,
+    }
+
+
+def ccl_mem_cfg():
+    import os
+    return ttnn.L1_MEMORY_CONFIG if os.environ.get("STRATA_CCL_L1", "0") == "1" else ttnn.DRAM_MEMORY_CONFIG
+
+
+def _ccl_kw(default_mc):
+    import os
+    n_links = int(os.environ.get("STRATA_CCL_LINKS", "1") or "1")
+    topo_s = os.environ.get("STRATA_CCL_TOPO", "").strip().lower()
+    kw = {"memory_config": default_mc}
+    if n_links > 1:
+        kw["num_links"] = n_links
+    if topo_s == "ring":
+        kw["topology"] = ttnn.Topology.Ring
+    elif topo_s == "linear":
+        kw["topology"] = ttnn.Topology.Linear
+    return kw
+
+
+def reduce_sum_mesh(y_part, chips: int, *, memory_config=None):
+    """Exact sum-reduce across a 1 x chips mesh (chips in (1, 2, 4)) for [1, 1, R, H] TILE tensor."""
+    import os
+    ccl_mode = os.environ.get("STRATA_CCL_MODE", "").strip().lower()
+    ccl_l1 = (os.environ.get("STRATA_CCL_L1", "0") == "1")
+    R = int(y_part.shape[2])
+    mc = memory_config or (ttnn.L1_MEMORY_CONFIG if (ccl_l1 and R == 1) else ttnn.DRAM_MEMORY_CONFIG)
+    if chips <= 1:
+        return y_part if y_part.memory_config() == mc else ttnn.to_memory_config(y_part, mc)
+    if ccl_mode == "ag_r4" and chips == 4 and R == 1:
+        from tt_strata.kernels import bh_fast_aux as fa
+        ag_mc = ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG
+        y_all = ttnn.all_gather(y_part, dim=3, **_ccl_kw(ag_mc))
+        ttnn.deallocate(y_part)
+        H = int(y_all.shape[-1]) // 4
+        nc = 24 if H >= 3840 else 16
+        y_sum = fa.reduce4(y_all, cores=nc, memory_config=mc)
+        ttnn.deallocate(y_all)
+        return y_sum
+    if ccl_mode in ("native", "native_ring") or os.environ.get("STRATA_NATIVE_ALL_REDUCE", "0") == "1":
+        ar_kw = _ccl_kw(mc)
+        if ar_kw.get("topology") == ttnn.Topology.Ring:
+            ar_kw["topology"] = ttnn.Topology.Linear
+        y_sum = ttnn.all_reduce(y_part, **ar_kw)
+        ttnn.deallocate(y_part)
+        return y_sum
+    R, H = int(y_part.shape[2]), int(y_part.shape[3])
+    y_all = ttnn.all_gather(y_part, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(y_part)
+    if chips == 2:
+        y0 = ttnn.slice(y_all, [0, 0, 0, 0], [1, 1, R, H])
+        y1 = ttnn.slice(y_all, [0, 0, 0, H], [1, 1, R, 2 * H])
+        ttnn.deallocate(y_all)
+        y_sum = ttnn.add(y0, y1, memory_config=mc)
+        ttnn.deallocate(y0); ttnn.deallocate(y1)
+        return y_sum
+    assert chips == 4
+    y0 = ttnn.slice(y_all, [0, 0, 0, 0], [1, 1, R, H])
+    y1 = ttnn.slice(y_all, [0, 0, 0, H], [1, 1, R, 2 * H])
+    y2 = ttnn.slice(y_all, [0, 0, 0, 2 * H], [1, 1, R, 3 * H])
+    y3 = ttnn.slice(y_all, [0, 0, 0, 3 * H], [1, 1, R, 4 * H])
+    ttnn.deallocate(y_all)
+    s01 = ttnn.add(y0, y1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(y0); ttnn.deallocate(y1)
+    s23 = ttnn.add(y2, y3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(y2); ttnn.deallocate(y3)
+    y_sum = ttnn.add(s01, s23, memory_config=mc)
+    ttnn.deallocate(s01); ttnn.deallocate(s23)
+    return y_sum
+
+
+
+
+def reduce_add_mesh(y_part, x_res, chips: int, *, memory_config=None):
+    """Fused all-reduce + residual add: returns x_res + sum_chips(y_part) in L1/DRAM.
+    In STRATA_CCL_MODE=ag_r4 on 4 chips (R==1), fuses 4-chip sum + x_res into one bh_fast_aux.reduce4 kernel."""
+    import os
+    ccl_mode = os.environ.get("STRATA_CCL_MODE", "").strip().lower()
+    ccl_l1 = (os.environ.get("STRATA_CCL_L1", "0") == "1")
+    R = int(y_part.shape[2])
+    mc = memory_config or (ttnn.L1_MEMORY_CONFIG if (ccl_l1 and R == 1) else ttnn.DRAM_MEMORY_CONFIG)
+    if chips <= 1:
+        out = ttnn.add(x_res, y_part, memory_config=mc)
+        ttnn.deallocate(y_part)
+        return out
+    if ccl_mode == "ag_r4" and chips == 4 and R == 1:
+        from tt_strata.kernels import bh_fast_aux as fa
+        ag_mc = ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG
+        y_all = ttnn.all_gather(y_part, dim=3, **_ccl_kw(ag_mc))
+        ttnn.deallocate(y_part)
+        H = int(y_all.shape[-1]) // 4
+        nc = 24 if H >= 3840 else 16
+        out = fa.reduce4(y_all, x_res=x_res, cores=nc, memory_config=mc)
+        ttnn.deallocate(y_all)
+        return out
+    y_sum = reduce_sum_mesh(y_part, chips, memory_config=mc)
+    out = ttnn.add(x_res, y_sum, memory_config=mc)
+    ttnn.deallocate(y_sum)
+    return out
+
+
+def all_gather_mesh(y_part, chips: int, *, memory_config=None):
+    """All-gather local per-chip partial [1,1,1,H] -> [1,1,1,chips*H] along dim=3 (deallocates y_part)."""
+    import os
+    ccl_l1 = (os.environ.get("STRATA_CCL_L1", "0") == "1")
+    mc = memory_config or (ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG)
+    if chips <= 1:
+        return y_part
+    y_all = ttnn.all_gather(y_part, dim=3, **_ccl_kw(mc))
+    ttnn.deallocate(y_part)
+    return y_all
+
+
+def reduce_add_rmsnorm_mesh(y_part, x_res, w_norm, eps: float, chips: int, *, cores: int | None = None, memory_config=None):
+    """Fused all-gather + reduce4 + residual add + RMSNorm -> (x_new, h_norm) in L1/DRAM (deallocates y_part)."""
+    import os
+    ccl_l1 = (os.environ.get("STRATA_CCL_L1", "0") == "1")
+    mc = memory_config or (ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG)
+    y_all = all_gather_mesh(y_part, chips, memory_config=mc)
+    from tt_strata.kernels import bh_fast_aux as fa
+    if chips == 4 and os.environ.get("STRATA_RAR_V2", "0") == "1":
+        nc_env = os.environ.get("STRATA_RAR_CORES", "").strip()
+        nc_arg = int(cores) if cores is not None else (int(nc_env) if nc_env else None)
+        x_new, h_norm = fa.reduce_add_rmsnorm_v2(y_all, x_res, w_norm, eps, cores=nc_arg, memory_config=mc)
+    else:
+        nc = int(cores if cores is not None else os.environ.get("STRATA_RAR_CORES", "32"))
+        x_new, h_norm = fa.reduce_add_rmsnorm(y_all, x_res, w_norm, eps, n_chips=chips, cores=nc, memory_config=mc)
+    ttnn.deallocate(y_all)
+    return x_new, h_norm
+
+
+def moe_layer_ep(x, P: dict, ids_u16, w_bf16, k: int, h128=None, *, gu_exp_cpb: int = 10, swiglu_limit: Optional[float] = None, reduce: bool = True, memory_config=None):
+    """100% on-NPU EP1/EP2/EP4 Strata MoE: takes replicated ids/w directly from on-NPU router!
+    Set reduce=False to return local chip partial sum (so caller can add local shared MLP before 1 single CCL).
+    """
+    chips = int(P.get("chips", 1))
+    out_mc = (memory_config or ttnn.DRAM_MEMORY_CONFIG) if (not reduce or chips == 1) else ttnn.DRAM_MEMORY_CONFIG
+    y_part = moe_layer(x, P, ids_u16, w_bf16, k, h128, gu_exp_cpb=gu_exp_cpb, ids32=False, swiglu_limit=swiglu_limit, memory_config=out_mc)
+    if not reduce or chips == 1:
+        return y_part
+    return reduce_sum_mesh(y_part, chips, memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG)
+
+
+def moe_layer_ep2(x, P: dict, ids_u16, w_bf16, k: int, h128=None, *, gu_exp_cpb: int = 10, swiglu_limit: Optional[float] = None, memory_config=None):
+    """Backwards-compatible EP2/EP4 Strata MoE wrapper."""
+    return moe_layer_ep(x, P, ids_u16, w_bf16, k, h128, gu_exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit, reduce=True, memory_config=memory_config)
+
+
+def pack_layer_from_mixed_store(
+    device,
+    mckp_prefix,
+    *,
+    H: int = 4096,
+    I: int = 2048,
+    E: int = 288,
+    chips: int = 1,
+    gu_ps: Optional[int] = None,
+    dn_cpb: int = 10,
+    max_banks: Optional[int] = None,
+    extra_bfp4_experts=None,
+) -> dict:
+    """Zero-FWHT loader from pre-quantized .mckp.bin/.json (mixed S2_K + S3_K) into 1 chip (EP1) or 2-chip Mesh (EP2).
+
+    Uses CODEC_SKIP=255 for remote experts on each EP2 rank so routing runs 100% on-NPU with identical
+    replicated top-k IDs and weights across both chips.
+    """
+    import json as _json
+    import numpy as np
+
+    CODEC_SKIP = 255
+    pref = str(mckp_prefix)
+    bin_path = Path(pref if pref.endswith(".bin") else f"{pref}.bin")
+    meta_path = Path(pref[:-4] + ".json" if pref.endswith(".bin") else f"{pref}.json")
+    manifest = _json.loads(meta_path.read_text())
+    assert int(manifest["H"]) == H and int(manifest["I"]) == I and int(manifest["E"]) == E
+    bh_ep_json = Path(str(meta_path)[:-5] + f".bh_ep{chips}.json")
+    bh_ep_bin = Path(str(meta_path)[:-5] + f".bh_ep{chips}.bin")
+    if chips in (2, 4) and bh_ep_json.exists() and bh_ep_bin.exists():
+        epm = _json.loads(bh_ep_json.read_text())
+        banks = _dram_banks(device, max_banks)
+        if int(epm["banks"]) == banks and int(epm["H"]) == H and int(epm["I"]) == I and int(epm["E"]) == E and int(epm.get("chips", chips)) == chips:
+            if gu_ps is None:
+                gu_ps = default_gu_ps(I, banks)
+            bank_cols = _dn_bank_cols(H, banks)
+            dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
+            core_slices = _dn_core_slices(bank_cols, dn_cpb)
+            gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
+            gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
+            raw_ep = np.fromfile(str(bh_ep_bin), dtype=np.uint8)
+            def _sl_np(name):
+                t = epm["tensors"][name]
+                return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
+            def _sl(name):
+                return torch.from_numpy(_sl_np(name))
+            def _small_page_sharded(arr_np, r0: int, w0: int):
+                # Bit-identical per-bank DRAM layout using <= 32 KiB sharded pages so 4-chip
+                # FDMeshCommandQueue write_sharded_buffer_to_core never stalls fetch_queue_reserve_back.
+                sub = 1
+                for cand in (16, 8, 4, 2):
+                    if w0 % (cand * 64) == 0 and (w0 // cand) <= 32768:
+                        sub = cand
+                        break
+                if sub == 1:
+                    return torch.from_numpy(arr_np), r0, w0
+                w2 = w0 // sub
+                r2 = r0 * sub
+                re = np.ascontiguousarray(
+                    arr_np.reshape(chips, r0, banks, sub, w2)
+                    .transpose(0, 1, 3, 2, 4)
+                    .reshape(chips, r2, banks * w2)
+                )
+                return torch.from_numpy(re), r2, w2
+            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
+            E_tot = E
+            if extra_bfp4_experts:
+                gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
+                    gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, gu_wrow, dn_r, dn_wrow,
+                    extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
+                )
+            grid = _bank_grid(banks)
+            smap = ttnn.ShardTensorToMesh(device, dim=0)
+            rmap = ttnn.ReplicateTensorToMesh(device)
+            gu_t, gu_r_up, gu_w_up = _small_page_sharded(gu_arr, gu_r, gu_wrow)
+            gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r_up, gu_w_up), ttnn.ShardOrientation.ROW_MAJOR))
+            gu_dev = ttnn.from_torch(gu_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc, mesh_mapper=smap)
+            ttnn.synchronize_device(device)
+            del gu_t, gu_arr
+            gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_arr), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+            dn_t, dn_r_up, dn_w_up = _small_page_sharded(dn_arr, dn_r, dn_wrow)
+            dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r_up, dn_w_up), ttnn.ShardOrientation.ROW_MAJOR))
+            dn_dev = ttnn.from_torch(dn_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc, mesh_mapper=smap)
+            ttnn.synchronize_device(device)
+            del dn_t, dn_arr
+            dn_meta_dev = ttnn.from_torch(torch.from_numpy(dnm_arr), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+            inv_sxd_dev = ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rmap)
+            ttnn.synchronize_device(device)
+            del raw_ep, gum_arr, dnm_arr
+            per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + E_tot * I * 2
+            return {
+                "E": E_tot, "E_loc": E // chips, "chips": chips, "H": H, "I": I, "banks": banks,
+                "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
+                "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
+                "inv_sxd": inv_sxd_dev, "inv_sxd_unit": True,
+                "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
+            }
+
+    banks = _dram_banks(device, max_banks)
+    if gu_ps is None:
+        gu_ps = default_gu_ps(I, banks)
+    kt, it, pairs = H // TILE, I // TILE, I // TILE
+    q_p, r_p = divmod(pairs, banks)
+    bank_cols = _dn_bank_cols(H, banks)
+    dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
+    core_slices = _dn_core_slices(bank_cols, dn_cpb)
+    assert E % chips == 0
+    E_loc = E // chips
+    gu_r = 256
+    dn_r = 256
+
+    raw_bytes = bin_path.read_bytes()
+    recs_by_e = {int(r["e"]): r for r in manifest["records"]}
+
+    def _unbitpack(buf: memoryview, n_elems: int, codec: int) -> torch.Tensor:
+        if codec == CODEC_S2K:
+            p = np.frombuffer(buf, dtype=np.uint8)
+            out = np.empty((p.size, 4), dtype=np.uint8)
+            for j in range(4):
+                out[:, j] = (p >> (2 * j)) & 3
+            return torch.from_numpy(out.reshape(n_elems).copy())
+        n_lo = n_elems // 4
+        lo = np.frombuffer(buf[:n_lo], dtype=np.uint8)
+        hi = np.frombuffer(buf[n_lo:], dtype=np.uint8)
+        out = np.empty(n_elems, dtype=np.uint8)
+        for j in range(4):
+            out[j::4] = (lo >> (2 * j)) & 3
+        for b in range(8):
+            out[b::8] |= (((hi >> b) & 1) << 2).astype(np.uint8)
+        return torch.from_numpy(out.copy())
+
+    mv = memoryview(raw_bytes)
+
+    def _encode_one_expert(e: int):
+        r = recs_by_e[e]
+        codec = int(r["codec"])
+        off = int(r["off"])
+        l_qgu, l_sgu, l_qdn, l_sdn = [int(x) for x in r["lens"]]
+        p0 = off
+        p1 = p0 + l_qgu
+        p2 = p1 + l_sgu
+        p3 = p2 + l_qdn
+        p4 = p3 + l_sdn
+
+        q_gu = _unbitpack(mv[p0:p1], 2 * I * H, codec).reshape(2 * I, H)
+        sc_gu = torch.from_numpy(np.frombuffer(mv[p1:p2], dtype=np.uint16).copy()).view(torch.bfloat16).reshape(2 * I, H // 64)
+        q_dn = _unbitpack(mv[p2:p3], H * I, codec).reshape(H, I)
+        sc_dn = torch.from_numpy(np.frombuffer(mv[p3:p4], dtype=np.uint16).copy()).view(torch.bfloat16).reshape(H, I // 64)
+
+        qg = q_gu[:I].T.contiguous()
+        qu = q_gu[I:].T.contiguous()
+        q_inter = torch.stack([qg.reshape(H, pairs, TILE), qu.reshape(H, pairs, TILE)], dim=2).reshape(H, 2 * I)
+        sg = sc_gu[:I]
+        su = sc_gu[I:]
+        s_inter = torch.stack([sg.reshape(pairs, TILE, -1), su.reshape(pairs, TILE, -1)], dim=1).reshape(2 * I, -1)
+
+        gu_per_b = []
+        for b in range(banks):
+            rank = (b + banks - (e % banks)) % banks
+            b_pairs = q_p + (1 if rank < r_p else 0)
+            b_p0 = rank * q_p + min(rank, r_p)
+            c0, c1 = 2 * b_p0, 2 * (b_p0 + b_pairs)
+            sbytes = pack_scales_compact_bank(s_inter[c0 * TILE : c1 * TILE])
+            wb, hb = pack_strata_bank_codes(q_inter[:, c0 * TILE : c1 * TILE], codec)
+            gu_per_b.append((codec, wb, sbytes, hb))
+
+        q_dn_kn = q_dn.T.contiguous()
+        dn_per_b = []
+        for b, (gc0, bnc) in enumerate(bank_cols):
+            sbytes = pack_scales_compact_bank(sc_dn[gc0 * TILE : (gc0 + bnc) * TILE])
+            wb, hb = pack_strata_bank_codes(q_dn_kn[:, gc0 * TILE : (gc0 + bnc) * TILE], codec)
+            dn_per_b.append((codec, wb, sbytes, hb))
+        return e, gu_per_b, dn_per_b
+
+    n_workers = min(8, os.cpu_count() or 4)
+
+    def _build_one_rank(rank_id: int):
+        local_e = [e for e in range(E) if (e % chips) == rank_id]
+        gu_chunks: List[List[torch.Tensor]] = [[] for _ in range(banks)]
+        dn_chunks: List[List[torch.Tensor]] = [[] for _ in range(banks)]
+        gu_off = [0] * banks
+        dn_off = [0] * banks
+        gu_meta = np.zeros((E * banks, 16), dtype=np.uint32)
+        dn_meta = np.zeros((E * banks, 16), dtype=np.uint32)
+        gu_meta[:, 0] = CODEC_SKIP
+        dn_meta[:, 0] = CODEC_SKIP
+
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for e, gu_pb, dn_pb in pool.map(_encode_one_expert, local_e):
+                for b, (codec, wb, sb, hb) in enumerate(gu_pb):
+                    woff = gu_off[b]
+                    wpad = _align64(wb.numel())
+                    if wpad > wb.numel():
+                        wb = torch.cat([wb, torch.zeros(wpad - wb.numel(), dtype=torch.uint8)])
+                    gu_chunks[b].append(wb)
+                    gu_off[b] += wpad
+
+                    soff = gu_off[b]
+                    spad = _align64(sb.numel())
+                    if spad > sb.numel():
+                        sb = torch.cat([sb, torch.zeros(spad - sb.numel(), dtype=torch.uint8)])
+                    gu_chunks[b].append(sb)
+                    gu_off[b] += spad
+
+                    hoff = 0
+                    if hb is not None:
+                        hoff = gu_off[b]
+                        hpad = _align64(hb.numel())
+                        if hpad > hb.numel():
+                            hb = torch.cat([hb, torch.zeros(hpad - hb.numel(), dtype=torch.uint8)])
+                        gu_chunks[b].append(hb)
+                        gu_off[b] += hpad
+
+                    row = e * banks + b
+                    gu_meta[row, 0] = codec
+                    gu_meta[row, 1] = woff
+                    gu_meta[row, 2] = soff
+                    gu_meta[row, 3] = hoff
+
+                for b, (codec, wb, sb, hb) in enumerate(dn_pb):
+                    woff = dn_off[b]
+                    wpad = _align64(wb.numel())
+                    if wpad > wb.numel():
+                        wb = torch.cat([wb, torch.zeros(wpad - wb.numel(), dtype=torch.uint8)])
+                    dn_chunks[b].append(wb)
+                    dn_off[b] += wpad
+
+                    soff = dn_off[b]
+                    spad = _align64(sb.numel())
+                    if spad > sb.numel():
+                        sb = torch.cat([sb, torch.zeros(spad - sb.numel(), dtype=torch.uint8)])
+                    dn_chunks[b].append(sb)
+                    dn_off[b] += spad
+
+                    hoff = 0
+                    if hb is not None:
+                        hoff = dn_off[b]
+                        hpad = _align64(hb.numel())
+                        if hpad > hb.numel():
+                            hb = torch.cat([hb, torch.zeros(hpad - hb.numel(), dtype=torch.uint8)])
+                        dn_chunks[b].append(hb)
+                        dn_off[b] += hpad
+
+                    row = e * banks + b
+                    dn_meta[row, 0] = codec
+                    dn_meta[row, 1] = woff
+                    dn_meta[row, 2] = soff
+                    dn_meta[row, 3] = hoff
+
+        gu_wrow = _align64(-(-max(gu_off) // gu_r))
+        dn_wrow = _align64(-(-max(dn_off) // dn_r))
+        gu_bsize = gu_r * gu_wrow
+        dn_bsize = dn_r * dn_wrow
+        gu_flats = []
+        dn_flats = []
+        for b in range(banks):
+            gc = torch.cat(gu_chunks[b])
+            if gc.numel() < gu_bsize:
+                gc = torch.cat([gc, torch.zeros(gu_bsize - gc.numel(), dtype=torch.uint8)])
+            gu_flats.append(gc.reshape(gu_r, gu_wrow))
+            dc = torch.cat(dn_chunks[b])
+            if dc.numel() < dn_bsize:
+                dc = torch.cat([dc, torch.zeros(dn_bsize - dc.numel(), dtype=torch.uint8)])
+            dn_flats.append(dc.reshape(dn_r, dn_wrow))
+        gu_host = torch.stack(gu_flats, dim=1).reshape(gu_r, banks * gu_wrow).contiguous().numpy()
+        dn_host = torch.stack(dn_flats, dim=1).reshape(dn_r, banks * dn_wrow).contiguous().numpy()
+        return (
+            gu_host,
+            gu_meta.view(np.uint8).reshape(E * banks, 64),
+            dn_host,
+            dn_meta.view(np.uint8).reshape(E * banks, 64),
+            gu_wrow,
+            dn_wrow,
+        )
+
+    grid = _bank_grid(banks)
+    E_tot = E
+    if chips == 1:
+        gu_h, gum_h, dn_h, dnm_h, gu_wrow, dn_wrow = _build_one_rank(0)
+        if extra_bfp4_experts:
+            gu_h, gum_h, dn_h, dnm_h, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
+                gu_h, gum_h, dn_h, dnm_h, gu_r, gu_wrow, dn_r, dn_wrow,
+                extra_bfp4_experts, H=H, I=I, E=E, chips=1, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
+            )
+        gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r, gu_wrow), ttnn.ShardOrientation.ROW_MAJOR))
+        dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r, dn_wrow), ttnn.ShardOrientation.ROW_MAJOR))
+        gu_dev = ttnn.from_torch(torch.from_numpy(gu_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc)
+        gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        dn_dev = ttnn.from_torch(torch.from_numpy(dn_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc)
+        dn_meta_dev = ttnn.from_torch(torch.from_numpy(dnm_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        inv_sxd_dev = ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        assert chips in (2, 4), f"Expected chips in (1, 2, 4), got {chips}"
+        ranks = [_build_one_rank(r) for r in range(chips)]
+        gu_wrow = max(x[4] for x in ranks)
+        dn_wrow = max(x[5] for x in ranks)
+        def _pad_w(arr, w):
+            if arr.shape[1] == banks * w:
+                return arr
+            out = np.zeros((arr.shape[0], banks * w), dtype=np.uint8)
+            old_w = arr.shape[1] // banks
+            out.reshape(arr.shape[0], banks, w)[:, :, :old_w] = arr.reshape(arr.shape[0], banks, old_w)
+            return out
+        gu_stack = np.stack([_pad_w(x[0], gu_wrow) for x in ranks], axis=0)
+        gum_stack = np.stack([x[1] for x in ranks], axis=0)
+        dn_stack = np.stack([_pad_w(x[2], dn_wrow) for x in ranks], axis=0)
+        dnm_stack = np.stack([x[3] for x in ranks], axis=0)
+        if extra_bfp4_experts:
+            gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
+                gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, gu_wrow, dn_r, dn_wrow,
+                extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
+            )
+        gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r, gu_wrow), ttnn.ShardOrientation.ROW_MAJOR))
+        dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r, dn_wrow), ttnn.ShardOrientation.ROW_MAJOR))
+        smap = ttnn.ShardTensorToMesh(device, dim=0)
+        rmap = ttnn.ReplicateTensorToMesh(device)
+        gu_dev = ttnn.from_torch(torch.from_numpy(gu_stack), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc, mesh_mapper=smap)
+        gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_stack), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+        dn_dev = ttnn.from_torch(torch.from_numpy(dn_stack), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc, mesh_mapper=smap)
+        dn_meta_dev = ttnn.from_torch(torch.from_numpy(dnm_stack), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+        inv_sxd_dev = ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rmap)
+
+    per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + E_tot * I * 2
+    return {
+        "E": E_tot,
+        "E_loc": E_loc,
+        "chips": chips,
+        "H": H,
+        "I": I,
+        "banks": banks,
+        "gu_ps": gu_ps,
+        "dn_cpb": dn_cpb,
+        "bank_cols": bank_cols,
+        "core_slices": core_slices,
+        "gu": gu_dev,
+        "gu_meta": gu_meta_dev,
+        "dn": dn_dev,
+        "dn_meta": dn_meta_dev,
+        "inv_sxd": inv_sxd_dev,
+        "inv_sxd_unit": True,
+        "per_chip_bytes": per_chip_bytes,
+        "total_bytes": per_chip_bytes * chips,
+    }

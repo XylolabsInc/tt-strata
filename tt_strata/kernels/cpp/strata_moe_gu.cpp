@@ -1,0 +1,1255 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+//
+// strata_moe_gu.cpp: Generalized 100% on-NPU mixed-precision Strata v1.2 gate_up + SwiGLU * w_s kernel
+// for Blackhole (8 DRAM banks, 11x10 grid) supporting arbitrary (H, I, E, k):
+//   - Qwen4-35B-A3B:     H=2048 (KT=64,  NP=1), I=512  (PAIRS=16, PS=1)
+//   - Qwen3.8-Flash-Next: H=2560 (KT=80,  NP=2), I=640  (PAIRS=20, PS=1)
+//   - Ling-3.2-air:      H=2560 (KT=80,  NP=2), I=768  (PAIRS=24, PS=1)
+//   - GLM-5.3-Flash:     H=4096 (KT=128, NP=2), I=2048 (PAIRS=64, PS=4)
+// Includes Fix A (compact G=64 scale tiles with zero padding waste on partial passes).
+
+#include <cstdint>
+
+constexpr uint32_t BF_TILE = 2048;
+constexpr uint32_t FP32_TILE = 4096;
+constexpr uint32_t U32_TILE = 4096;
+constexpr uint32_t BFP4_TB = 576;
+constexpr uint32_t BFP2_TB = 320;
+constexpr uint32_t BFP2_DB = 256;
+
+constexpr uint32_t CODEC_BFP4_R = 0;
+constexpr uint32_t CODEC_S15 = 1;
+constexpr uint32_t CODEC_S2K = 2;
+constexpr uint32_t CODEC_S3K = 3;
+constexpr uint32_t CODEC_SKIP = 255;
+
+constexpr uint32_t cb_x = 0;
+constexpr uint32_t cb_xs = 1;
+constexpr uint32_t cb_w4 = 2;
+constexpr uint32_t cb_w2 = 3;
+constexpr uint32_t cb_code = 4;
+constexpr uint32_t cb_wu = 5;
+constexpr uint32_t cb_s = 6;
+constexpr uint32_t cb_d = 7;
+constexpr uint32_t cb_ds = 8;
+constexpr uint32_t cb_one = 9;
+constexpr uint32_t cb_meta = 10;
+constexpr uint32_t cb_scr = 11;
+constexpr uint32_t cb_wscr = 12;
+constexpr uint32_t cb_w4b = 13;
+constexpr uint32_t cb_w2b = 14;
+constexpr uint32_t cb_out = 16;
+
+#if !defined(STRATA_GU_COMPUTE)
+#include "api/dataflow/dataflow_api.h"
+
+namespace smoe {
+
+inline uint32_t row_off(uint32_t r) {
+    return (r >> 4) * 1024u + (r & 15u) * 32u;
+}
+
+inline void fill_words(uint32_t dst, uint32_t word, uint32_t bytes) {
+    volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+    for (uint32_t q = 0; q < bytes / 4u; ++q) {
+        d[q] = word;
+    }
+}
+
+inline void copy_words(uint32_t dst, uint32_t src, uint32_t n_words) {
+    volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+    volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+    for (uint32_t i = 0; i < n_words; ++i) {
+        d[i] = s[i];
+    }
+}
+
+inline void copy32(uint32_t dst, uint32_t src) {
+    volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+    volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+#pragma GCC unroll 8
+    for (uint32_t i = 0; i < 8; ++i) {
+        d[i] = s[i];
+    }
+}
+
+inline void zero_l1(uint64_t z, uint32_t dst, uint32_t bytes) {
+    for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {
+        const uint32_t n = (bytes - off < MEM_ZEROS_SIZE) ? (bytes - off) : MEM_ZEROS_SIZE;
+        noc_async_read(z, dst + off, n);
+    }
+}
+
+inline void read_dram_chunked(uint32_t bank, uint32_t src_off, uint32_t dst_l1, uint32_t bytes, uint32_t vc) {
+    constexpr uint32_t MAX_REQ = 16384u;
+    uint32_t off = 0;
+    while (off < bytes) {
+        const uint32_t rem = bytes - off;
+        const uint32_t len = (rem > MAX_REQ) ? MAX_REQ : rem;
+        noc_async_read(get_noc_addr_from_bank_id<true>(bank, src_off + off), dst_l1 + off, len, noc_index, vc);
+        off += len;
+    }
+}
+
+inline void init_bfp2_exponents(uint32_t cb, uint32_t pages) {
+    const uint32_t base = get_write_ptr(cb);
+    const uint32_t word = 127u * 0x01010101u;
+    for (uint32_t p = 0; p < pages; ++p) {
+        volatile tt_l1_ptr uint32_t* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + p * BFP2_TB);
+        for (uint32_t q = 0; q < 16; ++q) {
+            e[q] = word;
+        }
+    }
+}
+
+// Fix A: unpack compact G=64 scale tiles ([cols, R_act * 64 B]) into pre-zeroed cb_s ([cols, 2048 B])
+inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t cols, uint32_t r_act) {
+    const uint32_t tile_bytes = r_act * 64u;
+    if (r_act <= 16u) {
+        const uint32_t strip_b = r_act * 32u;
+        const uint32_t strip_w = r_act * 8u;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint32_t s = src_l1 + c * tile_bytes;
+            const uint32_t d = dst_cb + c * BF_TILE;
+            copy_words(d, s, strip_w);
+            copy_words(d + 512u, s + strip_b, strip_w);
+        }
+    } else {
+        const uint32_t rem_r = r_act - 16u;
+        const uint32_t rem_b = rem_r * 32u;
+        const uint32_t rem_w = rem_r * 8u;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint32_t s = src_l1 + c * tile_bytes;
+            const uint32_t d = dst_cb + c * BF_TILE;
+            copy_words(d, s, 128u);
+            copy_words(d + 512u, s + 512u, 128u);
+            copy_words(d + 1024u, s + 1024u, rem_w);
+            copy_words(d + 1536u, s + 1024u + rem_b, rem_w);
+        }
+    }
+}
+
+inline uint32_t bf16_to_f32_bits(uint16_t b) {
+    return static_cast<uint32_t>(b) << 16;
+}
+
+template <uint32_t BANKS>
+inline uint32_t rank_of(uint32_t bank, uint32_t e) {
+    return (bank + BANKS - (e % BANKS)) % BANKS;
+}
+
+}  // namespace smoe
+#endif
+
+// ============================================================================
+// 1. Reader
+// ============================================================================
+#if defined(STRATA_GU_READER)
+
+void kernel_main() {
+    constexpr uint32_t KT = get_compile_time_arg_val(0);       // 64, 80, 128
+    constexpr uint32_t KW = get_compile_time_arg_val(1);       // 8
+    constexpr uint32_t NC = get_compile_time_arg_val(2);       // 6
+    constexpr uint32_t K = get_compile_time_arg_val(3);        // 8 or 10
+    constexpr uint32_t EXP_CPB = get_compile_time_arg_val(4);  // expert splits per bank
+    constexpr uint32_t BANKS = get_compile_time_arg_val(5);    // 8 on Blackhole
+    constexpr uint32_t PAIRS = get_compile_time_arg_val(6);    // I / 32
+    constexpr bool IDS32 = get_compile_time_arg_val(7) != 0;
+    constexpr uint32_t W2_PAGES = get_compile_time_arg_val(8);
+    constexpr uint32_t GU_PS = get_compile_time_arg_val(9);    // pair splits per bank (1 or 4)
+    constexpr auto x_args = TensorAccessorArgs<10>();
+    constexpr auto i_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr auto w_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
+    constexpr auto m_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+
+    constexpr uint32_t Q = PAIRS / BANKS, R = PAIRS % BANKS;
+    constexpr uint32_t NCH = KT / KW;
+    constexpr uint32_t GT = 2u;
+    constexpr uint32_t G_CNT = KT / GT;
+    constexpr uint32_t NP = (G_CNT + 31u) / 32u;
+    constexpr uint32_t N_FULL16 = KT / 16u;
+    constexpr uint32_t N_FULL32 = KT / 32u;
+    constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
+    static_assert(KT % 16u == 0 && KT % KW == 0 && (NCH % 2u == 0) && NP <= 2u && K <= 16u, "strata_gu dims");
+
+    uint32_t a = 0;
+    const uint32_t x_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t gu_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t meta_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t ids_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t w_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t bank = get_arg_val<uint32_t>(a++);
+    const uint32_t ps = get_arg_val<uint32_t>(a++);
+    const uint32_t j_exp = get_arg_val<uint32_t>(a++);
+    const uint32_t vc = get_arg_val<uint32_t>(a++);
+
+    const auto x_acc = TensorAccessor(x_args, x_addr, BF_TILE);
+    const auto i_acc = TensorAccessor(i_args, ids_addr, 64);
+    const auto w_acc = TensorAccessor(w_args, w_addr, 64);
+    const auto m_acc = TensorAccessor(m_args, meta_addr, 64);
+    const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
+
+    cb_reserve_back(cb_scr, 14);
+    const uint32_t scr = get_write_ptr(cb_scr);
+    const uint32_t ids_l1 = scr;
+    const uint32_t w_l1 = scr + 64u;
+    const uint32_t meta_l1 = scr + 128u;
+    const uint32_t stage0_l1 = (scr + 1152u + 63u) & ~63u;
+    const uint32_t stage1_l1 = stage0_l1 + 12288u;
+
+    noc_async_read(i_acc.get_noc_addr(0), ids_l1, 64);
+    noc_async_read(w_acc.get_noc_addr(0), w_l1, 64);
+
+    cb_reserve_back(cb_one, 1);
+    {
+        const uint32_t o = get_write_ptr(cb_one);
+        smoe::fill_words(o, 0, BF_TILE);
+        smoe::fill_words(o, 0x3F803F80u, 32);
+        smoe::fill_words(o + 512u, 0x3F803F80u, 32);
+    }
+    cb_push_back(cb_one, 1);
+    noc_async_read_barrier();
+
+    const volatile tt_l1_ptr uint16_t* ids16 = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(ids_l1);
+    const volatile tt_l1_ptr uint32_t* ids32 = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ids_l1);
+    const volatile tt_l1_ptr uint16_t* w16 = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(w_l1);
+
+    uint32_t s_eid[16];
+    for (uint32_t s = 0; s < K; ++s) {
+        const uint32_t e = IDS32 ? ids32[s] : ids16[s];
+        s_eid[s] = e;
+        if (e != 0xFFFFu) {
+            noc_async_read_page(e * BANKS + bank, m_acc, meta_l1 + s * 64u);
+        }
+    }
+    noc_async_read_barrier();
+
+    uint32_t u_slot[16], u_codec[16], u_pc[16], u_bcols[16], u_coloff[16];
+    uint32_t u_woff[16], u_soff[16], u_hoff[16], u_wbits[16];
+    bool need_x = false, need_xs = false, need_s15 = false;
+    uint32_t n_units = 0;
+    uint32_t act_idx = 0;
+    for (uint32_t s = 0; s < K; ++s) {
+        const uint32_t e = s_eid[s];
+        if (e == 0xFFFFu) continue;
+        const volatile tt_l1_ptr uint32_t* m =
+            reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta_l1 + s * 64u);
+        const uint32_t c = m[0];
+        if (c == CODEC_SKIP) continue;
+        const uint32_t cur_act = act_idx++;
+        if ((cur_act % EXP_CPB) != j_exp) continue;
+        const uint32_t rank = smoe::rank_of<BANKS>(bank, e);
+        const uint32_t b_pairs = Q + (rank < R ? 1u : 0u);
+        const uint32_t sub_q = b_pairs / GU_PS;
+        const uint32_t sub_r = b_pairs % GU_PS;
+        const uint32_t pc = sub_q + (ps < sub_r ? 1u : 0u);
+        const uint32_t local_p0 = ps * sub_q + (ps < sub_r ? ps : sub_r);
+        if (pc == 0u) continue;
+        u_slot[n_units] = s;
+        u_pc[n_units] = pc;
+        u_bcols[n_units] = b_pairs * 2u;
+        u_coloff[n_units] = local_p0 * 2u;
+        u_wbits[n_units] = smoe::bf16_to_f32_bits(w16[s]);
+        u_codec[n_units] = c;
+        u_woff[n_units] = m[1];
+        u_soff[n_units] = m[2];
+        u_hoff[n_units] = m[3];
+        if (c == CODEC_BFP4_R) {
+            need_x = true;
+        } else {
+            need_xs = true;
+            if (c == CODEC_S15) need_s15 = true;
+        }
+        ++n_units;
+    }
+
+    cb_reserve_back(cb_meta, 1);
+    {
+        volatile tt_l1_ptr uint32_t* md = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta));
+        md[0] = n_units;
+        md[1] = (need_x ? 1u : 0u) | (need_xs ? 2u : 0u);
+        for (uint32_t u = 0; u < n_units; ++u) {
+            md[4u + u * 4u + 0u] = u_codec[u];
+            md[4u + u * 4u + 1u] = u_pc[u];
+            md[4u + u * 4u + 2u] = u_wbits[u];
+            md[4u + u * 4u + 3u] = u_slot[u];
+        }
+    }
+    cb_push_back(cb_meta, 1);
+
+    uint32_t x_ptr = 0, xs_ptr = 0;
+    if (need_x) {
+        cb_reserve_back(cb_x, KT);
+        x_ptr = get_write_ptr(cb_x);
+    }
+    if (need_xs) {
+        cb_reserve_back(cb_xs, KT);
+        xs_ptr = get_write_ptr(cb_xs);
+        smoe::zero_l1(z, xs_ptr, KT * BF_TILE);
+        // Pre-zero ALL NP * NC scale slots ONCE so partial Fix A passes stay zero in inactive rows!
+        smoe::zero_l1(z, get_write_ptr(cb_s), NP * NC * BF_TILE);
+    }
+    if (need_s15) {
+        smoe::init_bfp2_exponents(cb_w2, W2_PAGES);
+    }
+    if (need_xs) {
+        noc_async_read_barrier();
+    }
+
+    if (need_x) {
+        for (uint32_t kt = 0; kt < KT; ++kt) {
+            const uint64_t sa = x_acc.get_noc_addr(kt);
+            const uint32_t dx = x_ptr + kt * BF_TILE;
+            noc_async_read(sa, dx, 32);
+            noc_async_read(sa + 512u, dx + 512u, 32);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_x, KT);
+        if (need_xs) {
+            for (uint32_t kt = 0; kt < KT; ++kt) {
+                const uint32_t ro = smoe::row_off((kt & 63u) / GT);
+                const uint32_t sx = x_ptr + kt * BF_TILE;
+                const uint32_t dxs = xs_ptr + kt * BF_TILE;
+                smoe::copy32(dxs + ro, sx);
+                smoe::copy32(dxs + ro + 512u, sx + 512u);
+            }
+            cb_push_back(cb_xs, KT);
+        }
+    } else if (need_xs) {
+        for (uint32_t kt = 0; kt < KT; ++kt) {
+            const uint64_t sa = x_acc.get_noc_addr(kt);
+            const uint32_t ro = smoe::row_off((kt & 63u) / GT);
+            const uint32_t dxs = xs_ptr + kt * BF_TILE;
+            noc_async_read(sa, dxs + ro, 32);
+            noc_async_read(sa + 512u, dxs + ro + 512u, 32);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_xs, KT);
+    }
+
+    auto load_scales_all_passes = [&](uint32_t sbase, uint32_t bcols, uint32_t col_off, uint32_t cols) {
+        for (uint32_t p = 0; p < NP; ++p) {
+            const uint32_t r_act = (p + 1u < NP) ? 32u : (G_CNT - p * 32u);
+            const uint32_t p_off = sbase + p * bcols * BF_TILE + col_off * (r_act * 64u);
+            cb_reserve_back(cb_s, NC);
+            const uint32_t dst = get_write_ptr(cb_s);
+            if (r_act == 32u) {
+                smoe::read_dram_chunked(bank, p_off, dst, cols * BF_TILE, vc);
+                noc_async_read_barrier();
+            } else {
+                smoe::read_dram_chunked(bank, p_off, stage0_l1, cols * r_act * 64u, vc);
+                noc_async_read_barrier();
+                smoe::unpack_compact_scales(stage0_l1, dst, cols, r_act);
+            }
+            cb_push_back(cb_s, NC);
+        }
+    };
+
+    const uint32_t w4_base = get_write_ptr(cb_w4);
+    for (uint32_t u = 0; u < n_units; ++u) {
+        const uint32_t codec = u_codec[u];
+        const uint32_t cols = u_pc[u] * 2u;
+        const uint32_t bcols = u_bcols[u];
+        const uint32_t col_off = u_coloff[u];
+        const uint32_t wbase = gu_addr + u_woff[u];
+
+        if (codec == CODEC_BFP4_R) {
+            constexpr uint32_t CB_STEP = KW * NC;
+            const uint32_t sbase = wbase + col_off * KT * BFP4_TB;
+            const uint32_t ntiles = KW * cols;
+            const uint32_t nbytes = ntiles * BFP4_TB;
+            constexpr uint32_t M = NCH / 2u;
+            uint32_t p = 0;
+            for (; p + 1u < M; p += 2u) {
+                cb_reserve_back(cb_w4, 2u * CB_STEP);
+                const uint32_t dst0 = get_write_ptr(cb_w4);
+                const uint32_t dst1 = (dst0 == w4_base) ? (w4_base + CB_STEP * BFP4_TB) : w4_base;
+                noc_async_read_set_trid(1);
+                smoe::read_dram_chunked(bank, sbase + (2u * p) * nbytes, dst0, nbytes, vc);
+                noc_async_read_set_trid(2);
+                smoe::read_dram_chunked(bank, sbase + (2u * p + 2u) * nbytes, dst1, nbytes, vc);
+                noc_async_read_barrier_with_trid(1);
+                cb_push_back(cb_w4, CB_STEP);
+                noc_async_read_barrier_with_trid(2);
+                cb_push_back(cb_w4, CB_STEP);
+            }
+            noc_async_read_set_trid(0);
+            if (p < M) {
+                cb_reserve_back(cb_w4, CB_STEP);
+                smoe::read_dram_chunked(bank, sbase + (2u * p) * nbytes, get_write_ptr(cb_w4), nbytes, vc);
+                noc_async_read_barrier();
+                cb_push_back(cb_w4, CB_STEP);
+            }
+            noc_async_read_set_trid(0);
+        } else if (codec == CODEC_S15) {
+            load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
+
+            constexpr uint32_t CB_STEP = KW * NC;
+            const uint32_t sbase = wbase + col_off * KT * BFP2_DB;
+            const uint32_t ntiles = KW * cols;
+            const uint32_t nbytes = ntiles * BFP2_DB;
+            const uint32_t stages[2] = {stage0_l1, stage1_l1};
+            constexpr uint32_t M = NCH / 2u;
+            noc_async_read_set_trid(1);
+            smoe::read_dram_chunked(bank, sbase, stages[0], nbytes, vc);
+            for (uint32_t p = 0; p < M; ++p) {
+                const uint32_t cur = p & 1u;
+                const uint32_t nxt = cur ^ 1u;
+                if (p + 1u < M) {
+                    noc_async_read_set_trid(nxt + 1u);
+                    smoe::read_dram_chunked(bank, sbase + ((p + 1u) * 2u) * nbytes, stages[nxt], nbytes, vc);
+                }
+                cb_reserve_back(cb_w2, CB_STEP);
+                const uint32_t dst = get_write_ptr(cb_w2);
+                noc_async_read_barrier_with_trid(cur + 1u);
+                noc_async_read_set_trid(3);
+                const uint32_t stg = stages[cur];
+                for (uint32_t t = 0; t < ntiles; ++t) {
+                    noc_async_read<BFP2_DB>(
+                        get_noc_addr(stg + t * BFP2_DB), dst + t * BFP2_TB + 64u, BFP2_DB, noc_index, vc);
+                }
+                noc_async_read_barrier_with_trid(3);
+                cb_push_back(cb_w2, CB_STEP);
+            }
+            noc_async_read_set_trid(0);
+        } else if (codec == CODEC_S2K) {
+            load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
+
+            for (uint32_t pass = 0; pass < NP; ++pass) {
+                const uint32_t q0 = pass * 4u;
+                const uint32_t q1 = (q0 + 4u < N_FULL16) ? (q0 + 4u) : N_FULL16;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const uint32_t gc = col_off + c;
+                    for (uint32_t q = q0; q < q1; ++q) {
+                        cb_reserve_back(cb_code, 3);
+                        const uint32_t src = wbase + (q * bcols + gc) * U32_TILE;
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), get_write_ptr(cb_code), U32_TILE, noc_index, vc);
+                        noc_async_read_barrier();
+                        cb_push_back(cb_code, 3);
+                    }
+                }
+            }
+        } else if (codec == CODEC_S3K) {
+            load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
+
+            const uint32_t hbase = gu_addr + u_hoff[u];
+            const uint32_t h_half_base = hbase + N_FULL32 * bcols * U32_TILE;
+            for (uint32_t pass = 0; pass < NP; ++pass) {
+                const uint32_t q0 = pass * 4u;
+                const uint32_t q1 = (q0 + 4u < N_FULL16) ? (q0 + 4u) : N_FULL16;
+                const uint32_t h0 = q0 / 2u;
+                const uint32_t h1 = q1 / 2u;  // full 32-blocks in this pass
+                const bool pass_has_half = (q1 & 1u) != 0u;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const uint32_t gc = col_off + c;
+                    for (uint32_t h = h0; h < h1; ++h) {
+                        cb_reserve_back(cb_code, 3);
+                        const uint32_t dst = get_write_ptr(cb_code);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, hbase + (h * bcols + gc) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h) * bcols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h + 1u) * bcols + gc) * U32_TILE), dst + 2u * U32_TILE, U32_TILE, noc_index, vc);
+                        noc_async_read_barrier();
+                        cb_push_back(cb_code, 3);
+                    }
+                    if (pass_has_half) {
+                        const uint32_t q_odd = q1 - 1u;
+                        cb_reserve_back(cb_code, 3);
+                        const uint32_t dst = get_write_ptr(cb_code);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, h_half_base + (gc >> 1) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + (q_odd * bcols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+                        noc_async_read_barrier();
+                        cb_push_back(cb_code, 3);
+                    }
+                }
+            }
+            (void)HAS_HALF16;
+        }
+    }
+}
+
+// ============================================================================
+// 2. Writer
+// ============================================================================
+#elif defined(STRATA_GU_WRITER)
+
+void kernel_main() {
+    constexpr uint32_t KT = get_compile_time_arg_val(0);
+    constexpr uint32_t KW = get_compile_time_arg_val(1);
+    constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(2);
+    constexpr uint32_t NC = get_compile_time_arg_val(2);
+    constexpr uint32_t K = get_compile_time_arg_val(3);
+    constexpr uint32_t EXP_CPB = get_compile_time_arg_val(4);
+    constexpr uint32_t BANKS = get_compile_time_arg_val(5);
+    constexpr uint32_t PAIRS = get_compile_time_arg_val(6);
+    constexpr bool IDS32 = get_compile_time_arg_val(7) != 0;
+    constexpr uint32_t W2_PAGES = get_compile_time_arg_val(8);
+    constexpr uint32_t GU_PS = get_compile_time_arg_val(9);
+    constexpr auto h_args = TensorAccessorArgs<10>();
+    constexpr auto i_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
+    constexpr auto m_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
+
+    constexpr uint32_t Q = PAIRS / BANKS, R = PAIRS % BANKS;
+    constexpr uint32_t NCH = KT / KW;
+    constexpr uint32_t CB_STEP = KW * NC;
+    constexpr uint32_t OUT_STEP = 3u;
+
+    uint32_t a = 0;
+    const uint32_t h_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t gu_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t meta_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t ids_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t bank = get_arg_val<uint32_t>(a++);
+    const uint32_t ps = get_arg_val<uint32_t>(a++);
+    const uint32_t j_exp = get_arg_val<uint32_t>(a++);
+    const uint32_t vc = get_arg_val<uint32_t>(a++);
+
+    const auto h_acc = TensorAccessor(h_args, h_addr, BF_TILE);
+    const auto i_acc = TensorAccessor(i_args, ids_addr, 64);
+    const auto m_acc = TensorAccessor(m_args, meta_addr, 64);
+
+    cb_reserve_back(cb_wscr, 14);
+    const uint32_t scr = get_write_ptr(cb_wscr);
+    const uint32_t ids_l1 = scr;
+    const uint32_t meta_l1 = scr + 64u;
+    const uint32_t stage0_l1 = (scr + 1088u + 63u) & ~63u;
+    const uint32_t stage1_l1 = stage0_l1 + 12288u;
+
+    noc_async_read(i_acc.get_noc_addr(0), ids_l1, 64);
+    noc_async_read_barrier();
+    const volatile tt_l1_ptr uint16_t* ids16 = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(ids_l1);
+    const volatile tt_l1_ptr uint32_t* ids32 = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ids_l1);
+
+    uint32_t s_eid[16];
+    for (uint32_t s = 0; s < K; ++s) {
+        const uint32_t e = IDS32 ? ids32[s] : ids16[s];
+        s_eid[s] = e;
+        if (e != 0xFFFFu) {
+            noc_async_read_page(e * BANKS + bank, m_acc, meta_l1 + s * 64u);
+        }
+    }
+    noc_async_read_barrier();
+
+    uint32_t u_slot[16], u_pc[16], u_p0[16], u_coloff[16], u_codec[16], u_woff[16];
+    bool need_s15 = false;
+    uint32_t n_units = 0;
+    uint32_t act_idx = 0;
+    for (uint32_t s = 0; s < K; ++s) {
+        const uint32_t e = s_eid[s];
+        if (e == 0xFFFFu) continue;
+        const volatile tt_l1_ptr uint32_t* m =
+            reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta_l1 + s * 64u);
+        const uint32_t c = m[0];
+        if (c == CODEC_SKIP) continue;
+        const uint32_t cur_act = act_idx++;
+        if ((cur_act % EXP_CPB) != j_exp) continue;
+        const uint32_t rank = smoe::rank_of<BANKS>(bank, e);
+        const uint32_t b_pairs = Q + (rank < R ? 1u : 0u);
+        const uint32_t b_p0 = rank * Q + (rank < R ? rank : R);
+        const uint32_t sub_q = b_pairs / GU_PS;
+        const uint32_t sub_r = b_pairs % GU_PS;
+        const uint32_t pc = sub_q + (ps < sub_r ? 1u : 0u);
+        const uint32_t local_p0 = ps * sub_q + (ps < sub_r ? ps : sub_r);
+        if (pc == 0u) continue;
+        u_slot[n_units] = s;
+        u_pc[n_units] = pc;
+        u_p0[n_units] = b_p0 + local_p0;
+        u_coloff[n_units] = local_p0 * 2u;
+        u_codec[n_units] = c;
+        u_woff[n_units] = m[1];
+        if (c == CODEC_S15) need_s15 = true;
+        ++n_units;
+    }
+    if (need_s15) {
+        smoe::init_bfp2_exponents(cb_w2b, W2_PAGES);
+    }
+
+    const uint32_t w4b_base = get_write_ptr(cb_w4b);
+    const uint32_t stages[2] = {stage0_l1, stage1_l1};
+    constexpr uint32_t M = NCH / 2u;
+    for (uint32_t u = 0; u < n_units; ++u) {
+        const uint32_t codec = u_codec[u];
+        const uint32_t pc = u_pc[u];
+        const uint32_t cols = pc * 2u;
+        const uint32_t wbase = gu_addr + u_woff[u];
+        const uint32_t col_off = u_coloff[u];
+
+        if (codec == CODEC_BFP4_R) {
+            const uint32_t sbase = wbase + col_off * KT * BFP4_TB;
+            const uint32_t ntiles = KW * cols;
+            const uint32_t nbytes = ntiles * BFP4_TB;
+            uint32_t p = 0;
+            for (; p + 1u < M; p += 2u) {
+                cb_reserve_back(cb_w4b, 2u * CB_STEP);
+                const uint32_t dst0 = get_write_ptr(cb_w4b);
+                const uint32_t dst1 = (dst0 == w4b_base) ? (w4b_base + CB_STEP * BFP4_TB) : w4b_base;
+                noc_async_read_set_trid(1);
+                smoe::read_dram_chunked(bank, sbase + (2u * p + 1u) * nbytes, dst0, nbytes, vc);
+                noc_async_read_set_trid(2);
+                smoe::read_dram_chunked(bank, sbase + (2u * p + 3u) * nbytes, dst1, nbytes, vc);
+                noc_async_read_barrier_with_trid(1);
+                cb_push_back(cb_w4b, CB_STEP);
+                noc_async_read_barrier_with_trid(2);
+                cb_push_back(cb_w4b, CB_STEP);
+            }
+            noc_async_read_set_trid(0);
+            if (p < M) {
+                cb_reserve_back(cb_w4b, CB_STEP);
+                smoe::read_dram_chunked(bank, sbase + (2u * p + 1u) * nbytes, get_write_ptr(cb_w4b), nbytes, vc);
+                noc_async_read_barrier();
+                cb_push_back(cb_w4b, CB_STEP);
+            }
+            noc_async_read_set_trid(0);
+        } else if (codec == CODEC_S15) {
+            const uint32_t sbase = wbase + col_off * KT * BFP2_DB;
+            const uint32_t ntiles = KW * cols;
+            const uint32_t nbytes = ntiles * BFP2_DB;
+            noc_async_read_set_trid(1);
+            smoe::read_dram_chunked(bank, sbase + nbytes, stages[0], nbytes, vc);
+            for (uint32_t p = 0; p < M; ++p) {
+                const uint32_t cur = p & 1u;
+                const uint32_t nxt = cur ^ 1u;
+                if (p + 1u < M) {
+                    noc_async_read_set_trid(nxt + 1u);
+                    smoe::read_dram_chunked(bank, sbase + ((p + 1u) * 2u + 1u) * nbytes, stages[nxt], nbytes, vc);
+                }
+                cb_reserve_back(cb_w2b, CB_STEP);
+                const uint32_t dst = get_write_ptr(cb_w2b);
+                noc_async_read_barrier_with_trid(cur + 1u);
+                noc_async_read_set_trid(3);
+                const uint32_t stg = stages[cur];
+                for (uint32_t t = 0; t < ntiles; ++t) {
+                    noc_async_read<BFP2_DB>(
+                        get_noc_addr(stg + t * BFP2_DB), dst + t * BFP2_TB + 64u, BFP2_DB, noc_index, vc);
+                }
+                noc_async_read_barrier_with_trid(3);
+                cb_push_back(cb_w2b, CB_STEP);
+            }
+            noc_async_read_set_trid(0);
+        }
+
+        cb_wait_front(cb_out, OUT_STEP);
+        const uint32_t rd = get_read_ptr(cb_out);
+        for (uint32_t p = 0; p < pc; ++p) {
+            noc_async_write_page(u_slot[u] * PAIRS + u_p0[u] + p, h_acc, rd + p * BF_TILE);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(cb_out, OUT_STEP);
+    }
+}
+
+// ============================================================================
+// 3. Compute
+// ============================================================================
+#elif defined(STRATA_GU_COMPUTE)
+
+#include "strata_compat.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+
+template <int ITER, uint32_t LIM_BITS>
+inline void smoe_clamp_gu_face(uint32_t hp) {
+    if constexpr (LIM_BITS != 0u) {
+        constexpr uint T = 32;
+        const sfpi::vFloat lim = sfpi::as<sfpi::vFloat>(sfpi::vInt(LIM_BITS));
+        const sfpi::vFloat nlim = sfpi::setsgn(lim, 1);
+#pragma GCC unroll 4
+        for (int d = 0; d < ITER; ++d) {
+            sfpi::vFloat g0 = sfpi::dst_reg[0];
+            sfpi::vFloat u0 = sfpi::dst_reg[1 * T];
+            sfpi::dst_reg[0] = sfpi::min(g0, lim);
+            sfpi::dst_reg[1 * T] = sfpi::clamp(u0, nlim, lim);
+            if (hp >= 2u) {
+                sfpi::vFloat g1 = sfpi::dst_reg[2 * T];
+                sfpi::vFloat u1 = sfpi::dst_reg[3 * T];
+                sfpi::dst_reg[2 * T] = sfpi::min(g1, lim);
+                sfpi::dst_reg[3 * T] = sfpi::clamp(u1, nlim, lim);
+            }
+            if (hp >= 3u) {
+                sfpi::vFloat g2 = sfpi::dst_reg[4 * T];
+                sfpi::vFloat u2 = sfpi::dst_reg[5 * T];
+                sfpi::dst_reg[4 * T] = sfpi::min(g2, lim);
+                sfpi::dst_reg[5 * T] = sfpi::clamp(u2, nlim, lim);
+            }
+            sfpi::dst_reg++;
+        }
+    }
+}
+
+template <int ITER>
+inline void smoe_mul_pairs_face(uint32_t hp) {
+    constexpr uint T = 32;
+#pragma GCC unroll 4
+    for (int d = 0; d < ITER; ++d) {
+        sfpi::dst_reg[0] = sfpi::dst_reg[0] * sfpi::dst_reg[1 * T];
+        if (hp >= 2u) {
+            sfpi::dst_reg[1 * T] = sfpi::dst_reg[2 * T] * sfpi::dst_reg[3 * T];
+        }
+        if (hp >= 3u) {
+            sfpi::dst_reg[2 * T] = sfpi::dst_reg[4 * T] * sfpi::dst_reg[5 * T];
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+template <int K0, int CNT>
+inline void smoe_s2k_pass() {
+    TTI_SFPLOADI(5, 0, 0x4000);  // +2.0
+    TTI_SFPLOADI(6, 0, 0xC040);  // -3.0
+#pragma GCC unroll 0
+    for (int it = 0; it < 8; ++it) {
+        TTI_SFPLOAD(4, 4, ADDR_MOD_7, 0);
+        if constexpr (CNT >= 1) {
+            constexpr int sh0 = 30 - 2 * K0;
+            TTI_SFPSHFT(sh0, 4, 0, 5);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 1, 0);
+            if constexpr (CNT == 1) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 1); }
+        }
+        if constexpr (CNT >= 2) {
+            constexpr int sh1 = 30 - 2 * (K0 + 1);
+            TTI_SFPSHFT(sh1, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 1);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 1, 0);
+            if constexpr (CNT == 2) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2); }
+        }
+        if constexpr (CNT >= 3) {
+            constexpr int sh2 = 30 - 2 * (K0 + 2);
+            TTI_SFPSHFT(sh2, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 1, 0);
+            if constexpr (CNT == 3) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3); }
+        }
+        if constexpr (CNT >= 4) {
+            constexpr int sh3 = 30 - 2 * (K0 + 3);
+            TTI_SFPSHFT(sh3, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 1, 0);
+            if constexpr (CNT == 4) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 4); }
+        }
+        if constexpr (CNT >= 5) {
+            constexpr int sh4 = 30 - 2 * (K0 + 4);
+            TTI_SFPSHFT(sh4, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 4);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 1, 0);
+            if constexpr (CNT == 5) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 5); }
+        }
+        if constexpr (CNT >= 6) {
+            constexpr int sh5 = 30 - 2 * (K0 + 5);
+            TTI_SFPSHFT(sh5, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 5);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 1, 0);
+            TTI_SFPNOP;
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 6);
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+template <int K0, int H0, int CNT>
+inline void smoe_s3k_pass() {
+    TTI_SFPLOADI(5, 0, 0x4000);  // +2.0
+    TTI_SFPLOADI(6, 0, 0xC0E0);  // -7.0
+    TTI_SFPLOADI(7, 0, 0x4100);  // +8.0
+#pragma GCC unroll 0
+    for (int it = 0; it < 8; ++it) {
+        TTI_SFPLOAD(4, 4, ADDR_MOD_7, 0);
+        TTI_SFPLOAD(3, 4, ADDR_MOD_7, 64);
+        if constexpr (CNT >= 1) {
+            constexpr int slo = 30 - 2 * (K0 + 0), shi = 31 - (H0 + 0);
+            TTI_SFPSHFT(slo, 4, 0, 5);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 0, 0);
+            TTI_SFPSHFT(shi, 3, 2, 5);
+            TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+            TTI_SFPCAST(2, 2, 0);
+            TTI_SFPMAD(2, 7, 0, 1, 0);
+            if constexpr (CNT == 1) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2); }
+        }
+        if constexpr (CNT >= 2) {
+            constexpr int slo = 30 - 2 * (K0 + 1), shi = 31 - (H0 + 1);
+            TTI_SFPSHFT(slo, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 0, 0);
+            TTI_SFPSHFT(shi, 3, 2, 5);
+            TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+            TTI_SFPCAST(2, 2, 0);
+            TTI_SFPMAD(2, 7, 0, 1, 0);
+            if constexpr (CNT == 2) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3); }
+        }
+        if constexpr (CNT >= 3) {
+            constexpr int slo = 30 - 2 * (K0 + 2), shi = 31 - (H0 + 2);
+            TTI_SFPSHFT(slo, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 0, 0);
+            TTI_SFPSHFT(shi, 3, 2, 5);
+            TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+            TTI_SFPCAST(2, 2, 0);
+            TTI_SFPMAD(2, 7, 0, 1, 0);
+            if constexpr (CNT == 3) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 4); }
+        }
+        if constexpr (CNT >= 4) {
+            constexpr int slo = 30 - 2 * (K0 + 3), shi = 31 - (H0 + 3);
+            TTI_SFPSHFT(slo, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 4);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 0, 0);
+            TTI_SFPSHFT(shi, 3, 2, 5);
+            TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+            TTI_SFPCAST(2, 2, 0);
+            TTI_SFPMAD(2, 7, 0, 1, 0);
+            if constexpr (CNT == 4) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 5); }
+        }
+        if constexpr (CNT >= 5) {
+            constexpr int slo = 30 - 2 * (K0 + 4), shi = 31 - (H0 + 4);
+            TTI_SFPSHFT(slo, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 5);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 0, 0);
+            TTI_SFPSHFT(shi, 3, 2, 5);
+            TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+            TTI_SFPCAST(2, 2, 0);
+            TTI_SFPMAD(2, 7, 0, 1, 0);
+            if constexpr (CNT == 5) { TTI_SFPNOP; TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 6); }
+        }
+        if constexpr (CNT >= 6) {
+            constexpr int slo = 30 - 2 * (K0 + 5), shi = 31 - (H0 + 5);
+            TTI_SFPSHFT(slo, 4, 0, 5);
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 6);
+            TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+            TTI_SFPCAST(0, 0, 0);
+            TTI_SFPMAD(0, 5, 6, 0, 0);
+            TTI_SFPSHFT(shi, 3, 2, 5);
+            TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+            TTI_SFPCAST(2, 2, 0);
+            TTI_SFPMAD(2, 7, 0, 1, 0);
+            TTI_SFPNOP;
+            TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 7);
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+}  // namespace ckernel::sfpu
+#endif
+
+namespace smoe_c {
+
+#define SMOE_UPARAMS(FN, IDST, ...) _llk_math_eltwise_unary_sfpu_params_(FN, IDST, ckernel::VectorMode::R, ##__VA_ARGS__)
+#define SMOE_UPARAMS_RC(FN, IDST, ...) _llk_math_eltwise_unary_sfpu_params_(FN, IDST, ckernel::VectorMode::RC, ##__VA_ARGS__)
+
+template <int K0, int CNT>
+ALWI void run_s2k() { MATH((SMOE_UPARAMS_RC((ckernel::sfpu::smoe_s2k_pass<K0, CNT>), 0))); }
+
+template <int K0, int H0, int CNT>
+ALWI void run_s3k() { MATH((SMOE_UPARAMS_RC((ckernel::sfpu::smoe_s3k_pass<K0, H0, CNT>), 0))); }
+
+template <int ITER, uint32_t LIM_BITS>
+ALWI void clamp_gu_rows([[maybe_unused]] uint32_t hp) {
+    if constexpr (LIM_BITS != 0u) {
+        MATH((SMOE_UPARAMS((ckernel::sfpu::smoe_clamp_gu_face<ITER, LIM_BITS>), 0, hp)));
+    }
+}
+
+template <int ITER>
+ALWI void mul_pairs_rows([[maybe_unused]] uint32_t hp) {
+    MATH((SMOE_UPARAMS((ckernel::sfpu::smoe_mul_pairs_face<ITER>), 0, hp)));
+}
+
+template <int ITER>
+ALWI void mul_s_rows([[maybe_unused]] uint32_t d, [[maybe_unused]] uint32_t w_bits) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_binop_with_scalar,
+        (APPROX, MUL_UNARY, ITER, DST_ACCUM_MODE),
+        d,
+        ckernel::VectorMode::R,
+        w_bits));
+}
+
+ALWI void unpack_s2k_to_wu() {
+    reconfig_data_format_srca(cb_code);
+    pack_reconfig_data_format(cb_wu);
+    sm_ops::copy_init(cb_code);
+
+    tile_regs_acquire();
+    copy_tile(cb_code, 0, 0);
+    run_s2k<0, 6>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 6);
+    tile_regs_wait();
+    for (uint32_t j = 1; j <= 6; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 6);
+
+    tile_regs_acquire();
+    copy_tile(cb_code, 0, 0);
+    run_s2k<6, 6>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 6);
+    tile_regs_wait();
+    for (uint32_t j = 1; j <= 6; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 6);
+
+    tile_regs_acquire();
+    copy_tile(cb_code, 0, 0);
+    run_s2k<12, 4>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 4);
+    tile_regs_wait();
+    for (uint32_t j = 1; j <= 4; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 4);
+}
+
+template <int H_BASE>
+ALWI void unpack_s3k_to_wu(uint32_t lo_idx) {
+    reconfig_data_format_srca(cb_code);
+    pack_reconfig_data_format(cb_wu);
+    sm_ops::copy_init(cb_code);
+
+    tile_regs_acquire();
+    copy_tile(cb_code, lo_idx, 0);
+    copy_tile(cb_code, 0, 1);
+    run_s3k<0, H_BASE + 0, 6>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 6);
+    tile_regs_wait();
+    for (uint32_t j = 2; j <= 7; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 6);
+
+    tile_regs_acquire();
+    copy_tile(cb_code, lo_idx, 0);
+    copy_tile(cb_code, 0, 1);
+    run_s3k<6, H_BASE + 6, 6>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 6);
+    tile_regs_wait();
+    for (uint32_t j = 2; j <= 7; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 6);
+
+    tile_regs_acquire();
+    copy_tile(cb_code, lo_idx, 0);
+    copy_tile(cb_code, 0, 1);
+    run_s3k<12, H_BASE + 12, 4>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 4);
+    tile_regs_wait();
+    for (uint32_t j = 2; j <= 5; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 4);
+}
+
+// Multiply current pass D * S -> accumulate into cb_ds (L1 fp32 acc for pass > 0!)
+ALWI void accum_pass_ds(uint32_t cols, bool acc) {
+    constexpr uint32_t NC_FIXED = 6u;
+    reconfig_data_format(cb_d, cb_s);
+    pack_reconfig_data_format(cb_ds);
+    sm_ops::mul_init(cb_d, cb_s);
+    cb_wait_front(cb_d, NC_FIXED);
+    cb_wait_front(cb_s, NC_FIXED);
+    tile_regs_acquire();
+    for (uint32_t j = 0; j < cols; ++j) {
+        mul_tiles(cb_d, cb_s, j, j, j);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_l1_acc(acc ? 1 : 0);
+    for (uint32_t j = 0; j < cols; ++j) {
+        pack_tile<true>(j, cb_ds, j);
+    }
+    pack_reconfig_l1_acc(0);
+    tile_regs_release();
+    sm_ops::pop(cb_d, NC_FIXED);
+    sm_ops::pop(cb_s, NC_FIXED);
+}
+
+// Finalize cb_ds (sum across NP passes): ones @ cb_ds + SwiGLU * w_s -> cb_out
+template <uint32_t LIM_BITS>
+ALWI void finalize_ds_swiglu(uint32_t pc, uint32_t w_bits) {
+    constexpr uint32_t NC_FIXED = 6u;
+    constexpr uint32_t OUT_STEP = 3u;
+    const uint32_t cols = pc * 2u;
+
+    cb_push_back(cb_ds, NC_FIXED);
+    reconfig_data_format(cb_ds, cb_one);
+    pack_reconfig_data_format(cb_out);
+    sm_ops::mm_init_short(cb_one, cb_ds, 1, 1, 1);
+    cb_wait_front(cb_ds, NC_FIXED);
+    cb_reserve_back(cb_out, OUT_STEP);
+    tile_regs_acquire();
+    for (uint32_t j = 0; j < cols; ++j) {
+        matmul_block(cb_one, cb_ds, 0, j, j, 0, 1, 1, 1);
+    }
+    clamp_gu_rows<2, LIM_BITS>(pc);
+    silu_tile_init();
+    for (uint32_t p = 0; p < pc; ++p) {
+        sm_ops::silu_rows<2>(2u * p);
+    }
+    mul_pairs_rows<2>(pc);
+    binop_with_scalar_tile_init();
+    for (uint32_t p = 0; p < pc; ++p) {
+        mul_s_rows<2>(p, w_bits);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t p = 0; p < pc; ++p) {
+        pack_tile(p, cb_out);
+    }
+    tile_regs_release();
+    cb_push_back(cb_out, OUT_STEP);
+    sm_ops::pop(cb_ds, NC_FIXED);
+}
+
+}  // namespace smoe_c
+
+void kernel_main() {
+    constexpr uint32_t KT = get_compile_time_arg_val(0);
+    constexpr uint32_t KW = get_compile_time_arg_val(1);
+    constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(2);
+    constexpr uint32_t NCH = KT / KW;
+    constexpr uint32_t G_CNT = KT / 2u;
+    constexpr uint32_t NP = (G_CNT + 31u) / 32u;
+    constexpr uint32_t N_FULL16 = KT / 16u;
+    constexpr uint32_t CH_PER_PASS = 64u / KW;  // 8
+
+    sm_ops::mm_init(cb_x, cb_w4, cb_out, 6, 1, KT);
+    silu_tile_init();
+
+    cb_wait_front(cb_one, 1);
+    cb_wait_front(cb_meta, 1);
+
+    uint32_t n_units = read_tile_value(cb_meta, 0, 0);
+    uint32_t x_mask = read_tile_value(cb_meta, 0, 1);
+    uint32_t u_codec[16], u_pc[16], u_wbits[16];
+    for (uint32_t u = 0; u < n_units; ++u) {
+        u_codec[u] = read_tile_value(cb_meta, 0, 4u + u * 4u + 0u);
+        u_pc[u] = read_tile_value(cb_meta, 0, 4u + u * 4u + 1u);
+        u_wbits[u] = read_tile_value(cb_meta, 0, 4u + u * 4u + 2u);
+    }
+    sm_ops::pop(cb_meta, 1);
+
+    if (x_mask & 1u) cb_wait_front(cb_x, KT);
+    if (x_mask & 2u) cb_wait_front(cb_xs, KT);
+
+    constexpr uint32_t NC_FIXED = 6u;
+    constexpr uint32_t OUT_STEP = 3u;
+    constexpr uint32_t CB_STEP = KW * NC_FIXED;
+
+    for (uint32_t u = 0; u < n_units; ++u) {
+        const uint32_t codec = u_codec[u];
+        const uint32_t pc = u_pc[u];
+        const uint32_t cols = pc * 2u;
+        const uint32_t w_bits = u_wbits[u];
+
+        if (codec == CODEC_BFP4_R) {
+            reconfig_data_format(cb_w4, cb_x);
+            pack_reconfig_data_format(cb_out);
+            sm_ops::lofi_mm_init(cb_x, cb_w4, cols, KT);
+            cb_reserve_back(cb_out, OUT_STEP);
+            tile_regs_acquire();
+            for (uint32_t ch = 0; ch < NCH; ++ch) {
+                const uint32_t wcb = (ch & 1u) ? cb_w4b : cb_w4;
+                cb_wait_front(wcb, CB_STEP);
+                for (uint32_t k = 0; k < KW; ++k) {
+                    sm_ops::lofi_mm(cb_x, wcb, ch * KW + k, k * cols, cols, KT);
+                }
+                sm_ops::pop(wcb, CB_STEP);
+            }
+            smoe_c::clamp_gu_rows<2, SWIGLU_LIMIT_BITS>(pc);
+            silu_tile_init();
+            for (uint32_t p = 0; p < pc; ++p) {
+                sm_ops::silu_rows<2>(2u * p);
+            }
+            smoe_c::mul_pairs_rows<2>(pc);
+            binop_with_scalar_tile_init();
+            for (uint32_t p = 0; p < pc; ++p) {
+                smoe_c::mul_s_rows<2>(p, w_bits);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t p = 0; p < pc; ++p) {
+                pack_tile(p, cb_out);
+            }
+            tile_regs_release();
+            cb_push_back(cb_out, OUT_STEP);
+        } else if (codec == CODEC_S15) {
+            cb_reserve_back(cb_ds, NC_FIXED);
+            for (uint32_t pass = 0; pass < NP; ++pass) {
+                const uint32_t ch0 = pass * CH_PER_PASS;
+                const uint32_t ch1 = (ch0 + CH_PER_PASS < NCH) ? (ch0 + CH_PER_PASS) : NCH;
+                reconfig_data_format(cb_w2, cb_xs);
+                sm_ops::srca_bfp2(cb_w2);
+                pack_reconfig_data_format(cb_d);
+                sm_ops::lofi_mm_init(cb_xs, cb_w2, cols, KT);
+
+                cb_reserve_back(cb_d, NC_FIXED);
+                tile_regs_acquire();
+                for (uint32_t ch = ch0; ch < ch1; ++ch) {
+                    const uint32_t wcb = (ch & 1u) ? cb_w2b : cb_w2;
+                    cb_wait_front(wcb, CB_STEP);
+                    for (uint32_t k = 0; k < KW; ++k) {
+                        sm_ops::lofi_mm(cb_xs, wcb, ch * KW + k, k * cols, cols, KT);
+                    }
+                    sm_ops::pop(wcb, CB_STEP);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < cols; ++j) {
+                    pack_tile(j, cb_d);
+                }
+                tile_regs_release();
+                cb_push_back(cb_d, NC_FIXED);
+
+                smoe_c::accum_pass_ds(cols, pass > 0u);
+            }
+            smoe_c::finalize_ds_swiglu<SWIGLU_LIMIT_BITS>(pc, w_bits);
+        } else if (codec == CODEC_S2K) {
+            cb_reserve_back(cb_ds, NC_FIXED);
+            for (uint32_t pass = 0; pass < NP; ++pass) {
+                const uint32_t q0 = pass * 4u;
+                const uint32_t q1 = (q0 + 4u < N_FULL16) ? (q0 + 4u) : N_FULL16;
+                cb_reserve_back(cb_d, NC_FIXED);
+                for (uint32_t c = 0; c < cols; ++c) {
+                    for (uint32_t q = q0; q < q1; ++q) {
+                        cb_wait_front(cb_code, 3);
+                        smoe_c::unpack_s2k_to_wu();
+                        sm_ops::pop(cb_code, 3);
+
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, KT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, q * 16u + k, k, 1, KT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(q > q0 ? 1 : 0);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                    }
+                }
+                cb_push_back(cb_d, NC_FIXED);
+                smoe_c::accum_pass_ds(cols, pass > 0u);
+            }
+            smoe_c::finalize_ds_swiglu<SWIGLU_LIMIT_BITS>(pc, w_bits);
+        } else if (codec == CODEC_S3K) {
+            cb_reserve_back(cb_ds, NC_FIXED);
+            for (uint32_t pass = 0; pass < NP; ++pass) {
+                const uint32_t q0 = pass * 4u;
+                const uint32_t q1 = (q0 + 4u < N_FULL16) ? (q0 + 4u) : N_FULL16;
+                const uint32_t h0 = q0 / 2u;
+                const uint32_t h1 = q1 / 2u;
+                const bool pass_has_half = (q1 & 1u) != 0u;
+
+                cb_reserve_back(cb_d, NC_FIXED);
+                for (uint32_t c = 0; c < cols; ++c) {
+                    bool first_q = true;
+                    for (uint32_t h = h0; h < h1; ++h) {
+                        cb_wait_front(cb_code, 3);
+                        smoe_c::unpack_s3k_to_wu<0>(1);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, KT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, (2u * h) * 16u + k, k, 1, KT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(first_q ? 0 : 1);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                        first_q = false;
+
+                        smoe_c::unpack_s3k_to_wu<16>(2);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, KT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, (2u * h + 1u) * 16u + k, k, 1, KT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(1);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+
+                        sm_ops::pop(cb_code, 3);
+                    }
+                    if (pass_has_half) {
+                        const uint32_t q_odd = q1 - 1u;
+                        cb_wait_front(cb_code, 3);
+                        if ((c & 1u) == 0u) {
+                            smoe_c::unpack_s3k_to_wu<0>(1);
+                        } else {
+                            smoe_c::unpack_s3k_to_wu<16>(1);
+                        }
+                        sm_ops::pop(cb_code, 3);
+
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, KT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, q_odd * 16u + k, k, 1, KT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(first_q ? 0 : 1);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                    }
+                }
+                cb_push_back(cb_d, NC_FIXED);
+                smoe_c::accum_pass_ds(cols, pass > 0u);
+            }
+            smoe_c::finalize_ds_swiglu<SWIGLU_LIMIT_BITS>(pc, w_bits);
+        }
+    }
+
+    if (x_mask & 1u) sm_ops::pop(cb_x, KT);
+    if (x_mask & 2u) sm_ops::pop(cb_xs, KT);
+    sm_ops::pop(cb_one, 1);
+}
+
+#endif

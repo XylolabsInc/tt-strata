@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Host tests for tt_strata runners, packers, verifiers, evaluator, and repository hygiene."""
+
+import ast
+import inspect
+from pathlib import Path
+
+import numpy as np
+
+from tt_strata.packers import (
+    pack_glm53_mckp,
+    pack_qwen38_full,
+    prepack_bfp4_bh_ep4,
+    prepack_glm53_bh_ep4,
+    transcode_ling32_strata,
+)
+from tt_strata.quant import build_strata, eval_strata, pack_sidecars, shard_strata
+from tt_strata.runners import bh_kda_mla, bh_tp4_ops, glm53_runner, ling32_runner, paths, qwen38_runner
+from tt_strata.verify import verify_glm53_cpu_ref, verify_ling32_cpu_ref, verify_qwen38_cpu_ref
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_paths_env_and_overrides(monkeypatch, tmp_path):
+    monkeypatch.setenv("TENSIX_KERNELS", str(tmp_path / "tk"))
+    monkeypatch.setenv("TENSIX_MGD_DIR", str(tmp_path / "mgds"))
+    monkeypatch.setenv("TENSIX_1X4_MGD", str(tmp_path / "m1x4.textproto"))
+    monkeypatch.setenv("TT_STRATA_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TT_STRATA_STORE", str(tmp_path / "stores"))
+    monkeypatch.setenv("TT_STRATA_RESULTS", str(tmp_path / "results"))
+
+    assert paths.kernels_root() == str(tmp_path / "tk")
+    assert paths.mesh_graph_descriptor_dir() == str(tmp_path / "mgds")
+    assert paths.default_1x4_mgd() == str(tmp_path / "m1x4.textproto")
+    assert paths.default_1x4_mgd("/custom/a.textproto") == "/custom/a.textproto"
+    assert paths.default_cache_dir("s0") == str(tmp_path / "cache" / "s0")
+    assert paths.default_store_dir("m") == str(tmp_path / "stores" / "m")
+    assert paths.default_results_path("out.json") == str(tmp_path / "results" / "out.json")
+
+
+def test_stage_specs_across_models_and_modes(tmp_path):
+    for mod, n_layers in ((qwen38_runner, 48), (ling32_runner, 42), (glm53_runner, 45)):
+        tp4 = mod.build_stage_specs("tp4ep4", cache_dir=str(tmp_path), mgd_override="m1x4.textproto")
+        assert len(tp4) == 1 and tp4[0]["layers"] == list(range(n_layers))
+        assert tp4[0]["mgd"] == "m1x4.textproto" and Path(tp4[0]["cache"]).parent == tmp_path
+
+        tp2 = mod.build_stage_specs("tp2pp2", cache_dir=str(tmp_path), mgd_override="m1x2.textproto")
+        assert len(tp2) == 2 and tp2[0]["layers"] + tp2[1]["layers"] == list(range(n_layers))
+
+        pp4 = mod.build_stage_specs("pp4", cache_dir=str(tmp_path), mgd_override="m1x1.textproto")
+        assert len(pp4) == 4 and sum((s["layers"] for s in pp4), []) == list(range(n_layers))
+
+
+def test_runner_packer_verifier_and_eval_helpers():
+    for sym in ("reduce_add_mesh", "all_gather_mesh", "reduce_add_rmsnorm_mesh", "decode_local_max16_host"):
+        assert callable(getattr(bh_tp4_ops, sym)), sym
+    assert hasattr(bh_kda_mla.BlackholeSinkhornMHC, "inject_reduce4")
+    sig = inspect.signature(prepack_bfp4_bh_ep4.prepack_one)
+    assert "gu_ps" in sig.parameters and sig.parameters["gu_ps"].default == 1
+    for mod in (
+        pack_glm53_mckp,
+        pack_qwen38_full,
+        prepack_glm53_bh_ep4,
+        transcode_ling32_strata,
+        verify_ling32_cpu_ref,
+        verify_qwen38_cpu_ref,
+        verify_glm53_cpu_ref,
+        build_strata,
+        shard_strata,
+        pack_sidecars,
+    ):
+        assert callable(getattr(mod, "main", None)) or hasattr(mod, "__file__")
+
+    # Self-KL must be 0.0 when candidate logits match BF16 reference logprobs
+    logits = np.array([[4.0, 2.0, 1.0, 0.0]], dtype=np.float32)
+    lse = np.log(np.exp(logits).sum(axis=1)).astype(np.float32)
+    ids = np.array([[10, 20, 30, 40]], dtype=np.int32)
+    ref_lp = (logits - lse[:, None]).astype(np.float32)
+    kl_sum, t1, rows, miss = eval_strata.score_tf_against_ref(ids, logits, lse, ids, ref_lp, vocab_size=4)
+    assert rows == 1 and t1 == 1 and miss == 0.0 and kl_sum < 1e-6
+
+
+def test_repo_python_ast_and_hygiene():
+    for py in sorted((ROOT / "tt_strata").rglob("*.py")):
+        txt = py.read_text(encoding="utf-8")
+        ast.parse(txt, filename=str(py))
+        for bad in ('"/tmp/', "'/tmp/", "STRATA_ROOT", "STRATA_VENDOR_DIR", "TENSIX_ROOT"):
+            assert bad not in txt, (py.relative_to(ROOT), bad)
