@@ -1,15 +1,28 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
+    <img src="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+  </picture>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/tensix-bfp-gptq/main/assets/xylolabs-lockup-dark.svg">
-  <img src="https://raw.githubusercontent.com/XylolabsInc/tensix-bfp-gptq/main/assets/xylolabs-lockup.svg" alt="Xylolabs" height="40">
-</picture>
+<h1 align="center">tt-strata</h1>
 
-# tt-strata
+<p align="center"><b>Large MoE models on four Tenstorrent Blackhole chips</b></p>
 
-[License](LICENSE) · [ttnn 0.83.0](https://github.com/tenstorrent/tt-metal/releases/tag/v0.83.0) · [Hugging Face](https://huggingface.co/Xylolabs)
+<p align="center">
+  <img alt="Strata v1.2: supported" src="https://img.shields.io/badge/Strata%20v1.2-supported-41B9B9">
+  <img alt="Ling-3.2-air: runs on 4 chips" src="https://img.shields.io/badge/Ling--3.2--air-runs%20on%204%20chips-41B9B9">
+  <img alt="Qwen3.8-Flash-Next: runs on 4 chips" src="https://img.shields.io/badge/Qwen3.8--Flash--Next-runs%20on%204%20chips-41B9B9">
+  <img alt="GLM-5.3-Flash: runs on 4 chips" src="https://img.shields.io/badge/GLM--5.3--Flash-runs%20on%204%20chips-41B9B9">
+  <br>
+  <img alt="Tenstorrent Blackhole p300c" src="https://img.shields.io/badge/Tenstorrent-Blackhole%20p300c-6C3BAA">
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&amp;logoColor=white">
+  <img alt="PyTorch 2.6+" src="https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C?logo=pytorch&amp;logoColor=white">
+  <img alt="ttnn 0.83.0" src="https://img.shields.io/badge/ttnn-0.83.0-6C3BAA">
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555555">
+</p>
 
-</div>
+[Hugging Face](https://huggingface.co/Xylolabs)
 
 Strata v1.2 mixed-precision quantization, zero-semaphore Tenstorrent Blackhole device kernels, and 4-chip `TP4+EP4`
 inference runners for large Mixture-of-Experts models on stock `tt-metal` and `ttnn`.
