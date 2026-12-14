@@ -13,17 +13,24 @@ One row per tracked file, except `LICENSE`, `NOTICE`, and this file; `tests/test
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 0 | 0 | repository file (.gitignore) |
 | `DEVELOPMENT.md` | ours |  | 15 | 0 | repository file (DEVELOPMENT.md) |
-| `README.md` | ours |  | 44 | 0 | repository file (README.md) |
-| `pyproject.toml` | ours |  | 20 | 0 | repository file (pyproject.toml) |
+| `README.md` | ours |  | 76 | 0 | repository file (README.md) |
+| `pyproject.toml` | ours |  | 22 | 0 | repository file (pyproject.toml) |
 | `tests/test_kernels_host.py` | ours |  | 81 | 3 | host unit test (test_kernels_host.py) |
 | `tests/test_mckp_plan.py` | ours |  | 32 | 2 | host unit test (test_mckp_plan.py) |
 | `tests/test_origins.py` | ours |  | 18 | 4 | host unit test (test_origins.py) |
 | `tests/test_runners_packers.py` | ours |  | 50 | 2 | host unit test (test_runners_packers.py) |
 | `tests/test_strata_codecs.py` | ours |  | 57 | 1 | host unit test (test_strata_codecs.py) |
+| `tests/test_strata_generic_cpu.py` | ours |  | 151 | 0 | host unit test (test_strata_generic_cpu.py) |
+| `tests/test_wave2_cpu.py` | ours |  | 586 | 0 | host unit test (test_wave2_cpu.py) |
 | `tt_strata/__init__.py` | ours |  | 2 | 1 | repository file (tt_strata/__init__.py) |
 | `tt_strata/format/__init__.py` | ours |  | 4 | 1 | Strata format module (__init__.py) |
 | `tt_strata/format/strata_core.py` | ours |  | 332 | 2 | Strata format module (strata_core.py) |
 | `tt_strata/format/tensix_format.py` | ours |  | 105 | 5 | Strata format module (tensix_format.py) |
+| `tt_strata/generic/__init__.py` | ours |  | 3 | 0 | generic Strata adapter and packer (__init__.py) |
+| `tt_strata/generic/arch_adapters.py` | ours |  | 364 | 0 | generic Strata adapter and packer (arch_adapters.py) |
+| `tt_strata/generic/codecs.py` | ours |  | 134 | 0 | generic Strata adapter and packer (codecs.py) |
+| `tt_strata/generic/layout.py` | ours |  | 118 | 0 | generic Strata adapter and packer (layout.py) |
+| `tt_strata/generic/stream_pack_strata_ep4.py` | ours |  | 253 | 0 | generic Strata adapter and packer (stream_pack_strata_ep4.py) |
 | `tt_strata/kernels/__init__.py` | ours |  | 2 | 1 | Tensix kernel launcher (__init__.py) |
 | `tt_strata/kernels/_source.py` | ours |  | 13 | 1 | Tensix kernel launcher (_source.py) |
 | `tt_strata/kernels/bh_fast_aux.py` | ours |  | 818 | 108 | Tensix kernel launcher (bh_fast_aux.py) |
@@ -116,3 +123,17 @@ One row per tracked file, except `LICENSE`, `NOTICE`, and this file; `tests/test
 | `tt_strata/verify/verify_glm53_cpu_ref.py` | ours |  | 87 | 5 | CPU FP32 parity verifier (verify_glm53_cpu_ref.py) |
 | `tt_strata/verify/verify_ling32_cpu_ref.py` | ours |  | 86 | 5 | CPU FP32 parity verifier (verify_ling32_cpu_ref.py) |
 | `tt_strata/verify/verify_qwen38_cpu_ref.py` | ours |  | 210 | 8 | CPU FP32 parity verifier (verify_qwen38_cpu_ref.py) |
+| `tt_strata/wave2/__init__.py` | ours |  | 4 | 0 | Wave 2 4-chip Blackhole packer and runner (__init__.py) |
+| `tt_strata/wave2/bh_store.py` | ours |  | 208 | 0 | Wave 2 4-chip Blackhole packer and runner (bh_store.py) |
+| `tt_strata/wave2/cpu_reference.py` | ours |  | 163 | 0 | Wave 2 4-chip Blackhole packer and runner (cpu_reference.py) |
+| `tt_strata/wave2/device_runtime.py` | ours |  | 476 | 0 | Wave 2 4-chip Blackhole packer and runner (device_runtime.py) |
+| `tt_strata/wave2/kernels/mixed_down.cpp` | ours |  | 214 | 0 | Wave 2 Tensix device kernel (mixed_down.cpp) |
+| `tt_strata/wave2/kernels/mixed_layout.h` | ours |  | 18 | 0 | Wave 2 Tensix device kernel (mixed_layout.h) |
+| `tt_strata/wave2/mixed_prefill.py` | ours |  | 60 | 0 | Wave 2 4-chip Blackhole packer and runner (mixed_prefill.py) |
+| `tt_strata/wave2/model_specs.py` | ours |  | 130 | 0 | Wave 2 4-chip Blackhole packer and runner (model_specs.py) |
+| `tt_strata/wave2/nemotron_super_120b_4chip.py` | ours |  | 7 | 0 | Wave 2 4-chip Blackhole packer and runner (nemotron_super_120b_4chip.py) |
+| `tt_strata/wave2/qwen35_122b_4chip.py` | ours |  | 6 | 0 | Wave 2 4-chip Blackhole packer and runner (qwen35_122b_4chip.py) |
+| `tt_strata/wave2/run_stream_pack.py` | ours |  | 278 | 0 | Wave 2 4-chip Blackhole packer and runner (run_stream_pack.py) |
+| `tt_strata/wave2/runner_common.py` | ours |  | 183 | 0 | Wave 2 4-chip Blackhole packer and runner (runner_common.py) |
+| `tt_strata/wave2/solar_kda.py` | ours |  | 187 | 0 | Wave 2 4-chip Blackhole packer and runner (solar_kda.py) |
+| `tt_strata/wave2/strata_moe_4chip_runner.py` | ours |  | 6 | 0 | Wave 2 4-chip Blackhole packer and runner (strata_moe_4chip_runner.py) |

@@ -68,10 +68,12 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
 
-    uint8_t is_local[576];
-    uint16_t cnt[576];
-    uint16_t bbase[576];
-    uint16_t filled[576];
+    // Store per-expert working tables in scratch CB (bytes 250112..254144 < 68*4096)
+    // instead of BRISC local stack (8 KiB shared with FW globals).
+    tt_l1_ptr uint8_t* is_local = reinterpret_cast<tt_l1_ptr uint8_t*>(base + 250112u);
+    tt_l1_ptr uint16_t* cnt = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 250688u);
+    tt_l1_ptr uint16_t* bbase = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 251840u);
+    tt_l1_ptr uint16_t* filled = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 252992u);
 
     for (uint32_t e = 0; e < E; ++e) {
         const volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta_l1 + e * 64u);

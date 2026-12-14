@@ -43,6 +43,25 @@ All three runs match top-1 greedy prediction against their CPU FP32 reference (`
 of the top-5 token IDs in rank order across the 248,320-token vocabulary with logits PCC `0.9935`;
 `GLM-5.3-Flash` reaches logits PCC `0.9950`; `Ling-3.2-air` reaches logits PCC `0.9796`).
 
+### Wave 2: 100B-250B models on four chips
+
+Measured on the same TT-QuietBox 2 (`1x4 FABRIC_1D_RING`, traced plain decode, batch 1, MTP off, `max_seq=8192`,
+zero host activation hops, 4-chip `hwmon` power). Every row passes `32/32` eager-vs-traced token parity and `8/8`
+prompt checks across English, Korean, arithmetic, and Python.
+
+| Model | Params | Mode | Decode d0 (tok/s) | Decode d4096 (tok/s) | Prefill pp512 (tok/s) | Power at d0 (W) | Energy at d0 (J/tok) | DRAM (GiB/chip) | Eager vs Traced | Quality |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Qwen/Qwen3.5-122B-A10B` | 122B (48L) | `BFP4_R` | 34.89 | 34.66 | 457.86 | 172.7 | 4.95 | 17.12 | 32/32 | 8/8 |
+| `upstage/Solar-Open-100B` | 100B (48L) | `BFP4_R` | 32.35 | 31.12 | 419.29 | 177.0 | 5.47 | 14.68 | 32/32 | 8/8 |
+| `zai-org/GLM-4.5-Air` | 106B (46L) | `BFP4_R` | 31.84 | 30.36 | 464.80 | 174.8 | 5.49 | 15.29 | 32/32 | 8/8 |
+| `stepfun-ai/Step-3.7-Flash` | 196B (45L) | MCKP `3.25` | 18.72 | 18.71 | 280.87 | 171.6 | 9.16 | 20.00 | 32/32 | 8/8 |
+| `upstage/Solar-Open2-250B` | 250B (48L) | MCKP `3.10` | 17.00 | 16.94 | 221.35 | 173.0 | 10.17 | 24.50 | 32/32 | 8/8 |
+| `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | 120B (88L) | `BFP4_R` | 14.65 | 14.57 | 328.51 | 175.4 | 11.98 | 17.70 | 32/32 | 8/8 |
+| `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` | 120B (88L) | `BFP4_R` | 14.62 | 14.58 | 325.02 | 170.1 | 11.63 | 17.70 | 32/32 | 8/8 |
+| `Qwen/Qwen3-235B-A22B-Instruct-2507` | 235B (94L) | MCKP `3.25` | 10.96 | 10.65 | 140.80 | 168.4 | 15.36 | 24.11 | 32/32 | 8/8 |
+| `mistralai/Devstral-2-123B-Instruct-2512` | 123B (88L) | `BFP4` TP4 | 8.92 | 8.69 | 288.30 | 220.9 | 24.75 | 17.61 | 32/32 | 8/8 |
+| `LGAI-EXAONE/K-EXAONE-236B-A23B` | 236B (48L) | MCKP `3.25` | 7.01 | 7.05 | 197.73 | 170.5 | 24.33 | 23.99 | 32/32 | 8/8 |
+
 ## Architecture
 
 | Subpackage | Contents |
@@ -53,6 +72,8 @@ of the top-5 token IDs in rank order across the 248,320-token vocabulary with lo
 | `tt_strata/runners/` | 4-chip `TP4+EP4`, `TP2+PP2`, and `PP4` runners for `Qwen/Qwen3.8-Flash-Next` (`qwen38_runner.py`), `inclusionAI/Ling-3.2-air` (`ling32_runner.py`), and `zai-org/GLM-5.3-Flash` (`glm53_runner.py`), shared Megatron TP4+EP4 mesh ops (`bh_tp4_ops.py`), KDA/MLA/mHC blocks (`bh_kda_mla.py`), and configurable paths (`paths.py`) |
 | `tt_strata/packers/` | Streaming FP8/BF16 to Blackhole store packers (`pack_qwen38_full.py`, `transcode_ling32_strata.py`, `pack_glm53_mckp.py`) and offline EP4 bank prepackers with `gu_ps` paired splitting (`prepack_bfp4_bh_ep4.py`, `prepack_glm53_bh_ep4.py`) |
 | `tt_strata/verify/` | Pure-PyTorch CPU FP32 layer-by-layer parity verifiers (`verify_ling32_cpu_ref.py`, `verify_qwen38_cpu_ref.py`, `verify_glm53_cpu_ref.py`) |
+| `tt_strata/generic/` | Architecture adapters (`arch_adapters.py`), generic Strata codecs (`codecs.py`), EP4 placement planner (`layout.py`), and shard-by-shard rank store builder (`stream_pack_strata_ep4.py`) |
+| `tt_strata/wave2/` | Streaming 100B-250B EP4 packer (`run_stream_pack.py`, `bh_store.py`), unified 4-chip `TP4+EP4` runtime (`device_runtime.py`, `runner_common.py`, `model_specs.py`), multicore `SolarKDA` (`solar_kda.py`), and batched `IT=40/48/64` mixed-codec down-projection kernel (`mixed_prefill.py`, `kernels/mixed_down.cpp`, `kernels/mixed_layout.h`) |
 
 ## Quickstart
 
@@ -80,6 +101,15 @@ python -m tt_strata.runners.ling32_runner   --store /path/to/ling32_store   --ca
 ```
 
 Replace `ling32_runner` with `qwen38_runner` or `glm53_runner` for `Qwen3.8-Flash-Next` or `GLM-5.3-Flash`.
+For the ten Wave 2 models (`100B`-`250B`), stream-pack one raw shard at a time and launch the 4-chip runner:
+
+```bash
+tt-strata-wave2-pack --model solar_open2_250b --out /path/to/store --delete-raw-shards
+tt-strata-wave2-run --model solar_open2_250b --store /path/to/store \
+  --mgd /path/to/p300_x2_1x4_mesh_graph_descriptor.textproto \
+  --kernels /path/to/tensix-kernels --max-seq 8192 --trace --check-trace --quality --bench
+```
+
 Compare dumped silicon checkpoints against CPU FP32 with:
 
 ```bash

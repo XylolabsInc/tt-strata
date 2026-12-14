@@ -46,6 +46,8 @@ tt-strata-build = "tt_strata.quant.build_strata:main"
 tt-strata-shard = "tt_strata.quant.shard_strata:main"
 tt-strata-sidecars = "tt_strata.quant.pack_sidecars:main"
 tt-strata-eval = "tt_strata.quant.eval_strata:main"
+tt-strata-wave2-pack = "tt_strata.wave2.run_stream_pack:main"
+tt-strata-wave2-run = "tt_strata.wave2.runner_common:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["tt_strata"]
