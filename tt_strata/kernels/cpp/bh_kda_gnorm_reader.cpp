@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // Zero-semaphore H_loc-core L1 KDA Gated RMSNorm READER (BRISC) v8 — SLIM-NOC (row 0 only!).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"

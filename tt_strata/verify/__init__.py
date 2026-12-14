@@ -1,3 +1,3 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Full-model pure-PyTorch CPU FP32 reference parity verifiers for 4-chip Blackhole Strata checkpoints."""

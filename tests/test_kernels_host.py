@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host tests for tt_strata.format.tensix_format and self-contained tt_strata.kernels."""
 
 import importlib

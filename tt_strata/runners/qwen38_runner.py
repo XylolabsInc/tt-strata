@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Full 48-Layer 4-Chip Blackhole Strata Runner for Qwen/Qwen3.8-Flash-Next (qwen4_exp).
 
 Supports BOTH:

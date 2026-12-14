@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """
 Strata .strata v1.2 superblock quantizers, decoders, and 16 KiB-aligned container packer/reader.
 

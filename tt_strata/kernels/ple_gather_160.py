@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Blackhole PLE gather + RNE BF16 unpacker for ROW_DIM=160 (Qwen/Qwen3.8-Flash-Next).
 
 Supports:

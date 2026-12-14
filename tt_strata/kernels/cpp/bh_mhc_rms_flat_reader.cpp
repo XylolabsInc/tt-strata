@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // 0-semaphore multicore Reader for GLM-5.3 4-stream MHC RMSNorm + Flatten.
 // Pairs directly with wave4 fast_rmsnorm_compute.cpp + fast_rmsnorm_writer.cpp!
 // Input:  hyper_4xh [1, 1, 4, H] BF16 TILE (KT = H/32 tiles; rows 0..3 live = 128 B face0 + 128 B face1)

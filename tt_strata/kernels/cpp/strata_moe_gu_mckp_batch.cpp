@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // strata_moe_gu_mckp_batch.cpp: Batched 32-row mixed S2_K + S3_K gate_up + SwiGLU kernel for Blackhole prefill.
 //
 // Reads the EXACT SAME .bh_ep4/.bh_ep2/.bh_ep1 mixed S2_K/S3_K DRAM weight & scale layout as decode!

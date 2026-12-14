@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Full 48-Layer Pure-PyTorch FP32 Reference Parity Verifier (0 Blackhole chips).
 
 Streams 1 layer at a time from --store (using exact BFP4_R dequantized

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // 0-semaphore multicore Writer for MHC collapse / fused inject.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"

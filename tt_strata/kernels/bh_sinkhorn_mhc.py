@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Python wrapper for 1-core Blackhole BRISC Sinkhorn-Knopp mHC kernel."""
 
 from __future__ import annotations

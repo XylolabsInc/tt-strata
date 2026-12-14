@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // bh_moe_bucket.cpp: 1-core BRISC 100% on-NPU local-expert bucketer for batched Strata MoE prefill.
 //
 // Reads replicated ids_rm [T, 32] u16, w_rm [T, 32] bf16, and chip-sharded gu_meta [E*BANKS, 64] u8.

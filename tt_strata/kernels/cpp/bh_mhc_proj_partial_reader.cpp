@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // 0-semaphore 16- or 32-core Reader for GLM-5.3 algebraic MHC (proj_raw + partial_sum_sq).
 // Supports K_PER = 8 (16 cores, 32 rows) or K_PER = 4 (32 cores, 16 rows + zero-pad rows 16..31).
 #include <cstdint>

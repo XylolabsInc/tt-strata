@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """0-chip offline pre-packer: converts GLM-5.3-Flash .mckp.bin/.json -> ready-to-DMA .bh_ep4.bin/.json.
 
 Produces BIT-EXACT 8-bank Blackhole EP4 DRAM images (4 ranks: e % 4 == r) matching

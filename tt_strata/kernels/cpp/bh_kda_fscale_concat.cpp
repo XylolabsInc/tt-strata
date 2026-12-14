@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // 0-semaphore multicore BRISC KDA fused f-scale + concat kernel for Blackhole.
 // Inputs:
 //   conv_3d [1, 1, 3*QL] BF16 TILE (3*QT tiles)

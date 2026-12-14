@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Generic Tensix DRAM-budget Lagrangian MCKP per-expert codec allocator for Strata MoE models.
 
 Allocates `(gu_codec, dn_codec)` in `{S1.5, S2_K, S3_K, BFP4_R}` under a caller-specified device

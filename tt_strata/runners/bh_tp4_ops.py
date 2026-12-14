@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Megatron TP4 + EP4 tensor-parallel helpers for Tenstorrent Blackhole meshes (1, 2, or 4 chips).
 
 Eliminates redundant all_gather CCLs by keeping column-parallel projections local per chip and using

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // Dual-NOC zero-copy direct-to-dense Fused Reduce4 + Residual Add + RMSNorm Reader (NOC0).
 // Reads y0, y1, x_res (all L1 INTERLEAVED BF16 TILE) directly into NP dense tiles with ZERO /110 divisions
 // and ZERO CPU pack_rows_to_dense copy!

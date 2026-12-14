@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """
 Builds Strata sidecar files for Qwen4-35B-A3B on CPU:
   1. <out_dir>/tokenizer/*

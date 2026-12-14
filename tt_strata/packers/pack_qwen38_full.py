@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """0-Chip Streaming Exporter: Qwen/Qwen3.8-Flash-Next-FP8 (185.6 GB) -> Blackhole Strata BFP4_R + PLE (INT4-b32 & INT2-b32).
 
 - Reuses already-downloaded shards in --reuse-dir when present

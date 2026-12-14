@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Full 45-Layer Pure-PyTorch FP32 Reference Parity Verifier for zai-org/GLM-5.3-Flash (0 chips)."""
 
 from __future__ import annotations

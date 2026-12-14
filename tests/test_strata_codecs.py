@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host tests for .strata v1.2 codecs (S1.5..S8_K, S2_E8P), FWHT-128, Block-OBS, and container I/O."""
 
 import json

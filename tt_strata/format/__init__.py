@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Strata v1.2 superblock codecs, container packing, and Tensix tile format helpers."""
 
 from . import strata_core, tensix_format

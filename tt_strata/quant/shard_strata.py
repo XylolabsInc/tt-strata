@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """
 Sharded multi-GPU builder for Qwen4-35B-A3B Strata v1.2 tiers (`balanced`, `ultra`).
 Allows multiple GPUs to quantize layers [layer_start..layer_end) in parallel into

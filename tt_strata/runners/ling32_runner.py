@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Full 42-Layer 4-Chip Blackhole Strata Runner for inclusionAI/Ling-3.2-air (bailing_moe_v3_vl).
 
 Supports:

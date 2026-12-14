@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // Zero-semaphore H_loc-core 1-PASS fused KDA + GatedRMSNorm COMPUTE (TRISC) — 100% HARDWARE FPU/SFPU!
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"

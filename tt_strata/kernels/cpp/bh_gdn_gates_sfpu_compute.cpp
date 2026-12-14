@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // 1-core 0-semaphore hardware SFPU GDN gates:
 //   gdec = a_neg * softplus(a + dt_bias)  (FP32 TILE)
 //   beta = sigmoid(b)                     (FP32 TILE)

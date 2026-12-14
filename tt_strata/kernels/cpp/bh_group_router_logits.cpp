@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // 1-core 0-semaphore Fused Sigmoid + Bias + Group-Limited Top-K Router from L1 FP32 logits.
 // Packs E <= 512 row-0 logits into 1 single dense 32x32 FP32 tile (faces 0 & 1 ONLY!),
 // runs hardware SFPU sigmoid_tile<VectorMode::R> + add_binary_tile, then runs a ZERO-copy 1-pass

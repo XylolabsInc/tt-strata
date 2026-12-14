@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // 1-core 0-semaphore GDN gate writer (writes gdec & beta FP32 TILE).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // Zero-semaphore H_loc-core 1-PASS fused KDA + GatedRMSNorm READER (BRISC).
 // 1 core per head (4x less NOC traffic than 4-cores/head, zero duplicated Q/K/F/B reads!).
 #include <cstdint>

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Symlink-safe kernel source loader with local header inlining for tt_strata.kernels."""
 
 from pathlib import Path
