@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """
 Teacher-forced KL(P_bf16 || P_strata) and Top-1 evaluator for `.strata` v1.2 models.
 Invokes an external `--runner-bin` on top-K teacher-forcing jobs, scores exact forward KL against

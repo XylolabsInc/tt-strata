@@ -1,5 +1,5 @@
 tt-strata
-Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 This product includes software developed at Xylolabs (https://github.com/XylolabsInc).
 
@@ -11,4 +11,4 @@ The following bundled Tensix compute helper header follows upstream Tenstorrent 
   follows tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_silu.h and
   models/demos/gpt_oss/tt/fused_decode/kernels/stream_gate_up_compute.cpp (v0.81.1).
 
-Modifications by Jiyong Youn (Xylolabs Inc.).
+Modifications by Jiyong Youn (hletrd), Xylolabs Inc.

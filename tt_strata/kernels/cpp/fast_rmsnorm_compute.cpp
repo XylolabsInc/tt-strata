@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //
 // Compute of dense_reader/fast_rmsnorm.py: exact FP32 sum-of-squares reduction over NP packed
 // 32x32 tiles via two HiFi4 matmuls with ones, rsqrt(sum / K + eps) in FP32 SFPU, then scales

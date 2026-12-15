@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // strata_moe_gu_bfp4_batch.cpp: Batched 32-row BFP4_R gate_up + SwiGLU kernel for Blackhole prefill.
 //
 // Reads the EXACT SAME .bh_ep4/.bh_ep2/.bh_ep1 BFP4_R DRAM weight layout as decode!

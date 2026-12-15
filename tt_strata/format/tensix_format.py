@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Generalized Strata v1.2 format, FWHT-128, Fix A compact G=64 scale packing,
 and zero-waste shared tail code-tile packing for Blackhole Tensix."""
 

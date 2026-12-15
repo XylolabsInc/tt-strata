@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Write final Strata DRAM banks directly, one expert projection at a time.
 
 The four tensors have the loader's [chip, row, bank * width] layout. Compact

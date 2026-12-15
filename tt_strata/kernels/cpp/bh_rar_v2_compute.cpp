@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Dual-NOC zero-copy Fused Reduce4 + Residual Add + RMSNorm Compute.
 // Uses FPU add_tiles for y0+y1 and y2+y3, pipelines cb_out_x immediately after my_pt,
 // and scales only 1 dense tile (my_pt) for h_norm!

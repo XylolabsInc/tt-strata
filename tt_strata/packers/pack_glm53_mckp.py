@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Target #3 Streaming FP8 -> Blackhole Native MCKP_2.55 (S3_K + S2_K) Packer for zai-org/GLM-5.3-Flash.
 
 Geometry: 45L (3 dense L0..2 + 42 MoE L3..44), H=4096, I=2048, E=288, k=8, 34x KDA + 11x NoPE MLA + Sinkhorn mHC.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //
 // strata_moe_gu.cpp: Generalized 100% on-NPU mixed-precision Strata v1.2 gate_up + SwiGLU * w_s kernel
 // for Blackhole (8 DRAM banks, 11x10 grid) supporting arbitrary (H, I, E, k):

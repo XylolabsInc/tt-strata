@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // bh_moe_scatter.cpp: Multicore direct TILE->TILE weighted FP32 scatter-add for batched Strata MoE prefill.
 //
 // Each core owns 1 (or 2) output column tiles ct in [0..HT-1] across all T tokens (ZERO atomics!).

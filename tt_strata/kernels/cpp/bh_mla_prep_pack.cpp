@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 18-core 0-semaphore Fused MLA Prep+RoPE+RMSNorm+ShardPack for Blackhole:
 //   - Core (0,0) [KV role]:   RMSNorm(c_raw[512], w, eps) + RoPE(k_pe[64]) -> writes 18 tiles directly into
 //                             1-core HEIGHT_SHARDED L1 kv_sh at kv_addr (zero NOC write!)

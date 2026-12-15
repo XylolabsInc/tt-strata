@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
-authors = [{ name = "Jiyong Youn (Xylolabs Inc.)" }]
+authors = [{ name = "Jiyong Youn (hletrd), Xylolabs Inc." }]
 keywords = ["tenstorrent", "tensix", "blackhole", "ttnn", "strata", "quantization", "moe", "llm"]
 classifiers = [
   "Programming Language :: Python :: 3",

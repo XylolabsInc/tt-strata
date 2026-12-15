@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Zero-semaphore multicore KDA fused decode step READER (BRISC) v8 — SLIM-NOC (4.2x less DRAM!).
 // Reads ONLY live rows (128 B/face = 256 B for conv_state & taps, 64 B/face = 128 B for dt_bias & exp_a,
 // 32 B/face = 64 B for f_raw) instead of full 2 KB / 4 KB tiles! ZERO floats on BRISC!

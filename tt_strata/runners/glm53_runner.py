@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Full 45-Layer 4-Chip Blackhole Strata Runner for zai-org/GLM-5.3-Flash (glm5_next, 328 GB FP8 -> 104.7 GiB MCKP_2.55).
 
 Supports:

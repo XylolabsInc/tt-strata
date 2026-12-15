@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """TP4 attention and dense blocks, EP4 Strata experts, and hybrid mixer adapters.
 
 Imports ttnn only when a device model is constructed. All token-time numerical

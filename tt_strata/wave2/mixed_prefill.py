@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Batched mixed-codec prefill with 1280/1536/2048-wide expert down projections.
 
 The down launcher and kernel extend tt-strata's batched down path. Gate/up,

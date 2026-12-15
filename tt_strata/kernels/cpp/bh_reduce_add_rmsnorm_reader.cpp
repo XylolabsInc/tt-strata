@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 0-semaphore multicore Fused (Reduce4 or Single) + Residual Add + RMSNorm Reader.
 // Modes:
 //   DO_NORM=1, N_CHIPS=1: x_new = x_res + y0;                     h_norm = rms_norm(x_new, w, eps)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 0-semaphore 1-core BRISC GatedDeltaNet gate kernel for Blackhole.
 // Input:  ab_bf16 [1, 1, 1, 2*PAD_V] BF16 TILE (PAD_V == 32: tile 0 = a, tile 1 = b)
 //         dt_bias [1, 1, 1, 32] FP32 ROW_MAJOR (128 B)

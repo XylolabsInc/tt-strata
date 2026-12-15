@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 16-core 0-sem fused scalar-sigmoid-gated residual add:
 //   y[0,0,0,0:H] = yr[0,0,0,0:H] + sigmoid(sg_f32[sg_tile_off, 0]) * sh[0,0,0,0:H]
 // Replaces shared_gate linear + sigmoid + mul + add (4 ops) with 1 L1 kernel.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 0-semaphore FPU Compute for MHC collapse (N_BRANCH=0), fused inject (N_BRANCH=1),
 // and fused 4-chip reduce4 + inject (N_BRANCH=4: comb_t @ hyper + sum_r post_col @ y_r).
 #include <cstdint>

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Solar-Open2 KDA: TP4 projections and an in-place fp32 vector-decay recurrence.
 
 Solar uses beta = 2 * sigmoid(b) (when kda_allow_neg_eigval is true) and

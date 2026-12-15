@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Generalized multi-core batched FWHT-128 (+ optional SmoothQuant inv_sxd[ids]) for Blackhole.
 #include <cstdint>
 

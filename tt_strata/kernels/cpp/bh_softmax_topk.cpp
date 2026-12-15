@@ -3,7 +3,7 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //
 // Integer-only Q30 fixed-point routing math shared by moe_router_fused_writer.cpp (exact sign-magnitude FP32 order
 // key, Q32.32 conversion, degree-9 Q30 exp, Newton reciprocal, Q30 sigmoid, 64-bit unsigned division, and RNE BF16
@@ -13,7 +13,7 @@
 
 #include <cstdint>
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //
 // sigmoid(x) at x = i / 16 - 16, i = 0 .. 512, in Q2.30 (rounded): the bounds moe_route.cpp's
 // sigmoid kind picks its candidates by (sigmoid is increasing, so x's value lies between its two

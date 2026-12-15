@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """100% On-NPU Batched Expert-Grouped Strata BFP4_R MoE Prefill for Blackhole (EP1 / EP2 / EP4).
 
 Reuses the EXACT SAME .bh_ep4/.bh_ep2/.bh_ep1 DRAM weight tensors as decode (zero extra DRAM weights!).

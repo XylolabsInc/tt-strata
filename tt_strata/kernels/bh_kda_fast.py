@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Zero-semaphore 100% hardware-FPU/SFPU multicore KDA decode step (32c Ling-3.2, 64c GLM-5.3) + L1 gated RMSNorm.
 Replaces gdn_conv + kda_fscale_concat + gdn_verify(kda)
 with two hardware-FPU/SFPU 0-semaphore ops.

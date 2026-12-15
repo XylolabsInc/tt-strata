@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Modified by Xylolabs, 2026: SFPU functions (gelu_tanh, sigmoid, bf16 round, clamped SwiGLU) and row helpers
 // written in the form of upstream's calculate_silu and silu_rows / mul_rows. Adapted from tenstorrent/tt-metal
 // v0.81.1, tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_silu.h and

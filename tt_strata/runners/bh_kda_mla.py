@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """shared Blackhole TT-NN + exact PyTorch reference building blocks for
 100B-320B Strata MoE models:
   - Target #2: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl: KDA + Absorbed MLA + Group Sigmoid Router)

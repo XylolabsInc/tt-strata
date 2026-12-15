@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Zero-semaphore H_loc-core 1-PASS fused KDA + GatedRMSNorm WRITER (NCRISC).
 // Double-buffered streaming of 16 FP32 state tiles (vc=0..3) + final 4 BF16 output tiles!
 #include <cstdint>

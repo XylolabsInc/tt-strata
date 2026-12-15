@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 0-semaphore 1-core BRISC Reduce + RMS-Scale + Q3.29 Fixed-Point Sinkhorn-Knopp (20 iters).
 // Replaces mhc_rms_flat + projection + soft-float Sinkhorn with fixed-point reduce+Sinkhorn.
 #include <cstdint>

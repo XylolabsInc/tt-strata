@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """strata_moe.py: Generalized 100% on-NPU mixed-precision Strata v1.2 MoE ops for Blackhole.
 
 Supports arbitrary (H, I, E, k) shapes (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Ling-3.2-air, GLM-5.3-Flash),

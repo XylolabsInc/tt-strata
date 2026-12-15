@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Zero-semaphore H_loc-core L1 KDA Gated RMSNorm COMPUTE (TRISC) — 100% HARDWARE FPU/SFPU, 4-tile batched!
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"

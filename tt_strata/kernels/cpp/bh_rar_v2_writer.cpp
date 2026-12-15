@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Dual-NOC zero-copy Fused Reduce4 + Residual Add + RMSNorm Writer (NOC1).
 // Phase A (parallel with Reader NOC0): reads y2, y3 directly into dense CBs + w_norm + builds cb_one.
 // Phase B (overlapped with Compute steps 2-4): zeros wscr, unpacks & writes x_new as soon as cb_out_x is ready,

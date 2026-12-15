@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 0-semaphore multicore Fused (Reduce4 or Single) + Residual Add + RMSNorm Compute.
 
 #pragma GCC optimize("O2")

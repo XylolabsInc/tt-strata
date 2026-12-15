@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 16-core 0-semaphore local TP4 vocab argmax over [1, 1, 1, V_loc] BF16 TILE.
 // Each core scans its slice of row-0 strips (64 B/tile) with 1-cycle integer-ordered BF16 compare,
 // writes (max_val_f32_bits, local_col_idx) -> 1 page of 64 B in [1, 1, 16, 16] uint32 RM!

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Zero-semaphore multicore fused slice + clamp(g, max=lim) + clamp(u, -lim, lim) + silu(g) * u COMPUTE.
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"

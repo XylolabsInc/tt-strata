@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 0-semaphore 1-core TRISC Compute: FPU partial reduce + rsqrt + scale/bias + SFPU sigmoid & exp!
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"

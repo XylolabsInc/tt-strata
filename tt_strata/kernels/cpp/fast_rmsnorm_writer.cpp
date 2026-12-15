@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //
 // Writer of dense_reader/fast_rmsnorm.py: zeroes staging tiles in c_17 while compute runs,
 // then unpacks this core's n_own rows from ND dense output tiles in c_16 and writes to y.

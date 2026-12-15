@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // 0-semaphore 1-core Reader for FPU/SFPU Sinkhorn reduce: packs 16 partial rows + params into 5 FP32 tiles.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
