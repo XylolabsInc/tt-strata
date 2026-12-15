@@ -135,3 +135,7 @@ PYTHONDONTWRITEBYTECODE=1 pytest -q
 See [DEVELOPMENT.md](DEVELOPMENT.md) for testing and contribution conventions.
 
 Apache License, Version 2.0 ([LICENSE](LICENSE)). Attribution and per-file provenance are recorded in [NOTICE](NOTICE) and [ORIGINS.md](ORIGINS.md).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by Tenstorrent Inc. Tenstorrent, Tensix, Blackhole, and Wormhole are trademarks or registered trademarks of Tenstorrent Inc.
