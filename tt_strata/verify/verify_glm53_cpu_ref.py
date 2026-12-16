@@ -151,7 +151,7 @@ def main():
     hn = rms_norm_ref(mean_h, st.get(PREFIX + "norm.weight"), eps)
     ref_logits = F.linear(hn, st.get("lm_head.weight").float()).squeeze(0)
     rtv, rti = torch.topk(ref_logits, 5)
-    res = {"model": "zai-org/GLM-5.3-Flash", "layers": 45, "layer_metrics": layer_m, "ref_top5_ids": rti.tolist(), "top1_match": int(ckpt["generated_ids"][0]) == int(rti[0].item())}
+    res = {"model": ckpt.get("model", "zai-org/GLM-5.3-Flash"), "layers": 45, "layer_metrics": layer_m, "ref_top5_ids": rti.tolist(), "top1_match": int(ckpt["generated_ids"][0]) == int(rti[0].item())}
     if "logits" in bh:
         btv, bti = torch.topk(bh["logits"].float(), 5)
         res["logits_pcc"] = round(pcc(bh["logits"], ref_logits), 6)

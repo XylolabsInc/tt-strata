@@ -81,6 +81,23 @@ def test_runner_packer_verifier_and_eval_helpers():
     assert rows == 1 and t1 == 1 and miss == 0.0 and kl_sum < 1e-6
 
 
+def test_glm53_packer_repo_and_model_name_resolution(tmp_path, capsys):
+    assert pack_glm53_mckp.resolve_base_url("perplexity-ai/hydra-1-flash", "0932da0b") == (
+        "https://huggingface.co/perplexity-ai/hydra-1-flash/resolve/0932da0b"
+    )
+    pack_glm53_mckp.main(["--dry-run", "--repo", "perplexity-ai/hydra-1-flash", "--revision", "0932da0b"])
+    out = capsys.readouterr().out
+    assert '"model": "perplexity-ai/hydra-1-flash"' in out
+    assert '"revision": "0932da0b"' in out
+
+    store = tmp_path / "hydra_store"
+    store.mkdir()
+    assert glm53_runner._resolve_model_name(store) == "zai-org/GLM-5.3-Flash"
+    (store / "pack_state.json").write_text('{"repo": "perplexity-ai/hydra-1-flash"}', encoding="utf-8")
+    assert glm53_runner._resolve_model_name(store) == "perplexity-ai/hydra-1-flash"
+    assert glm53_runner._resolve_model_name(store, "custom/model") == "custom/model"
+
+
 def test_repo_python_ast_and_hygiene():
     for py in sorted((ROOT / "tt_strata").rglob("*.py")):
         txt = py.read_text(encoding="utf-8")

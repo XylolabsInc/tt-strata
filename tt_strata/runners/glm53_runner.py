@@ -680,9 +680,24 @@ def build_stage_specs(
     return [{"visible": str(i), "mgd": mgd, "cache": _paths.default_cache_dir(f"glm53_chip{i}", cache_dir), "cpus": cpus[i], "layers": splits[i], "has_embed": (i == 0), "has_head": (i == 3)} for i in range(4)]
 
 
+def _resolve_model_name(store: Path, override: str = "") -> str:
+    if override:
+        return override
+    sp = store / "pack_state.json"
+    if sp.is_file():
+        try:
+            repo = json.loads(sp.read_text()).get("repo")
+            if repo:
+                return str(repo)
+        except Exception:
+            pass
+    return "zai-org/GLM-5.3-Flash"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", default=_paths.default_store_dir("glm53_store"))
+    ap.add_argument("--model-name", default="", help="Model name recorded in JSON outputs (defaults to pack_state.json repo or zai-org/GLM-5.3-Flash)")
     ap.add_argument("--cache-dir", default="", help="TT-NN compile cache root (or set TENSIX_STRATA_CACHE)")
     ap.add_argument("--mgd", default="", help="Override mesh graph descriptor path (or set TENSIX_1X4_MGD)")
     ap.add_argument("--mode", choices=["tp4ep4", "tp2pp2", "pp4"], default="tp4ep4")
@@ -700,6 +715,7 @@ def main():
 
     from tokenizers import Tokenizer
     store = Path(args.store)
+    model_name = _resolve_model_name(store, args.model_name)
     tok = Tokenizer.from_file(str(store / "tokenizer.json"))
     prompt_ids = tok.encode(args.prompt, add_special_tokens=False).ids
     specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=getattr(args, "cache_dir", None) or None, mgd_override=getattr(args, "mgd", None) or None)
@@ -818,7 +834,7 @@ def main():
             print(f"| pp512 | depth=0 | {pp512_tps:.2f} tok/s ({t1-t0:.2f}s) | {pp512_pwr['total_w']:.1f} W | {pp512_pwr['energy_j_per_tok']:.2f} J/tok |", flush=True)
             Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_json).write_text(json.dumps({
-                "model": "zai-org/GLM-5.3-Flash", "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+                "model": model_name, "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
                 "stage_dram": stage_dram,
                 "pp32_tok_s": pp32_tps, "pp32_power": pp32_pwr,
                 "pp512_tok_s": pp512_tps, "pp512_s": round(t1 - t0, 3), "pp512_power": pp512_pwr,
@@ -856,7 +872,7 @@ def main():
         if args.dump_checkpoints:
             Path(args.dump_checkpoints).parent.mkdir(parents=True, exist_ok=True)
             torch.save({
-                "model": "zai-org/GLM-5.3-Flash",
+                "model": model_name,
                 "prompt": args.prompt,
                 "prompt_ids": prompt_ids,
                 "generated_ids": gen,
@@ -903,7 +919,7 @@ def main():
 
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps({
-            "model": "zai-org/GLM-5.3-Flash", "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+            "model": model_name, "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
             "stage_dram": stage_dram, "prompt_tokens": len(prompt_ids), "generated_ids": gen, "generated_text": text,
             "prefill_ms": round(dt_pf * 1000.0, 2), "decode_median_ms": round(statistics.median(steady), 2),
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,

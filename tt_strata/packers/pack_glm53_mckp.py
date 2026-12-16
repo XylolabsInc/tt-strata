@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Target #3 Streaming FP8 -> Blackhole Native MCKP_2.55 (S3_K + S2_K) Packer for zai-org/GLM-5.3-Flash.
+"""Streaming FP8 -> Blackhole Native MCKP_2.55 (S3_K + S2_K) Packer for glm5_next MoE models (GLM-5.3-Flash, Hydra-1-Flash).
 
 Geometry: 45L (3 dense L0..2 + 42 MoE L3..44), H=4096, I=2048, E=288, k=8, 34x KDA + 11x NoPE MLA + Sinkhorn mHC.
 DRAM budget on QuietBox (4 x 31.8 GiB Blackhole p300c, TP2xPP2 [22, 23]):
   - --s3-frac 0.30 (MCKP_2.55, 2.626 bpw): 93.1 GiB experts + ~8.1 GiB backbone = ~25.8 GiB/chip (6.0 GiB free!)
   - --s3-frac 0.50 (MCKP_2.85, 2.850 bpw): 101.0 GiB experts + ~8.1 GiB backbone = ~27.8 GiB/chip (4.0 GiB free!)
 
-Streams 62 FP8 shards from HuggingFace zai-org/GLM-5.3-Flash, deletes each temp shard immediately after packing
-(keeping NVMe well under 120 GiB!), preserves full resume via pack_state.json, and stores pre-quantized FWHT-128
-(S3_K / S2_K codes + G=64 BF16 scales) per layer for <2s/layer Blackhole EP2 loading!
+Streams 62 FP8 shards from HuggingFace (or reads an existing --local-dir without deleting shards), deletes each temp
+shard immediately after packing (keeping NVMe well under 120 GiB!), preserves full resume via pack_state.json, and
+stores pre-quantized FWHT-128 (S3_K / S2_K codes + G=64 BF16 scales) per layer for <2s/layer Blackhole loading.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
@@ -45,6 +46,10 @@ def _sf():
 REPO = "zai-org/GLM-5.3-Flash"
 BASE_URL = f"https://huggingface.co/{REPO}/resolve/main"
 PREFIX = "model.language_model."
+
+
+def resolve_base_url(repo: str = REPO, revision: str = "main") -> str:
+    return f"https://huggingface.co/{repo}/resolve/{revision}"
 H = 4096
 I_MOE = 2048
 E_MOE = 288
@@ -175,9 +180,13 @@ def save_layer_mckp_pack(out_dir: Path, layer_id: int, experts_raw: dict[int, tu
 def download_file(url: str, dst: Path, retries: int = 5):
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".part")
+    headers = {"User-Agent": "python-urllib/3"}
+    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "python-urllib/3"})
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
                 while True:
                     buf = r.read(4 * 1024 * 1024)
@@ -192,14 +201,31 @@ def download_file(url: str, dst: Path, retries: int = 5):
             time.sleep(min(2**attempt, 16))
 
 
-def main():
+def _wait_for_local_file(path: Path, poll_s: float = 2.0, timeout_s: float = 14400.0) -> Path:
+    t0 = time.time()
+    while True:
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+        if time.time() - t0 > timeout_s:
+            raise TimeoutError(f"Timed out waiting for local shard: {path}")
+        time.sleep(poll_s)
+
+
+def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", default=REPO, help="Hugging Face repo ID (e.g. zai-org/GLM-5.3-Flash or perplexity-ai/hydra-1-flash)")
+    ap.add_argument("--revision", default="main", help="Hugging Face revision / commit SHA")
+    ap.add_argument("--local-dir", default="", help="Optional local directory with downloaded FP8 shards (read in place, never deleted)")
+    ap.add_argument("--wait-local", action="store_true", help="Wait for each shard to appear in --local-dir during concurrent downloads")
     ap.add_argument("--out-store", default=_paths.default_store_dir("glm53_store"))
     ap.add_argument("--dl-tmp", default=_paths.default_cache_dir("glm53_dl_tmp"))
     ap.add_argument("--s3-frac", type=float, default=0.30, help="Global S3_K fraction (0.30=MCKP_2.55 -> 25.8 GiB/chip; 0.50 -> 27.8 GiB/chip)")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+
+    base_url = resolve_base_url(args.repo, args.revision)
+    local_dir = Path(args.local_dir) if args.local_dir else None
 
     if args.dry_run:
         tot_s3 = sum(layer_s3_quota(l, args.s3_frac) for l in range(FIRST_MOE_LAYER, N_LAYERS))
@@ -209,7 +235,8 @@ def main():
         s3_b = int(3.25 / 8 * (3 * H * I_MOE))
         exp_gib = (tot_s3 * s3_b + (tot_e - tot_s3) * s2_b) / (1024**3)
         print(json.dumps({
-            "model": REPO, "s3_frac_target": args.s3_frac, "s3_frac_actual": round(tot_s3 / tot_e, 4),
+            "model": args.repo, "revision": args.revision, "base_url": base_url,
+            "s3_frac_target": args.s3_frac, "s3_frac_actual": round(tot_s3 / tot_e, 4),
             "s3_experts": tot_s3, "s2_experts": tot_e - tot_s3, "experts_gib": round(exp_gib, 2),
             "per_chip_4xBH_gib_est": round(exp_gib / 4.0 + 2.5, 2), "free_per_chip_gib_est": round(31.8 - (exp_gib / 4.0 + 2.5), 2),
         }, indent=2))
@@ -219,16 +246,32 @@ def main():
     dl_tmp = Path(args.dl_tmp)
     (store / "dense").mkdir(parents=True, exist_ok=True)
     (store / "experts").mkdir(parents=True, exist_ok=True)
-    dl_tmp.mkdir(parents=True, exist_ok=True)
+    if local_dir is None:
+        dl_tmp.mkdir(parents=True, exist_ok=True)
 
     for fn in ("config.json", "tokenizer.json", "model.safetensors.index.json"):
         p = store / fn
         if not p.exists():
-            download_file(f"{BASE_URL}/{fn}", p)
+            if local_dir is not None and (local_dir / fn).is_file():
+                shutil.copy2(local_dir / fn, p)
+            else:
+                download_file(f"{base_url}/{fn}", p)
+    for fn in ("tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
+        p = store / fn
+        if not p.exists():
+            if local_dir is not None and (local_dir / fn).is_file():
+                shutil.copy2(local_dir / fn, p)
+            else:
+                try:
+                    download_file(f"{base_url}/{fn}", p, retries=2)
+                except Exception:
+                    pass
     idx = json.loads((store / "model.safetensors.index.json").read_text())["weight_map"]
 
     state_path = store / "pack_state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+    state["repo"] = args.repo
+    state["revision"] = args.revision
     done_shards = set(state["done_shards"])
 
     # Group text keys by shard & count expected dense keys per layer (skip MTP layer >= N_LAYERS)
@@ -262,13 +305,21 @@ def main():
 
     def _prefetch():
         for sh in todo_shards:
-            dst = dl_tmp / sh
             try:
-                t0 = time.time()
-                download_file(f"{BASE_URL}/{sh}", dst)
-                mbps = (dst.stat().st_size * 8 / 1e6) / max(time.time() - t0, 1e-6)
-                print(f"  [DL] {sh} ({dst.stat().st_size/1e6:.0f} MB @ {mbps:.0f} Mbps)", flush=True)
-                q.put((sh, dst))
+                if local_dir is not None:
+                    src = local_dir / sh
+                    if args.wait_local:
+                        _wait_for_local_file(src)
+                    if not src.is_file():
+                        raise FileNotFoundError(f"Missing local shard: {src}")
+                    q.put((sh, src, False))
+                else:
+                    dst = dl_tmp / sh
+                    t0 = time.time()
+                    download_file(f"{base_url}/{sh}", dst)
+                    mbps = (dst.stat().st_size * 8 / 1e6) / max(time.time() - t0, 1e-6)
+                    print(f"  [DL] {sh} ({dst.stat().st_size/1e6:.0f} MB @ {mbps:.0f} Mbps)", flush=True)
+                    q.put((sh, dst, True))
             except Exception as e:
                 dl_err.append((sh, repr(e)))
                 q.put(None)
@@ -291,7 +342,7 @@ def main():
             item = q.get()
             if item is None:
                 break
-            sh, sh_path = item
+            sh, sh_path, unlink_after = item
             with safe_open(str(sh_path), framework="pt", device="cpu") as f:
                 keys = list(f.keys())
                 for k in keys:
@@ -347,7 +398,8 @@ def main():
                 if len(pending_dense[lay]) == len(layer_dense_exp[lay]):
                     save_file(pending_dense.pop(lay), str(store / f"dense/layer_{lay:02d}.safetensors"))
 
-            sh_path.unlink(missing_ok=True)
+            if unlink_after:
+                sh_path.unlink(missing_ok=True)
             done_shards.add(sh)
             n_done_run += 1
             state["done_shards"] = sorted(done_shards)
