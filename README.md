@@ -134,7 +134,7 @@ PYTHONDONTWRITEBYTECODE=1 pytest -q
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) for testing and contribution conventions.
 
-Apache License, Version 2.0 ([LICENSE](LICENSE)). Attribution and per-file provenance are recorded in [NOTICE](NOTICE) and [ORIGINS.md](ORIGINS.md).
+Apache License, Version 2.0 ([LICENSE](LICENSE)). Upstream attribution is recorded in [NOTICE](NOTICE).
 
 ## Trademarks
 
