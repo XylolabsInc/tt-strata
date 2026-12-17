@@ -29,6 +29,17 @@ constexpr uint32_t cb_out = 16;
 #include "api/dataflow/dataflow_api.h"
 
 namespace smdn_m {
+inline void copy_words(uint32_t dst, uint32_t src, uint32_t nwords) {
+    volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+    volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+    for (uint32_t i = 0; i < nwords; ++i) d[i] = s[i];
+}
+inline void zero_l1(uint64_t z, uint32_t dst, uint32_t bytes) {
+    for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {
+        const uint32_t n = (bytes - off < MEM_ZEROS_SIZE) ? (bytes - off) : MEM_ZEROS_SIZE;
+        noc_async_read(z, dst + off, n);
+    }
+}
 inline void read_dram_chunked(uint32_t bank, uint32_t src_off, uint32_t dst_l1, uint32_t bytes, uint32_t vc) {
     constexpr uint32_t MAX_REQ = 16384u;
     uint32_t off = 0;
@@ -37,6 +48,31 @@ inline void read_dram_chunked(uint32_t bank, uint32_t src_off, uint32_t dst_l1, 
         const uint32_t len = (rem > MAX_REQ) ? MAX_REQ : rem;
         noc_async_read(get_noc_addr_from_bank_id<true>(bank, src_off + off), dst_l1 + off, len, noc_index, vc);
         off += len;
+    }
+}
+inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t cols, uint32_t r_act) {
+    const uint32_t tile_bytes = r_act * 64u;
+    if (r_act <= 16u) {
+        const uint32_t strip_b = r_act * 32u;
+        const uint32_t strip_w = r_act * 8u;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint32_t s = src_l1 + c * tile_bytes;
+            const uint32_t d = dst_cb + c * BF_TILE;
+            copy_words(d, s, strip_w);
+            copy_words(d + 512u, s + strip_b, strip_w);
+        }
+    } else {
+        const uint32_t rem_r = r_act - 16u;
+        const uint32_t rem_b = rem_r * 32u;
+        const uint32_t rem_w = rem_r * 8u;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint32_t s = src_l1 + c * tile_bytes;
+            const uint32_t d = dst_cb + c * BF_TILE;
+            copy_words(d, s, 128u);
+            copy_words(d + 512u, s + 512u, 128u);
+            copy_words(d + 1024u, s + 1024u, rem_w);
+            copy_words(d + 1536u, s + 1024u + rem_b, rem_w);
+        }
     }
 }
 }  // namespace smdn_m
@@ -56,7 +92,15 @@ void kernel_main() {
     constexpr auto hdr_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
     constexpr auto desc_args = TensorAccessorArgs<hdr_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t N_FULL16 = IT / 16u;  // 4
+    constexpr uint32_t G_CNT = IT / 2u;
+    constexpr uint32_t NP = (G_CNT + 31u) / 32u;
+    constexpr uint32_t R_ACT_LAST = G_CNT - (NP - 1u) * 32u;
+    constexpr uint32_t N_FULL16 = IT / 16u;
+    constexpr uint32_t REM16 = IT % 16u;
+    constexpr uint32_t N_FULL32 = IT / 32u;
+    constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
+    constexpr uint32_t C_PER_LO = (REM16 > 0u) ? (16u / REM16) : 1u;
+    constexpr uint32_t C_PER_HI = (REM16 > 0u) ? (32u / REM16) : 1u;
 
     uint32_t a = 0;
     const uint32_t h_addr = get_arg_val<uint32_t>(a++);
@@ -74,12 +118,14 @@ void kernel_main() {
     const auto meta_acc = TensorAccessor(meta_args, meta_addr, 64u);
     const auto hdr_acc = TensorAccessor(hdr_args, hdr_addr, 128u);
     const auto desc_acc = TensorAccessor(desc_args, desc_addr, 128u);
+    const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
 
-    cb_reserve_back(cb_scr, 1);
+    cb_reserve_back(cb_scr, 3);
     const uint32_t scr = get_write_ptr(cb_scr);
     const uint32_t hdr_l1 = scr;
     const uint32_t desc_l1 = scr + 128u;
     const uint32_t dm_l1 = scr + 256u;
+    const uint32_t scale_stg_l1 = scr + 1024u;
 
     noc_async_read(hdr_acc.get_noc_addr(0), hdr_l1, 128u);
     noc_async_read_barrier();
@@ -91,6 +137,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* mp0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta));
     mp0[0] = n_buckets;
     mp0[1] = ncols;
+    mp0[2] = coff;
     asm volatile("fence" ::: "memory");
     cb_push_back(cb_meta, 1);
 
@@ -123,12 +170,28 @@ void kernel_main() {
         asm volatile("fence" ::: "memory");
         cb_push_back(cb_meta, 1);
 
-        // Scales: NP=1 pass of 32 groups (IT=64 -> 32 groups exact full tile!)
-        cb_reserve_back(cb_s, MAX_NC);
-        smdn_m::read_dram_chunked(bank, sbase + coff * BF_TILE, get_write_ptr(cb_s), ncols * BF_TILE, vc);
+        // Scales: NP passes of <=32 groups, unpacking Fix-A compact tail pass when R_ACT_LAST < 32
+        cb_reserve_back(cb_s, NP * MAX_NC);
+        const uint32_t sp_base = get_write_ptr(cb_s);
+        for (uint32_t pass = 0; pass < NP; ++pass) {
+            const uint32_t pass_off = pass * bcols * BF_TILE;
+            const uint32_t dst_pass = sp_base + pass * MAX_NC * BF_TILE;
+            if (pass + 1u == NP && R_ACT_LAST < 32u) {
+                const uint32_t rb = R_ACT_LAST * 64u;
+                smdn_m::zero_l1(z, dst_pass, ncols * BF_TILE);
+                smdn_m::read_dram_chunked(bank, sbase + pass_off + coff * rb, scale_stg_l1, ncols * rb, vc);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                smdn_m::unpack_compact_scales(scale_stg_l1, dst_pass, ncols, R_ACT_LAST);
+                asm volatile("fence" ::: "memory");
+            } else {
+                smdn_m::read_dram_chunked(bank, sbase + pass_off + coff * BF_TILE, dst_pass, ncols * BF_TILE, vc);
+            }
+        }
         noc_async_read_barrier();
-        cb_push_back(cb_s, MAX_NC);
+        cb_push_back(cb_s, NP * MAX_NC);
 
+        const uint32_t lo_tail_base = wbase + N_FULL16 * bcols * U32_TILE;
         if (codec == CODEC_S2K) {
             for (uint32_t c = 0; c < ncols; ++c) {
                 const uint32_t gc = coff + c;
@@ -139,16 +202,42 @@ void kernel_main() {
                     noc_async_read_barrier();
                     cb_push_back(cb_code, 3);
                 }
+                if constexpr (REM16 > 0u) {
+                    cb_reserve_back(cb_code, 3);
+                    const uint32_t src = lo_tail_base + (gc / C_PER_LO) * U32_TILE;
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), get_write_ptr(cb_code), U32_TILE, noc_index, vc);
+                    noc_async_read_barrier();
+                    cb_push_back(cb_code, 3);
+                }
             }
         } else {
+            const uint32_t h_half_base = hbase + N_FULL32 * bcols * U32_TILE;
+            const uint32_t h_tail_base = h_half_base + (HAS_HALF16 ? ((bcols + 1u) / 2u) : 0u) * U32_TILE;
             for (uint32_t c = 0; c < ncols; ++c) {
                 const uint32_t gc = coff + c;
-                for (uint32_t h = 0; h < N_FULL16 / 2u; ++h) {
+                for (uint32_t h = 0; h < N_FULL32; ++h) {
                     cb_reserve_back(cb_code, 3);
                     const uint32_t dst = get_write_ptr(cb_code);
                     noc_async_read(get_noc_addr_from_bank_id<true>(bank, hbase + (h * bcols + gc) * U32_TILE), dst, U32_TILE, noc_index, vc);
                     noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h) * bcols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
                     noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h + 1u) * bcols + gc) * U32_TILE), dst + 2u * U32_TILE, U32_TILE, noc_index, vc);
+                    noc_async_read_barrier();
+                    cb_push_back(cb_code, 3);
+                }
+                if constexpr (HAS_HALF16) {
+                    const uint32_t q_odd = 2u * N_FULL32;
+                    cb_reserve_back(cb_code, 3);
+                    const uint32_t dst = get_write_ptr(cb_code);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, h_half_base + (gc >> 1) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + (q_odd * bcols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+                    noc_async_read_barrier();
+                    cb_push_back(cb_code, 3);
+                }
+                if constexpr (REM16 > 0u) {
+                    cb_reserve_back(cb_code, 3);
+                    const uint32_t dst = get_write_ptr(cb_code);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, h_tail_base + (gc / C_PER_HI) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, lo_tail_base + (gc / C_PER_LO) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
                     noc_async_read_barrier();
                     cb_push_back(cb_code, 3);
                 }
@@ -276,9 +365,67 @@ ALWI void unpack_s3k_to_wu(uint32_t lo_slot) {
     cb_reserve_back(cb_wu, 4); tile_regs_wait(); for (uint32_t j = 2; j <= 5; ++j) pack_tile(j, cb_wu); tile_regs_release(); cb_push_back(cb_wu, 4);
 }
 
-template <uint32_t IT>
+template <int K0>
+ALWI void unpack_s2k_8_to_wu() {
+    reconfig_data_format_srca(cb_code); pack_reconfig_data_format(cb_wu); sm_ops::copy_init(cb_code);
+    tile_regs_acquire(); copy_tile(cb_code, 0, 0); run_s2k<K0 + 0, 6>(); tile_regs_commit();
+    cb_reserve_back(cb_wu, 6); tile_regs_wait(); for (uint32_t j = 1; j <= 6; ++j) pack_tile(j, cb_wu); tile_regs_release(); cb_push_back(cb_wu, 6);
+    tile_regs_acquire(); copy_tile(cb_code, 0, 0); run_s2k<K0 + 6, 2>(); tile_regs_commit();
+    cb_reserve_back(cb_wu, 10); tile_regs_wait(); for (uint32_t j = 1; j <= 2; ++j) pack_tile(j, cb_wu); tile_regs_release(); cb_push_back(cb_wu, 10);
+}
+
+template <int K0, int H0>
+ALWI void unpack_s3k_8_to_wu() {
+    reconfig_data_format_srca(cb_code); pack_reconfig_data_format(cb_wu); sm_ops::copy_init(cb_code);
+    tile_regs_acquire(); copy_tile(cb_code, 0, 0); copy_tile(cb_code, 1, 1); run_s3k<K0 + 0, H0 + 0, 6>(); tile_regs_commit();
+    cb_reserve_back(cb_wu, 6); tile_regs_wait(); for (uint32_t j = 2; j <= 7; ++j) pack_tile(j, cb_wu); tile_regs_release(); cb_push_back(cb_wu, 6);
+    tile_regs_acquire(); copy_tile(cb_code, 0, 0); copy_tile(cb_code, 1, 1); run_s3k<K0 + 6, H0 + 6, 2>(); tile_regs_commit();
+    cb_reserve_back(cb_wu, 10); tile_regs_wait(); for (uint32_t j = 2; j <= 3; ++j) pack_tile(j, cb_wu); tile_regs_release(); cb_push_back(cb_wu, 10);
+}
+
+template <uint32_t IT, uint32_t MAX_NC>
+ALWI void scale_and_mm_8(uint32_t q, uint32_t col_c, bool acc_l1) {
+    const uint32_t pass = q >> 2;
+    const uint32_t g_base = (q & 3u) * 8u;
+    const uint32_t s_idx = pass * MAX_NC + col_c;
+    reconfig_data_format(cb_wu, cb_s);
+    pack_reconfig_data_format(cb_wdeq);
+    mul_bcast_rows_init(cb_wu, cb_s);
+    cb_wait_front(cb_wu, 16);
+    cb_reserve_back(cb_wdeq, 16);
+    tile_regs_acquire();
+    for (uint32_t j = 0; j < 8u; ++j) {
+        mul_tiles_bcast_rows(cb_wu, cb_s, j, s_idx, j, g_base + (j >> 1));
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 8u; ++j) pack_tile(j, cb_wdeq);
+    tile_regs_release();
+    cb_push_back(cb_wdeq, 16);
+    sm_ops::pop(cb_wu, 16);
+
+    reconfig_data_format(cb_wdeq, cb_h);
+    pack_reconfig_data_format(cb_acc);
+    sm_ops::lofi_mm_init(cb_h, cb_wdeq, 1, IT);
+    cb_wait_front(cb_wdeq, 16);
+    tile_regs_acquire();
+    for (uint32_t k = 0; k < 8u; ++k) {
+        sm_ops::lofi_mm(cb_h, cb_wdeq, q * 16u + k, k, 1, IT);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_l1_acc(acc_l1 ? 1 : 0);
+    pack_tile<true>(0, cb_acc, col_c);
+    pack_reconfig_l1_acc(0);
+    tile_regs_release();
+    sm_ops::pop(cb_wdeq, 16);
+}
+
+template <uint32_t IT, uint32_t MAX_NC>
 ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
-    const uint32_t g_base = q * 8u;
+    const uint32_t pass = q >> 2;
+    const uint32_t g_base = (q & 3u) * 8u;
+    const uint32_t s_idx = pass * MAX_NC + col_c;
     reconfig_data_format(cb_wu, cb_s);
     pack_reconfig_data_format(cb_wdeq);
     mul_bcast_rows_init(cb_wu, cb_s);
@@ -287,7 +434,7 @@ ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
     for (uint32_t k0 = 0; k0 < 16u; k0 += 8u) {
         tile_regs_acquire();
         for (uint32_t j = 0; j < 8u; ++j) {
-            mul_tiles_bcast_rows(cb_wu, cb_s, k0 + j, col_c, j, g_base + ((k0 + j) >> 1));
+            mul_tiles_bcast_rows(cb_wu, cb_s, k0 + j, s_idx, j, g_base + ((k0 + j) >> 1));
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -317,15 +464,20 @@ ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
 }  // namespace smdn_mc
 
 void kernel_main() {
-    constexpr uint32_t IT = get_compile_time_arg_val(0);      // 64
-    constexpr uint32_t MAX_NC = get_compile_time_arg_val(1);  // 2
-    constexpr uint32_t N_FULL16 = IT / 16u;                   // 4
+    constexpr uint32_t IT = get_compile_time_arg_val(0);
+    constexpr uint32_t MAX_NC = get_compile_time_arg_val(1);
+    constexpr uint32_t NP = ((IT / 2u) + 31u) / 32u;
+    constexpr uint32_t N_FULL16 = IT / 16u;
+    constexpr uint32_t REM16 = IT % 16u;
+    constexpr uint32_t N_FULL32 = IT / 32u;
+    constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
 
     sm_ops::mm_init(cb_h, cb_wdeq, cb_acc, 1, 1, IT);
 
     cb_wait_front(cb_meta, 1);
     const uint32_t n_buckets = read_tile_value(cb_meta, 0, 0);
     const uint32_t ncols = read_tile_value(cb_meta, 0, 1);
+    const uint32_t coff = read_tile_value(cb_meta, 0, 2);
     sm_ops::pop(cb_meta, 1);
 
     if (n_buckets == 0u || ncols == 0u) return;
@@ -336,32 +488,60 @@ void kernel_main() {
         sm_ops::pop(cb_meta, 1);
 
         cb_wait_front(cb_h, IT);
-        cb_wait_front(cb_s, MAX_NC);
+        cb_wait_front(cb_s, NP * MAX_NC);
         cb_reserve_back(cb_acc, MAX_NC);
 
         if (codec == CODEC_S2K) {
             for (uint32_t c = 0; c < ncols; ++c) {
+                const uint32_t gc = coff + c;
                 for (uint32_t q = 0; q < N_FULL16; ++q) {
                     cb_wait_front(cb_code, 3);
                     smdn_mc::unpack_s2k_to_wu();
                     sm_ops::pop(cb_code, 3);
-                    smdn_mc::scale_and_mm_16<IT>(q, c, q > 0u);
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC>(q, c, q > 0u);
+                }
+                if constexpr (REM16 == 8u) {
+                    cb_wait_front(cb_code, 3);
+                    if ((gc & 1u) == 0u) smdn_mc::unpack_s2k_8_to_wu<0>();
+                    else smdn_mc::unpack_s2k_8_to_wu<8>();
+                    sm_ops::pop(cb_code, 3);
+                    smdn_mc::scale_and_mm_8<IT, MAX_NC>(N_FULL16, c, N_FULL16 > 0u);
                 }
             }
         } else {
             for (uint32_t c = 0; c < ncols; ++c) {
-                for (uint32_t h = 0; h < N_FULL16 / 2u; ++h) {
+                const uint32_t gc = coff + c;
+                for (uint32_t h = 0; h < N_FULL32; ++h) {
                     cb_wait_front(cb_code, 3);
                     smdn_mc::unpack_s3k_to_wu<0>(1);
-                    smdn_mc::scale_and_mm_16<IT>(2u * h, c, h > 0u);
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC>(2u * h, c, h > 0u);
                     smdn_mc::unpack_s3k_to_wu<16>(2);
                     sm_ops::pop(cb_code, 3);
-                    smdn_mc::scale_and_mm_16<IT>(2u * h + 1u, c, true);
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC>(2u * h + 1u, c, true);
+                }
+                if constexpr (HAS_HALF16) {
+                    const uint32_t q_odd = 2u * N_FULL32;
+                    cb_wait_front(cb_code, 3);
+                    if ((gc & 1u) == 0u) smdn_mc::unpack_s3k_to_wu<0>(1);
+                    else smdn_mc::unpack_s3k_to_wu<16>(1);
+                    sm_ops::pop(cb_code, 3);
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC>(q_odd, c, N_FULL32 > 0u);
+                }
+                if constexpr (REM16 == 8u) {
+                    cb_wait_front(cb_code, 3);
+                    switch (gc & 3u) {
+                        case 0u: smdn_mc::unpack_s3k_8_to_wu<0, 0>(); break;
+                        case 1u: smdn_mc::unpack_s3k_8_to_wu<8, 8>(); break;
+                        case 2u: smdn_mc::unpack_s3k_8_to_wu<0, 16>(); break;
+                        default: smdn_mc::unpack_s3k_8_to_wu<8, 24>(); break;
+                    }
+                    sm_ops::pop(cb_code, 3);
+                    smdn_mc::scale_and_mm_8<IT, MAX_NC>(N_FULL16, c, N_FULL16 > 0u);
                 }
             }
         }
 
-        sm_ops::pop(cb_s, MAX_NC);
+        sm_ops::pop(cb_s, NP * MAX_NC);
         sm_ops::pop(cb_h, IT);
         cb_push_back(cb_acc, MAX_NC);
 

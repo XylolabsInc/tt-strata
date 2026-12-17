@@ -1395,61 +1395,87 @@ class BlackholeFlashStrataMoE:
 
         fid = ops.fidelity_for(self.latent_fmt)
         t_pad = int(ffn_in.shape[-2])
-        # Batch shared expert + routed_down + router + FWHT-128 across all T tokens,
-        # accumulate local EP partials per row, then run ONE single mesh all-reduce!
+        # Batch shared expert + routed_down + router + FWHT-128 across all T tokens
         shared_out = self.shared_mlp(ffn_in, rows=t_pad, reduce=True, out_mc=ttnn.DRAM_MEMORY_CONFIG)
         z_all = tp4.local_linear(shortcut, self.w_down, fid)
         ids_rm, w_rm = self.router.route_batch(shortcut, real_n)
-        z_rot_rm = smp._fwht128_batched_tile(z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim)
-        ttnn.deallocate(z_all)
-        z_rows = int(z_rot_rm.shape[-2])
-        ids_rows = int(ids_rm.shape[-2])
 
-        yr_rows_rm = []
-        for r in range(real_n):
-            if r == 0 and z_rows == 1:
-                zr_rm = z_rot_rm
-            else:
-                zr_rm = ttnn.slice(z_rot_rm, [0, 0, r, 0], [1, 1, r + 1, self.latent_dim])
-            zr_t = ttnn.to_layout(zr_rm, ttnn.TILE_LAYOUT)
-            if zr_rm is not z_rot_rm:
-                ttnn.deallocate(zr_rm)
-            z_rot = ttnn.to_memory_config(zr_t, ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(zr_t)
-
-            if r == 0 and ids_rows == 1:
-                ir_d, wr_d = ids_rm, w_rm
-            else:
-                ir_d = ttnn.slice(ids_rm, [0, 0, r, 0], [1, 1, r + 1, 32])
-                wr_d = ttnn.slice(w_rm, [0, 0, r, 0], [1, 1, r + 1, 32])
-            ir_l1 = ttnn.to_memory_config(ir_d, ttnn.L1_MEMORY_CONFIG)
-            wr_l1 = ttnn.to_memory_config(wr_d, ttnn.L1_MEMORY_CONFIG)
-            if ir_d is not ids_rm:
-                ttnn.deallocate(ir_d); ttnn.deallocate(wr_d)
-
-            yr_loc = None
+        if 4 <= real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+            P0 = self.p_slices[0]
+            E_loc = int(P0["E_loc"])
+            need_bkt = E_loc + (real_n * self.k) // TILE + 8
+            max_buckets = next((b for b in (160, 256, 400, 576, 768) if b >= need_bkt), 768)
+            hdr, desc, bw = smp.bucket_local_experts(ids_rm, w_rm, P0, T=real_n, k=self.k, max_buckets=max_buckets)
+            z_rot_rm = smp._fwht128_batched_tile(z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim)
+            pre = (hdr, desc, bw, z_rot_rm, max_buckets)
+            yr_loc_tile = None
             for P in self.p_slices:
-                y_s = sm.moe_layer_ep(
-                    None, P, ir_l1, wr_l1, self.k, self.h128,
-                    gu_exp_cpb=self.gu_exp_cpb, swiglu_limit=self.clamp_scale,
-                    act_mode="clamped_relu2", x_rot=z_rot, reduce=False,
-                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                y_s = smp.moe_prefill_mckp_ep(
+                    z_all, P, ids_rm, w_rm,
+                    T=real_n, k=self.k, h128=self.h128,
+                    gu_exp_cpb=3, swiglu_limit=self.clamp_scale,
+                    act_mode="clamped_relu2", reduce=False, precomputed=pre,
                 )
-                if yr_loc is None:
-                    yr_loc = y_s
+                if yr_loc_tile is None:
+                    yr_loc_tile = y_s
                 else:
-                    nxt = ttnn.add(yr_loc, y_s, memory_config=ttnn.L1_MEMORY_CONFIG)
-                    ttnn.deallocate(yr_loc); ttnn.deallocate(y_s); yr_loc = nxt
-            ttnn.deallocate(z_rot); ttnn.deallocate(ir_l1); ttnn.deallocate(wr_l1)
-            yr_rows_rm.append(ttnn.to_layout(yr_loc, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG))
-            ttnn.deallocate(yr_loc)
-        ttnn.deallocate(z_rot_rm); ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
+                    nxt = ttnn.add(yr_loc_tile, y_s)
+                    ttnn.deallocate(yr_loc_tile); ttnn.deallocate(y_s); yr_loc_tile = nxt
+            ttnn.deallocate(z_all); ttnn.deallocate(z_rot_rm)
+            ttnn.deallocate(hdr); ttnn.deallocate(desc); ttnn.deallocate(bw)
+            ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
+            yr_tile = sm.reduce_sum_mesh(yr_loc_tile, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else yr_loc_tile
+        else:
+            z_rot_rm = smp._fwht128_batched_tile(z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim)
+            ttnn.deallocate(z_all)
+            z_rows = int(z_rot_rm.shape[-2])
+            ids_rows = int(ids_rm.shape[-2])
 
-        yr_cat = _concat_chunked(yr_rows_rm, dim=2, chunk=16)
-        if real_n < t_pad:
-            yr_pad = ttnn.pad(yr_cat, [(0, 0), (0, 0), (0, t_pad - real_n), (0, 0)], 0.0)
-            ttnn.deallocate(yr_cat); yr_cat = yr_pad
-        yr_loc_tile = ttnn.to_layout(yr_cat, ttnn.TILE_LAYOUT); ttnn.deallocate(yr_cat)
-        yr_tile = sm.reduce_sum_mesh(yr_loc_tile, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else yr_loc_tile
+            yr_rows_rm = []
+            for r in range(real_n):
+                if r == 0 and z_rows == 1:
+                    zr_rm = z_rot_rm
+                else:
+                    zr_rm = ttnn.slice(z_rot_rm, [0, 0, r, 0], [1, 1, r + 1, self.latent_dim])
+                zr_t = ttnn.to_layout(zr_rm, ttnn.TILE_LAYOUT)
+                if zr_rm is not z_rot_rm:
+                    ttnn.deallocate(zr_rm)
+                z_rot = ttnn.to_memory_config(zr_t, ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(zr_t)
+
+                if r == 0 and ids_rows == 1:
+                    ir_d, wr_d = ids_rm, w_rm
+                else:
+                    ir_d = ttnn.slice(ids_rm, [0, 0, r, 0], [1, 1, r + 1, 32])
+                    wr_d = ttnn.slice(w_rm, [0, 0, r, 0], [1, 1, r + 1, 32])
+                ir_l1 = ttnn.to_memory_config(ir_d, ttnn.L1_MEMORY_CONFIG)
+                wr_l1 = ttnn.to_memory_config(wr_d, ttnn.L1_MEMORY_CONFIG)
+                if ir_d is not ids_rm:
+                    ttnn.deallocate(ir_d); ttnn.deallocate(wr_d)
+
+                yr_loc = None
+                for P in self.p_slices:
+                    y_s = sm.moe_layer_ep(
+                        None, P, ir_l1, wr_l1, self.k, self.h128,
+                        gu_exp_cpb=self.gu_exp_cpb, swiglu_limit=self.clamp_scale,
+                        act_mode="clamped_relu2", x_rot=z_rot, reduce=False,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                    if yr_loc is None:
+                        yr_loc = y_s
+                    else:
+                        nxt = ttnn.add(yr_loc, y_s, memory_config=ttnn.L1_MEMORY_CONFIG)
+                        ttnn.deallocate(yr_loc); ttnn.deallocate(y_s); yr_loc = nxt
+                ttnn.deallocate(z_rot); ttnn.deallocate(ir_l1); ttnn.deallocate(wr_l1)
+                yr_rows_rm.append(ttnn.to_layout(yr_loc, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+                ttnn.deallocate(yr_loc)
+            ttnn.deallocate(z_rot_rm); ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
+
+            yr_cat = _concat_chunked(yr_rows_rm, dim=2, chunk=16)
+            if real_n < t_pad:
+                yr_pad = ttnn.pad(yr_cat, [(0, 0), (0, 0), (0, t_pad - real_n), (0, 0)], 0.0)
+                ttnn.deallocate(yr_cat); yr_cat = yr_pad
+            yr_loc_tile = ttnn.to_layout(yr_cat, ttnn.TILE_LAYOUT); ttnn.deallocate(yr_cat)
+            yr_tile = sm.reduce_sum_mesh(yr_loc_tile, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else yr_loc_tile
         yr_norm = tp4.fast_rms_norm(yr_tile, self.routed_norm_w, self.eps); ttnn.deallocate(yr_tile)
         if self.sharded_up:
             up_loc = tp4.local_linear(yr_norm, self.w_up, fid)

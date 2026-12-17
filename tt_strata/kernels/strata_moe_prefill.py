@@ -377,26 +377,41 @@ def moe_prefill_bfp4_ep(
     return sm.reduce_sum_mesh(y_loc, chips)
 
 
-def _gate_up_mckp_batch(x_rot_rm, P: dict, hdr, desc, *, max_buckets: int, exp_cpb: int = 3, swiglu_limit: float | None = None):
+def _gate_up_mckp_batch(
+    x_rot_rm,
+    P: dict,
+    hdr,
+    desc,
+    *,
+    max_buckets: int,
+    exp_cpb: int = 3,
+    swiglu_limit: float | None = None,
+    act_mode: str = "swiglu",
+):
     dev = x_rot_rm.device()
     H, I, banks, gu_ps = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["gu_ps"])
-    kt, pairs = H // TILE, I // TILE
+    kt = H // TILE
+    act_code = 1 if act_mode == "clamped_relu2" else 0
+    pairs = (I // TILE) // 2 if act_code == 1 else (I // TILE)
     nc = 6
-    np_cnt = kt // 64
-    assert kt % 64 == 0, f"MCKP batched gate_up expects KT % 64 == 0, got {kt}"
+    assert kt % 16 == 0, f"MCKP batched gate_up expects KT % 16 == 0, got {kt}"
+    np_cnt = ((kt // 2) + 31) // 32
     lim_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
+    two_inv_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", 2.0 / float(swiglu_limit)))[0]
+    exp_cpb = min(int(exp_cpb), max(1, 12 // max(gu_ps, 1)))
 
     h_bkt = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, max_buckets * TILE, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     cpb = gu_ps * exp_cpb
     work = sm._place_cores(dev, banks, cpb)
-    key = ("strata_bmgu_mckp", id(dev), H, I, banks, gu_ps, exp_cpb, max_buckets, lim_bits)
+    key = ("strata_bmgu_mckp", id(dev), H, I, banks, gu_ps, exp_cpb, max_buckets, lim_bits, act_code)
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
         x_row_bytes = kt * 64
-        scr_pages = (1024 + 16 * x_row_bytes + 4095) // 4096
+        scr_pages = (1024 + 12288 + 16 * x_row_bytes + 4095) // 4096
+        out_pages = 12 if act_code == 1 else 6
         cbs = [
             _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
             _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
@@ -407,15 +422,15 @@ def _gate_up_mckp_batch(x_rot_rm, P: dict, hdr, desc, *, max_buckets: int, exp_c
             _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
             _cb(cores, 11, ttnn.uint32, 4096, scr_pages),
             _cb(cores, 12, ttnn.uint32, 4096, 1),
-            _cb(cores, 16, ttnn.bfloat16, BF_TILE, 6),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, out_pages),
         ]
         ct_r = [kt, nc, exp_cpb, banks, pairs, gu_ps]
         for t in (x_rot_rm, P["gu_meta"], hdr, desc):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_w = [exp_cpb, banks, pairs, gu_ps]
+        ct_w = [exp_cpb, banks, pairs, gu_ps, act_code]
         for t in (h_bkt, hdr, desc):
             ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_c = [kt, lim_bits]
+        ct_c = [kt, lim_bits, two_inv_bits, act_code]
 
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, b, j in work:
@@ -463,7 +478,8 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
     dev = h_rot_bkt.device()
     H, I, banks, cpb = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["dn_cpb"])
     it, ht = I // TILE, H // TILE
-    assert it == 64, f"MCKP batched down_proj expects IT=64, got {it}"
+    assert it % 8 == 0, f"MCKP batched down_proj expects IT % 8 == 0, got {it}"
+    np_cnt = ((it // 2) + 31) // 32
     core_slices = P["core_slices"]
     bank_cols = P["bank_cols"]
     max_nc = max(s[2] for s in core_slices)
@@ -481,11 +497,11 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
             _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
             _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
             _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
-            _cb(cores, 6, ttnn.bfloat16, BF_TILE, max_nc),
+            _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * max_nc),
             _cb(cores, 7, ttnn.bfloat16, BF_TILE, 16),
             _cb(cores, 8, ttnn.float32, FP32_TILE, max_nc),
             _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
-            _cb(cores, 11, ttnn.uint32, 4096, 1),
+            _cb(cores, 11, ttnn.uint32, 4096, 3),
             _cb(cores, 12, ttnn.uint32, 4096, 1),
             _cb(cores, 16, ttnn.bfloat16, BF_TILE, max(2 * max_nc, 4)),
         ]
@@ -549,9 +565,11 @@ def moe_prefill_mckp_ep(
     h128=None,
     gu_exp_cpb: int = 3,
     swiglu_limit: float | None = None,
+    act_mode: str = "swiglu",
     reduce: bool = True,
+    precomputed: tuple | None = None,
 ):
-    """100% on-NPU batched expert-grouped mixed S2_K + S3_K Strata MoE prefill for GLM-5.3-Flash (T <= 512)!"""
+    """100% on-NPU batched expert-grouped mixed S2_K + S3_K Strata MoE prefill (SwiGLU & ClampedReLU^2, T <= 512)!"""
     dev = x_tile.device()
     H, I = int(P["H"]), int(P["I"])
     E_loc = int(P["E_loc"])
@@ -560,13 +578,23 @@ def moe_prefill_mckp_ep(
     if h128 is None:
         h128 = sm.fwht128_matrix(dev)
 
-    max_buckets = min(768, E_loc + (T * k) // TILE + 8)
-    max_buckets = min(768, ((max_buckets + 15) // 16) * 16)
+    if precomputed is not None:
+        hdr, desc, bw, x_rot_rm, max_buckets = precomputed
+        own_pre = False
+    else:
+        max_buckets = min(768, E_loc + (T * k) // TILE + 8)
+        max_buckets = min(768, ((max_buckets + 15) // 16) * 16)
+        hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
+        x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
+        own_pre = True
 
-    hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
-    x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
-    h_bkt = _gate_up_mckp_batch(x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit)
-    ttnn.deallocate(x_rot_rm)
+    h_bkt = _gate_up_mckp_batch(
+        x_rot_rm, P, hdr, desc,
+        max_buckets=max_buckets, exp_cpb=gu_exp_cpb,
+        swiglu_limit=swiglu_limit, act_mode=act_mode,
+    )
+    if own_pre:
+        ttnn.deallocate(x_rot_rm)
 
     h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I)
     ttnn.deallocate(h_bkt)
@@ -576,7 +604,9 @@ def moe_prefill_mckp_ep(
     ttnn.deallocate(h_rot_bkt)
 
     y_loc = _scatter_add_buckets(y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets)
-    ttnn.deallocate(y_bkt); ttnn.deallocate(hdr); ttnn.deallocate(desc); ttnn.deallocate(bw)
+    ttnn.deallocate(y_bkt)
+    if own_pre:
+        ttnn.deallocate(hdr); ttnn.deallocate(desc); ttnn.deallocate(bw)
 
     if not reduce or chips <= 1:
         return y_loc

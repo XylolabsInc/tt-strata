@@ -62,6 +62,38 @@ inline void read_dram_chunked(uint32_t bank, uint32_t src_off, uint32_t dst_l1, 
     }
 }
 
+inline void copy_words(uint32_t dst, uint32_t src, uint32_t nwords) {
+    volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+    volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+    for (uint32_t i = 0; i < nwords; ++i) d[i] = s[i];
+}
+
+inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t cols, uint32_t r_act) {
+    const uint32_t tile_bytes = r_act * 64u;
+    if (r_act <= 16u) {
+        const uint32_t strip_b = r_act * 32u;
+        const uint32_t strip_w = r_act * 8u;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint32_t s = src_l1 + c * tile_bytes;
+            const uint32_t d = dst_cb + c * BF_TILE;
+            copy_words(d, s, strip_w);
+            copy_words(d + 512u, s + strip_b, strip_w);
+        }
+    } else {
+        const uint32_t rem_r = r_act - 16u;
+        const uint32_t rem_b = rem_r * 32u;
+        const uint32_t rem_w = rem_r * 8u;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint32_t s = src_l1 + c * tile_bytes;
+            const uint32_t d = dst_cb + c * BF_TILE;
+            copy_words(d, s, 128u);
+            copy_words(d + 512u, s + 512u, 128u);
+            copy_words(d + 1024u, s + 1024u, rem_w);
+            copy_words(d + 1536u, s + 1024u + rem_b, rem_w);
+        }
+    }
+}
+
 template <uint32_t BANKS>
 inline uint32_t rank_of(uint32_t bank, uint32_t e) {
     return (bank + BANKS - (e % BANKS)) % BANKS;
@@ -87,12 +119,15 @@ void kernel_main() {
     constexpr auto hdr_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
     constexpr auto desc_args = TensorAccessorArgs<hdr_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t G_CNT = KT / 2u;            // 64
-    constexpr uint32_t NP = G_CNT / 32u;           // 2 (exact full passes for KT=128)
-    constexpr uint32_t N_FULL16 = KT / 16u;        // 8
-    constexpr uint32_t Q_P = PAIRS / BANKS;        // 8
-    constexpr uint32_t R_P = PAIRS % BANKS;        // 0
-    constexpr uint32_t X_ROW_BYTES = KT * 64u;     // 8192 B
+    constexpr uint32_t G_CNT = KT / 2u;
+    constexpr uint32_t NP = (G_CNT + 31u) / 32u;
+    constexpr uint32_t R_ACT_LAST = G_CNT - (NP - 1u) * 32u;
+    constexpr uint32_t N_FULL16 = KT / 16u;
+    constexpr uint32_t N_FULL32 = KT / 32u;
+    constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
+    constexpr uint32_t Q_P = PAIRS / BANKS;
+    constexpr uint32_t R_P = PAIRS % BANKS;
+    constexpr uint32_t X_ROW_BYTES = KT * 64u;
 
     uint32_t a = 0;
     const uint32_t x_addr = get_arg_val<uint32_t>(a++);
@@ -111,14 +146,16 @@ void kernel_main() {
     const auto desc_acc = TensorAccessor(desc_args, desc_addr, 128u);
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
 
-    // Scratch: [0..128) hdr, [128..256) desc, [256..320) gm, [1024 .. 1024 + 16*X_ROW_BYTES) 16-row X gather staging (132 KiB!)
-    constexpr uint32_t SCR_PAGES = (1024u + 16u * X_ROW_BYTES + 4095u) / 4096u;
+    // Scratch: [0..128) hdr, [128..256) desc, [256..320) gm, [1024..13312) scale_stg, [13312..) 16-row X staging
+    constexpr uint32_t SCALE_STG_BYTES = 12288u;
+    constexpr uint32_t SCR_PAGES = (1024u + SCALE_STG_BYTES + 16u * X_ROW_BYTES + 4095u) / 4096u;
     cb_reserve_back(cb_scr, SCR_PAGES);
     const uint32_t scr_base = get_write_ptr(cb_scr);
     const uint32_t hdr_l1 = scr_base;
     const uint32_t desc_l1 = scr_base + 128u;
     const uint32_t gm_l1 = scr_base + 256u;
-    const uint32_t xbuf_l1 = scr_base + 1024u;
+    const uint32_t scale_stg_l1 = scr_base + 1024u;
+    const uint32_t xbuf_l1 = scr_base + 1024u + SCALE_STG_BYTES;
 
     noc_async_read(hdr_acc.get_noc_addr(0), hdr_l1, 128u);
     noc_async_read_barrier();
@@ -201,12 +238,24 @@ void kernel_main() {
             const uint32_t cols = 2u * pc;
             const uint32_t col_off = 2u * (ps_p0 + lp);
 
-            // Load all NP=2 passes of scales for these cols into cb_s (NP * NC tiles)
+            // Load all NP passes of scales for these cols into cb_s (NP * NC tiles), unpacking compact Fix-A tail pass
             cb_reserve_back(cb_s, NP * NC);
             const uint32_t sp_base = get_write_ptr(cb_s);
             for (uint32_t pass = 0; pass < NP; ++pass) {
-                const uint32_t src = sbase + (pass * bcols + col_off) * BF_TILE;
-                smoe_m::read_dram_chunked(bank, src, sp_base + pass * NC * BF_TILE, cols * BF_TILE, vc);
+                const uint32_t pass_off = pass * bcols * BF_TILE;
+                const uint32_t dst_pass = sp_base + pass * NC * BF_TILE;
+                if (pass + 1u == NP && R_ACT_LAST < 32u) {
+                    const uint32_t rb = R_ACT_LAST * 64u;
+                    smoe_m::zero_l1(z, dst_pass, cols * BF_TILE);
+                    smoe_m::read_dram_chunked(bank, sbase + pass_off + col_off * rb, scale_stg_l1, cols * rb, vc);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                    smoe_m::unpack_compact_scales(scale_stg_l1, dst_pass, cols, R_ACT_LAST);
+                    asm volatile("fence" ::: "memory");
+                } else {
+                    const uint32_t src = sbase + pass_off + col_off * BF_TILE;
+                    smoe_m::read_dram_chunked(bank, src, dst_pass, cols * BF_TILE, vc);
+                }
             }
             noc_async_read_barrier();
             cb_push_back(cb_s, NP * NC);
@@ -223,15 +272,24 @@ void kernel_main() {
                     }
                 }
             } else {
-                // CODEC_S3K: 4 full 32-blocks (h = 0..3)
+                const uint32_t h_half_base = hbase + N_FULL32 * bcols * U32_TILE;
                 for (uint32_t c = 0; c < cols; ++c) {
                     const uint32_t gc = col_off + c;
-                    for (uint32_t h = 0; h < N_FULL16 / 2u; ++h) {
+                    for (uint32_t h = 0; h < N_FULL32; ++h) {
                         cb_reserve_back(cb_code, 3);
                         const uint32_t dst = get_write_ptr(cb_code);
                         noc_async_read(get_noc_addr_from_bank_id<true>(bank, hbase + (h * bcols + gc) * U32_TILE), dst, U32_TILE, noc_index, vc);
                         noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h) * bcols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
                         noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h + 1u) * bcols + gc) * U32_TILE), dst + 2u * U32_TILE, U32_TILE, noc_index, vc);
+                        noc_async_read_barrier();
+                        cb_push_back(cb_code, 3);
+                    }
+                    if constexpr (HAS_HALF16) {
+                        const uint32_t q_odd = 2u * N_FULL32;
+                        cb_reserve_back(cb_code, 3);
+                        const uint32_t dst = get_write_ptr(cb_code);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, h_half_base + (gc >> 1) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + (q_odd * bcols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
                         noc_async_read_barrier();
                         cb_push_back(cb_code, 3);
                     }
@@ -251,13 +309,14 @@ void kernel_main() {
     constexpr uint32_t BANKS = get_compile_time_arg_val(1);
     constexpr uint32_t PAIRS = get_compile_time_arg_val(2);
     constexpr uint32_t GU_PS = get_compile_time_arg_val(3);
-    constexpr auto h_args = TensorAccessorArgs<4>();
+    constexpr uint32_t ACT_MODE = get_compile_time_arg_val(4);  // 0=SwiGLU, 1=ClampedReLU2Pair
+    constexpr auto h_args = TensorAccessorArgs<5>();
     constexpr auto hdr_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto desc_args = TensorAccessorArgs<hdr_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t Q_P = PAIRS / BANKS;
     constexpr uint32_t R_P = PAIRS % BANKS;
-    constexpr uint32_t OUT_STEP = 3u;
+    constexpr uint32_t OUT_STEP = (ACT_MODE == 0u) ? 3u : 6u;
 
     uint32_t a = 0;
     const uint32_t h_addr = get_arg_val<uint32_t>(a++);
@@ -299,8 +358,16 @@ void kernel_main() {
             const uint32_t pc = (lp + 3u <= ps_pc) ? 3u : (ps_pc - lp);
             cb_wait_front(cb_out, OUT_STEP);
             const uint32_t rd = get_read_ptr(cb_out);
-            for (uint32_t p = 0; p < pc; ++p) {
-                noc_async_write_page(b * PAIRS + bp0_bank + ps_p0 + lp + p, h_acc, rd + p * BF_TILE);
+            if constexpr (ACT_MODE == 0u) {
+                for (uint32_t p = 0; p < pc; ++p) {
+                    noc_async_write_page(b * PAIRS + bp0_bank + ps_p0 + lp + p, h_acc, rd + p * BF_TILE);
+                }
+            } else {
+                const uint32_t cols = 2u * pc;
+                const uint32_t col_base = b * (2u * PAIRS) + 2u * (bp0_bank + ps_p0 + lp);
+                for (uint32_t c = 0; c < cols; ++c) {
+                    noc_async_write_page(col_base + c, h_acc, rd + c * BF_TILE);
+                }
             }
             noc_async_write_barrier();
             cb_pop_front(cb_out, OUT_STEP);
@@ -356,6 +423,28 @@ inline void smoe_m_mul_pairs_face(uint32_t hp) {
         sfpi::dst_reg[0] = sfpi::dst_reg[0] * sfpi::dst_reg[1 * T];
         if (hp >= 2u) sfpi::dst_reg[1 * T] = sfpi::dst_reg[2 * T] * sfpi::dst_reg[3 * T];
         if (hp >= 3u) sfpi::dst_reg[2 * T] = sfpi::dst_reg[4 * T] * sfpi::dst_reg[5 * T];
+        sfpi::dst_reg++;
+    }
+}
+
+template <int ITER, uint32_t LIM_BITS, uint32_t TWO_INV_LIM_BITS>
+inline void smoe_m_clamped_relu2_tile() {
+    const sfpi::vFloat lim = sfpi::as<sfpi::vFloat>(sfpi::vInt(LIM_BITS));
+    const sfpi::vFloat two_inv_lim = sfpi::as<sfpi::vFloat>(sfpi::vInt(TWO_INV_LIM_BITS));
+#pragma GCC unroll 4
+    for (int d = 0; d < ITER; ++d) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        if constexpr (LIM_BITS != 0u) {
+            sfpi::vFloat s = _sfpu_sigmoid_<true>(x * two_inv_lim);
+            sfpi::vFloat y = lim * (2.0f * s - 1.0f);
+            v_if(x <= 0.0f) { y = 0.0f; }
+            v_endif;
+            sfpi::dst_reg[0] = y * y;
+        } else {
+            v_if(x < 0.0f) { x = 0.0f; }
+            v_endif;
+            sfpi::dst_reg[0] = x * x;
+        }
         sfpi::dst_reg++;
     }
 }
@@ -418,6 +507,13 @@ ALWI void clamp_gu_full([[maybe_unused]] uint32_t hp) {
 
 ALWI void mul_pairs_full([[maybe_unused]] uint32_t hp) {
     MATH((SMOE_M_UPARAMS_RC((ckernel::sfpu::smoe_m_mul_pairs_face<8>), 0, hp)));
+}
+
+template <uint32_t LIM_BITS, uint32_t TWO_INV_LIM_BITS>
+ALWI void clamped_relu2_full([[maybe_unused]] uint32_t cols) {
+    for (uint32_t j = 0; j < cols; ++j) {
+        MATH((SMOE_M_UPARAMS_RC((ckernel::sfpu::smoe_m_clamped_relu2_tile<8, LIM_BITS, TWO_INV_LIM_BITS>), j)));
+    }
 }
 
 ALWI void unpack_s2k_to_wu() {
@@ -507,12 +603,16 @@ ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
 }  // namespace smoe_mc
 
 void kernel_main() {
-    constexpr uint32_t KT = get_compile_time_arg_val(0);       // 128
+    constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(1);
+    constexpr uint32_t TWO_INV_LIM_BITS = get_compile_time_arg_val(2);
+    constexpr uint32_t ACT_MODE = get_compile_time_arg_val(3);  // 0=SwiGLU, 1=ClampedReLU2Pair
     constexpr uint32_t NC_FIXED = 6u;
-    constexpr uint32_t OUT_STEP = 3u;
-    constexpr uint32_t NP = KT / 64u;        // 2
-    constexpr uint32_t N_FULL16 = KT / 16u;  // 8
+    constexpr uint32_t OUT_STEP = (ACT_MODE == 0u) ? 3u : 6u;
+    constexpr uint32_t NP = ((KT / 2u) + 31u) / 32u;
+    constexpr uint32_t N_FULL16 = KT / 16u;
+    constexpr uint32_t N_FULL32 = KT / 32u;
+    constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
 
     sm_ops::mm_init(cb_x, cb_wdeq, cb_acc, 1, 1, KT);
     silu_tile_init();
@@ -546,13 +646,21 @@ void kernel_main() {
                 }
             } else {
                 for (uint32_t c = 0; c < cols; ++c) {
-                    for (uint32_t h = 0; h < N_FULL16 / 2u; ++h) {
+                    for (uint32_t h = 0; h < N_FULL32; ++h) {
                         cb_wait_front(cb_code, 3);
                         smoe_mc::unpack_s3k_to_wu<0>(1);
                         smoe_mc::scale_and_mm_16<KT, NC_FIXED>(2u * h, c, h > 0u);
                         smoe_mc::unpack_s3k_to_wu<16>(2);
                         sm_ops::pop(cb_code, 3);
                         smoe_mc::scale_and_mm_16<KT, NC_FIXED>(2u * h + 1u, c, true);
+                    }
+                    if constexpr (HAS_HALF16) {
+                        const uint32_t q_odd = 2u * N_FULL32;
+                        cb_wait_front(cb_code, 3);
+                        if ((c & 1u) == 0u) smoe_mc::unpack_s3k_to_wu<0>(1);
+                        else smoe_mc::unpack_s3k_to_wu<16>(1);
+                        sm_ops::pop(cb_code, 3);
+                        smoe_mc::scale_and_mm_16<KT, NC_FIXED>(q_odd, c, N_FULL32 > 0u);
                     }
                 }
             }
@@ -568,13 +676,21 @@ void kernel_main() {
             cb_reserve_back(cb_out, OUT_STEP);
             tile_regs_acquire();
             for (uint32_t c = 0; c < cols; ++c) copy_tile(cb_acc, c, c);
-            smoe_mc::clamp_gu_full<SWIGLU_LIMIT_BITS>(pc);
-            silu_tile_init();
-            for (uint32_t p = 0; p < pc; ++p) silu_tile(2u * p);
-            smoe_mc::mul_pairs_full(pc);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t p = 0; p < pc; ++p) pack_tile(p, cb_out);
+            if constexpr (ACT_MODE == 0u) {
+                smoe_mc::clamp_gu_full<SWIGLU_LIMIT_BITS>(pc);
+                silu_tile_init();
+                for (uint32_t p = 0; p < pc; ++p) silu_tile(2u * p);
+                smoe_mc::mul_pairs_full(pc);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t p = 0; p < pc; ++p) pack_tile(p, cb_out);
+            } else {
+                silu_tile_init();
+                smoe_mc::clamped_relu2_full<SWIGLU_LIMIT_BITS, TWO_INV_LIM_BITS>(cols);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t c = 0; c < cols; ++c) pack_tile(c, cb_out);
+            }
             tile_regs_release();
             cb_push_back(cb_out, OUT_STEP);
             sm_ops::pop(cb_acc, NC_FIXED);
