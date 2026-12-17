@@ -837,20 +837,26 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
     prompt_base = tok.encode_chat("Write a clear, concise summary of how hybrid linear and sparse attention models work in 2026.")
     p512 = (prompt_base * ((512 // len(prompt_base)) + 2))[:512]
     host.reset_states()
-    ps_pp = PowerSampler()
+    # Warmup 1 short prefill (32 tokens) so JIT kernels compile before measuring pp512!
+    host.prefill(p512[:32])
+    ttnn.synchronize_device(host.device)
+    host.reset_states()
+    ps_pp = PowerSampler(4.0)
     ps_pp.start()
     t0 = time.perf_counter()
     nxt, _ = host.prefill(p512)
     ttnn.synchronize_device(host.device)
-    t_pp512 = time.perf_counter() - t0
-    w_pp512 = ps_pp.stop()
+    t1 = time.perf_counter()
+    t_pp512 = t1 - t0
+    pwr_pp512 = ps_pp.stop_and_summarize(t0, t1, 512)
+    w_pp512 = pwr_pp512["total_w"]
 
     # Warmup 3 steps (includes trace capture), then measure 128 decode steps at d0
     pos = 512
     for _ in range(3):
         nxt, _ = host.step(nxt, pos)
         pos += 1
-    ps_d0 = PowerSampler()
+    ps_d0 = PowerSampler(4.0)
     ps_d0.start()
     t0 = time.perf_counter()
     step_d0 = []
@@ -859,19 +865,21 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
         nxt, _ = host.step(nxt, pos)
         step_d0.append(time.perf_counter() - ts)
         pos += 1
-    t_d0 = time.perf_counter() - t0
-    w_d0 = ps_d0.stop()
+    t1 = time.perf_counter()
+    t_d0 = t1 - t0
+    pwr_d0 = ps_d0.stop_and_summarize(t0, t1, 128)
+    w_d0 = pwr_d0["total_w"]
     d0_sust = 128.0 / t_d0
     d0_med = 1.0 / statistics.median(step_d0)
 
     # 2) tg128 d4096 (exercises EXACT Lightning Indexer topk=2048 sparse path!)
-    # Populate KV/indexer caches up to pos=4096 via synthetic advance then measure 128 traced sparse steps at pos=4096..4223
+    # Populate KV/indexer caches up to pos=4096 via synthetic advance then measure 120 traced sparse steps at pos=4096..4215
     host.release_traces()
     pos4k = 4096
     for _ in range(3):
         nxt, _ = host.step(nxt, pos4k)
         pos4k += 1
-    ps_d4k = PowerSampler()
+    ps_d4k = PowerSampler(4.0)
     ps_d4k.start()
     t0 = time.perf_counter()
     step_d4k = []
@@ -880,8 +888,10 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
         nxt, _ = host.step(nxt, pos4k)
         step_d4k.append(time.perf_counter() - ts)
         pos4k += 1
-    t_d4k = time.perf_counter() - t0
-    w_d4k = ps_d4k.stop()
+    t1 = time.perf_counter()
+    t_d4k = t1 - t0
+    pwr_d4k = ps_d4k.stop_and_summarize(t0, t1, 120)
+    w_d4k = pwr_d4k["total_w"]
     d4k_sust = 120.0 / t_d4k
     d4k_med = 1.0 / statistics.median(step_d4k)
 
@@ -902,14 +912,17 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
         "pp512_s": round(t_pp512, 4),
         "pp512_tps": round(512.0 / t_pp512, 2),
         "pp512_w": round(w_pp512, 1) if w_pp512 else None,
+        "pp512_power": pwr_pp512,
         "d0_sust_tps": round(d0_sust, 2),
         "d0_med_tps": round(d0_med, 2),
         "d0_w": round(w_d0, 1) if w_d0 else None,
         "d0_j_per_tok": round(w_d0 / d0_sust, 2) if w_d0 else None,
+        "d0_power": pwr_d0,
         "d4096_sust_tps": round(d4k_sust, 2),
         "d4096_med_tps": round(d4k_med, 2),
         "d4096_w": round(w_d4k, 1) if w_d4k else None,
         "d4096_j_per_tok": round(w_d4k / d4k_sust, 2) if w_d4k else None,
+        "d4096_power": pwr_d4k,
         "sanity": sanity,
     }
     print(json.dumps(res, indent=2, ensure_ascii=False), flush=True)
@@ -1113,6 +1126,7 @@ def main() -> None:
 
     os.environ.setdefault("TENSIX_DECODE_PROGRAM", "fast")
     os.environ.setdefault("STRATA_FABRIC", "FABRIC_1D_RING")
+    os.environ.setdefault("STRATA_FABRIC_PKT", "8192")
     os.environ.setdefault("STRATA_FAST_LINEAR", "1")
     os.environ.setdefault("STRATA_FAST_RMSNORM", "1")
     os.environ.setdefault("STRATA_CCL_MODE", "ag_r4")
