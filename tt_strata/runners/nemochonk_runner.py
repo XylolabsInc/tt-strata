@@ -485,6 +485,13 @@ class NemoChonkHost:
             self.dsa_fmt = "bfp8"
             self.dense_fmt = "bfp8"
             self.latent_fmt = "bfp8"
+        elif trunk_profile == "gdp_bfp8":
+            # ~4.20 GiB/chip trunk (ALL GDP, DSA, dense FFNs, latent projs, lm_head in BFP8; shared experts BFP4)
+            self.gdp_default_fmt = "bfp8"
+            self.shared_default_fmt = "bfp4"
+            self.dsa_fmt = "bfp8"
+            self.dense_fmt = "bfp8"
+            self.latent_fmt = "bfp8"
         elif trunk_profile == "bf16":
             self.gdp_default_fmt = "bf16"
             self.shared_default_fmt = "bf16"
@@ -1105,7 +1112,7 @@ def main() -> None:
     ap.add_argument("--store", type=Path, required=True, help="Packed Strata/Lossless store directory")
     ap.add_argument("--chips", type=int, default=4, choices=(1, 2, 4))
     ap.add_argument("--max-seq", type=int, default=4224)
-    ap.add_argument("--trunk-profile", type=str, default="balanced", choices=("balanced", "bf16", "bfp8", "bfp4"))
+    ap.add_argument("--trunk-profile", type=str, default="balanced", choices=("balanced", "gdp_bfp8", "bf16", "bfp8", "bfp4"))
     ap.add_argument("--moe-mode", type=str, default="auto", choices=("auto", "strata", "nano_bfp8"))
     ap.add_argument("--lm-head-fmt", type=str, default="bfp8", choices=("bfp8", "bf16"))
     ap.add_argument("--bfp8-gdp-blocks", type=str, default="", help="Comma-separated block indices to keep GDP in BFP8")
