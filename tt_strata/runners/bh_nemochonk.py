@@ -1391,25 +1391,42 @@ class BlackholeFlashStrataMoE:
         import ttnn
         from tensix_runner import ops
         from tt_strata.kernels import strata_moe as sm
+        from tt_strata.kernels import strata_moe_prefill as smp
         from . import bh_tp4_ops as tp4
 
         fid = ops.fidelity_for(self.latent_fmt)
         t_pad = int(ffn_in.shape[-2])
-        # Batch shared expert + routed_down + router across all T tokens; run routed experts per row
+        # Batch shared expert + routed_down + router + FWHT-128 across all T tokens,
+        # accumulate local EP partials per row, then run ONE single mesh all-reduce!
         shared_out = self.shared_mlp(ffn_in, rows=t_pad, reduce=True, out_mc=ttnn.DRAM_MEMORY_CONFIG)
         z_all = tp4.local_linear(shortcut, self.w_down, fid)
         ids_rm, w_rm = self.router.route_batch(shortcut, real_n)
-        z_rm = ttnn.to_layout(z_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(z_all)
+        z_rot_rm = smp._fwht128_batched_tile(z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim)
+        ttnn.deallocate(z_all)
+        z_rows = int(z_rot_rm.shape[-2])
+        ids_rows = int(ids_rm.shape[-2])
 
         yr_rows_rm = []
         for r in range(real_n):
-            zr = ttnn.to_layout(ttnn.slice(z_rm, [0, 0, r, 0], [1, 1, r + 1, self.latent_dim]), ttnn.TILE_LAYOUT)
-            ir_d = ttnn.slice(ids_rm, [0, 0, r, 0], [1, 1, r + 1, 32])
-            wr_d = ttnn.slice(w_rm, [0, 0, r, 0], [1, 1, r + 1, 32])
-            ir_l1 = ttnn.to_memory_config(ir_d, ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(ir_d)
-            wr_l1 = ttnn.to_memory_config(wr_d, ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(wr_d)
-            zr_l1 = ttnn.to_memory_config(zr, ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(zr)
-            z_rot = sm.fwht128(zr_l1, self.h128, memory_config=ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(zr_l1)
+            if r == 0 and z_rows == 1:
+                zr_rm = z_rot_rm
+            else:
+                zr_rm = ttnn.slice(z_rot_rm, [0, 0, r, 0], [1, 1, r + 1, self.latent_dim])
+            zr_t = ttnn.to_layout(zr_rm, ttnn.TILE_LAYOUT)
+            if zr_rm is not z_rot_rm:
+                ttnn.deallocate(zr_rm)
+            z_rot = ttnn.to_memory_config(zr_t, ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(zr_t)
+
+            if r == 0 and ids_rows == 1:
+                ir_d, wr_d = ids_rm, w_rm
+            else:
+                ir_d = ttnn.slice(ids_rm, [0, 0, r, 0], [1, 1, r + 1, 32])
+                wr_d = ttnn.slice(w_rm, [0, 0, r, 0], [1, 1, r + 1, 32])
+            ir_l1 = ttnn.to_memory_config(ir_d, ttnn.L1_MEMORY_CONFIG)
+            wr_l1 = ttnn.to_memory_config(wr_d, ttnn.L1_MEMORY_CONFIG)
+            if ir_d is not ids_rm:
+                ttnn.deallocate(ir_d); ttnn.deallocate(wr_d)
+
             yr_loc = None
             for P in self.p_slices:
                 y_s = sm.moe_layer_ep(
@@ -1424,16 +1441,16 @@ class BlackholeFlashStrataMoE:
                     nxt = ttnn.add(yr_loc, y_s, memory_config=ttnn.L1_MEMORY_CONFIG)
                     ttnn.deallocate(yr_loc); ttnn.deallocate(y_s); yr_loc = nxt
             ttnn.deallocate(z_rot); ttnn.deallocate(ir_l1); ttnn.deallocate(wr_l1)
-            yr_row = sm.reduce_sum_mesh(yr_loc, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else yr_loc
-            yr_rows_rm.append(ttnn.to_layout(yr_row, ttnn.ROW_MAJOR_LAYOUT))
-            ttnn.deallocate(yr_row)
-        ttnn.deallocate(z_rm); ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
+            yr_rows_rm.append(ttnn.to_layout(yr_loc, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+            ttnn.deallocate(yr_loc)
+        ttnn.deallocate(z_rot_rm); ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
 
         yr_cat = _concat_chunked(yr_rows_rm, dim=2, chunk=16)
         if real_n < t_pad:
             yr_pad = ttnn.pad(yr_cat, [(0, 0), (0, 0), (0, t_pad - real_n), (0, 0)], 0.0)
             ttnn.deallocate(yr_cat); yr_cat = yr_pad
-        yr_tile = ttnn.to_layout(yr_cat, ttnn.TILE_LAYOUT); ttnn.deallocate(yr_cat)
+        yr_loc_tile = ttnn.to_layout(yr_cat, ttnn.TILE_LAYOUT); ttnn.deallocate(yr_cat)
+        yr_tile = sm.reduce_sum_mesh(yr_loc_tile, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else yr_loc_tile
         yr_norm = tp4.fast_rms_norm(yr_tile, self.routed_norm_w, self.eps); ttnn.deallocate(yr_tile)
         if self.sharded_up:
             up_loc = tp4.local_linear(yr_norm, self.w_up, fid)
