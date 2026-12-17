@@ -97,6 +97,16 @@ def test_glm53_packer_repo_and_model_name_resolution(tmp_path, capsys):
     assert glm53_runner._resolve_model_name(store) == "perplexity-ai/hydra-1-flash"
     assert glm53_runner._resolve_model_name(store, "custom/model") == "custom/model"
 
+    # EP4 rank balance: every layer quota is divisible by 4 and balanced across e % 4 ranks
+    for s3_frac in (0.30, 0.50, 0.60, 0.62, 0.65):
+        for lid in range(pack_glm53_mckp.FIRST_MOE_LAYER, pack_glm53_mckp.N_LAYERS):
+            q = pack_glm53_mckp.layer_s3_quota(lid, s3_frac)
+            assert q % 4 == 0 and 0 <= q <= pack_glm53_mckp.E_MOE
+    norms = {e: float((e * 37) % 288) for e in range(pack_glm53_mckp.E_MOE)}
+    s3 = pack_glm53_mckp.select_ep4_s3_experts(norms, 196)
+    assert len(s3) == 196
+    assert [sum(1 for e in s3 if e % 4 == r) for r in range(4)] == [49, 49, 49, 49]
+
 
 def test_repo_python_ast_and_hygiene():
     for py in sorted((ROOT / "tt_strata").rglob("*.py")):

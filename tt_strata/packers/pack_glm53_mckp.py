@@ -80,9 +80,19 @@ def layer_s3_quota(layer_id: int, global_s3_frac: float) -> int:
             ws.append(0.75)
     mean_w = sum(ws) / len(ws)
     frac = min(1.0, max(0.0, global_s3_frac * (ws[layer_id - FIRST_MOE_LAYER] / mean_w)))
-    # Keep even count so EP2 (even/odd experts across chips 0,1) stays balanced!
-    q = int(round(frac * E_MOE / 2.0)) * 2
+    # Keep multiple of 4 so EP4 (e % 4) and EP2 (e % 2) stay identically balanced per chip.
+    q = int(round(frac * E_MOE / 4.0)) * 4
     return min(E_MOE, max(0, q))
+
+
+def select_ep4_s3_experts(norms: dict[int, float], quota: int) -> set[int]:
+    """Pick top Frobenius-norm experts balanced identically across all 4 EP4 ranks (e % 4)."""
+    per_rank = quota // 4
+    s3_set: set[int] = set()
+    for r in range(4):
+        ranked = sorted((e for e in norms if e % 4 == r), key=lambda e: norms[e], reverse=True)
+        s3_set.update(ranked[:per_rank])
+    return s3_set
 
 
 def pack_expert_codes_bytes(w_gu: torch.Tensor, w_dn: torch.Tensor, codec: int) -> tuple[bytes, bytes, bytes, bytes]:
@@ -151,10 +161,8 @@ def unpack_expert_codes_bytes(
 def save_layer_mckp_pack(out_dir: Path, layer_id: int, experts_raw: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]], global_s3_frac: float, pool: ThreadPoolExecutor):
     """Assign S3_K vs S2_K across 288 experts by Frobenius norm salience & write layer_XX.mckp.bin + .json."""
     quota = layer_s3_quota(layer_id, global_s3_frac)
-    # Balance even vs odd experts (EP2) cleanly!
-    even_e = sorted([e for e in range(E_MOE) if e % 2 == 0], key=lambda e: float(experts_raw[e][2].float().norm()), reverse=True)
-    odd_e = sorted([e for e in range(E_MOE) if e % 2 == 1], key=lambda e: float(experts_raw[e][2].float().norm()), reverse=True)
-    s3_set = set(even_e[: quota // 2]) | set(odd_e[: quota // 2])
+    norms = {e: float(experts_raw[e][2].float().norm()) for e in range(E_MOE)}
+    s3_set = select_ep4_s3_experts(norms, quota)
     sf = _sf()
     codecs = [sf.CODEC_S3K if e in s3_set else sf.CODEC_S2K for e in range(E_MOE)]
 
@@ -219,7 +227,8 @@ def main(argv: list[str] | None = None):
     ap.add_argument("--wait-local", action="store_true", help="Wait for each shard to appear in --local-dir during concurrent downloads")
     ap.add_argument("--out-store", default=_paths.default_store_dir("glm53_store"))
     ap.add_argument("--dl-tmp", default=_paths.default_cache_dir("glm53_dl_tmp"))
-    ap.add_argument("--s3-frac", type=float, default=0.30, help="Global S3_K fraction (0.30=MCKP_2.55 -> 25.8 GiB/chip; 0.50 -> 27.8 GiB/chip)")
+    ap.add_argument("--s3-frac", type=float, default=0.30, help="Global S3_K fraction (0.30=MCKP_2.55 -> 27.8 GiB/chip; 0.62=MCKP_2.87 -> 30.7 GiB/chip)")
+    ap.add_argument("--experts-only", action="store_true", help="Skip dense layer extraction when dense/ is already packed")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -272,6 +281,7 @@ def main(argv: list[str] | None = None):
     state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
     state["repo"] = args.repo
     state["revision"] = args.revision
+    state["s3_frac"] = args.s3_frac
     done_shards = set(state["done_shards"])
 
     # Group text keys by shard & count expected dense keys per layer (skip MTP layer >= N_LAYERS)
@@ -353,6 +363,8 @@ def main(argv: list[str] | None = None):
                     if me:
                         lay, eid, proj, kind = int(me.group(1)), int(me.group(2)), me.group(3), me.group(4)
                         pending_exp[lay][eid][f"{proj}.{kind}"] = t
+                        continue
+                    if args.experts_only:
                         continue
                     # Non-expert dense/global FP8 or BF16/F32
                     if k.endswith(".weight_scale_inv"):

@@ -490,7 +490,8 @@ class Glm53StageHost:
             mean_h = ttnn.multiply(summed, 1.0 / self.hc_mult); ttnn.deallocate(summed)
             normed = ops.rms_norm(ops.rows(mean_h, 1), self.final_norm, self.eps); ttnn.deallocate(mean_h)
             from . import bh_tp4_ops as tp4
-            logits = tp4.lm_head_linear(normed, self.lm_head, self.chips, "hifi2"); ttnn.deallocate(normed)
+            head_fid = os.environ.get("STRATA_LM_HEAD_FID", "hifi2")
+            logits = tp4.lm_head_linear(normed, self.lm_head, self.chips, head_fid); ttnn.deallocate(normed)
             if return_logits:
                 dumps["logits"] = ttnn.to_torch(logits).reshape(-1)[: self.vocab].float().contiguous()
             rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(logits)
@@ -523,14 +524,15 @@ class Glm53StageHost:
             mean_h = ttnn.multiply(summed, 1.0 / self.hc_mult); ttnn.deallocate(summed)
             from . import bh_tp4_ops as tp4
             normed = tp4.fast_rms_norm(ops.rows(mean_h, 1), self.final_norm, self.eps); ttnn.deallocate(mean_h)
+            head_fid = os.environ.get("STRATA_LM_HEAD_FID", "hifi2")
             if (not ret_logits) and os.environ.get("STRATA_FAST_HEAD", "0") == "1" and self.chips > 1:
-                top_m16, v_loc = tp4.lm_head_fast_top1(normed, self.lm_head, self.chips, "hifi2")
+                top_m16, v_loc = tp4.lm_head_fast_top1(normed, self.lm_head, self.chips, head_fid)
                 if top_m16 is not None:
                     ttnn.deallocate(normed)
                     self._fast_head_vloc = v_loc
                     return top_m16
             self._fast_head_vloc = 0
-            logits = tp4.lm_head_linear(normed, self.lm_head, self.chips, "hifi2"); ttnn.deallocate(normed)
+            logits = tp4.lm_head_linear(normed, self.lm_head, self.chips, head_fid); ttnn.deallocate(normed)
             if ret_logits and dumps_out is not None:
                 dumps_out["logits"] = ttnn.to_torch(logits).reshape(-1)[: self.vocab].float().contiguous()
             rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(logits)
