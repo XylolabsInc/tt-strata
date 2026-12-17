@@ -584,7 +584,11 @@ class BlackholeGDP:
 
         # Vectorized causal depthwise conv1d over all real_n rows (4 ops, updates conv_ring in place!)
         qkv_rm_all = ttnn.to_layout(qkv_raw, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qkv_raw)
-        qkv_rm = ttnn.slice(qkv_rm_all, [0, 0, 0, 0], [1, 1, real_n, self.c_conv]); ttnn.deallocate(qkv_rm_all)
+        if real_n < t_pad:
+            qkv_rm = ttnn.slice(qkv_rm_all, [0, 0, 0, 0], [1, 1, real_n, self.c_conv])
+            ttnn.deallocate(qkv_rm_all)
+        else:
+            qkv_rm = qkv_rm_all
         ring_rms = [ttnn.to_layout(self.conv_ring[j], ttnn.ROW_MAJOR_LAYOUT) for j in range(self.conv_k - 1)]
         buf = ttnn.concat(ring_rms + [qkv_rm], dim=2)
         for rr in ring_rms:
@@ -1370,19 +1374,43 @@ class BlackholeNanoLosslessMoE:
         # Process in 32-row tile chunks for moe_relu2.up_relu2_rows + moe8.down_rows
         z_rm = ttnn.to_layout(z_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(z_all)
         yr_chunks = []
+        z_rows = int(z_rm.shape[-2])
+        ids_rows = int(ids_loc_rm.shape[-2])
         for r0 in range(0, real_n, TILE):
             rc = min(TILE, real_n - r0)
-            zc_rm = ttnn.slice(z_rm, [0, 0, r0, 0], [1, 1, r0 + rc, self.latent_dim])
-            ic_rm = ttnn.slice(ids_loc_rm, [0, 0, r0, 0], [1, 1, r0 + rc, 32])
-            wc_rm = ttnn.slice(w_rm, [0, 0, r0, 0], [1, 1, r0 + rc, 32])
+            if r0 == 0 and rc == z_rows:
+                zc_rm = z_rm
+            else:
+                zc_rm = ttnn.slice(z_rm, [0, 0, r0, 0], [1, 1, r0 + rc, self.latent_dim])
+            if r0 == 0 and rc == ids_rows:
+                ic_rm = ids_loc_rm
+                wc_rm = w_rm
+            else:
+                ic_rm = ttnn.slice(ids_loc_rm, [0, 0, r0, 0], [1, 1, r0 + rc, 32])
+                wc_rm = ttnn.slice(w_rm, [0, 0, r0, 0], [1, 1, r0 + rc, 32])
             if rc < TILE:
                 pad_r = TILE - rc
-                z2 = ttnn.pad(zc_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0.0); ttnn.deallocate(zc_rm); zc_rm = z2
-                i2 = ttnn.pad(ic_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0xFFFF); ttnn.deallocate(ic_rm); ic_rm = i2
-                w2 = ttnn.pad(wc_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0.0); ttnn.deallocate(wc_rm); wc_rm = w2
-            zc_t = ttnn.to_layout(zc_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(zc_rm)
-            ic_t = ttnn.to_layout(ic_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(ic_rm)
-            wc_t = ttnn.to_layout(wc_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(wc_rm)
+                z2 = ttnn.pad(zc_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0.0)
+                if zc_rm is not z_rm:
+                    ttnn.deallocate(zc_rm)
+                zc_rm = z2
+                i2 = ttnn.pad(ic_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0xFFFF)
+                if ic_rm is not ids_loc_rm:
+                    ttnn.deallocate(ic_rm)
+                ic_rm = i2
+                w2 = ttnn.pad(wc_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0.0)
+                if wc_rm is not w_rm:
+                    ttnn.deallocate(wc_rm)
+                wc_rm = w2
+            zc_t = ttnn.to_layout(zc_rm, ttnn.TILE_LAYOUT)
+            if zc_rm is not z_rm:
+                ttnn.deallocate(zc_rm)
+            ic_t = ttnn.to_layout(ic_rm, ttnn.TILE_LAYOUT)
+            if ic_rm is not ids_loc_rm:
+                ttnn.deallocate(ic_rm)
+            wc_t = ttnn.to_layout(wc_rm, ttnn.TILE_LAYOUT)
+            if wc_rm is not w_rm:
+                ttnn.deallocate(wc_rm)
             hc = moe_relu2.up_relu2_rows(
                 zc_t, self.P, ic_t, wc_t, self.k, rc,
                 kw=self.kw_up, fidelity="hifi4", clamp_limit=self.clamp_scale,
