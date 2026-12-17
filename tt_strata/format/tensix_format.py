@@ -5,12 +5,113 @@ and zero-waste shared tail code-tile packing for Blackhole Tensix."""
 
 from __future__ import annotations
 
+import ctypes
 import math
+from pathlib import Path
+import threading
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+_FAST_LIB = None
+_FAST_LIB_TRIED = False
+_FAST_LIB_LOCK = threading.Lock()
+
+
+def _get_fast_lib():
+    global _FAST_LIB, _FAST_LIB_TRIED
+    if not _FAST_LIB_TRIED:
+        with _FAST_LIB_LOCK:
+            if not _FAST_LIB_TRIED:
+                so = Path(__file__).resolve().parent / "libstrata_fast.so"
+                if so.is_file():
+                    try:
+                        lib = ctypes.CDLL(str(so))
+                        lib.fwht128_quant_strata_f32.argtypes = [
+                            ctypes.c_void_p,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                        ]
+                        lib.fwht128_quant_strata_f32.restype = None
+                        lib.mxfp4_fwht128_quant_strata.argtypes = [
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                        ]
+                        lib.mxfp4_fwht128_quant_strata.restype = None
+                        lib.unpack_mxfp4_f32.argtypes = [
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                            ctypes.c_void_p,
+                        ]
+                        lib.unpack_mxfp4_f32.restype = None
+                        _FAST_LIB = lib
+                    except OSError:
+                        _FAST_LIB = None
+                _FAST_LIB_TRIED = True
+    return _FAST_LIB
+
+
+def mxfp4_fwht128_and_quantize_strata(
+    w_u8: torch.Tensor, sc_u8: torch.Tensor, code: int
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Direct OCP MXFP4 -> FWHT-128 -> Strata S2_K/S3_K codes via cache-resident C .so (returns None if unavailable)."""
+    if code not in (CODEC_S2K, CODEC_S3K) or w_u8.device.type != "cpu":
+        return None
+    lib = _get_fast_lib()
+    if lib is None:
+        return None
+    wc = w_u8.contiguous()
+    sc = sc_u8.contiguous()
+    rows, half_cols = wc.shape
+    cols = half_cols * 2
+    assert cols % FWHT_BLOCK == 0 and sc.shape == (rows, cols // 32), (wc.shape, sc.shape)
+    q = torch.empty((rows, cols), dtype=torch.int8)
+    s_out = torch.empty((rows, cols // GROUP_G), dtype=torch.float32)
+    lib.mxfp4_fwht128_quant_strata(wc.data_ptr(), sc.data_ptr(), rows, cols, int(code), q.data_ptr(), s_out.data_ptr())
+    return q, s_out
+
+
+def unpack_mxfp4_fast_f32(w_u8: torch.Tensor, sc_u8: torch.Tensor) -> Optional[torch.Tensor]:
+    """Direct OCP MXFP4 -> float32 via cache-resident C .so (returns None if unavailable)."""
+    if w_u8.device.type != "cpu":
+        return None
+    lib = _get_fast_lib()
+    if lib is None:
+        return None
+    wc = w_u8.contiguous()
+    sc = sc_u8.contiguous()
+    rows, half_cols = wc.shape
+    cols = half_cols * 2
+    out = torch.empty((rows, cols), dtype=torch.float32)
+    lib.unpack_mxfp4_f32(wc.data_ptr(), sc.data_ptr(), rows, cols, out.data_ptr())
+    return out
+
+
+def fwht128_and_quantize_strata(W: torch.Tensor, code: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused FWHT-128 + 4-iteration Strata S2_K/S3_K quantizer (uses cache-resident C .so when built)."""
+    if code in (CODEC_S2K, CODEC_S3K) and W.device.type == "cpu":
+        lib = _get_fast_lib()
+        if lib is not None:
+            wf = W.float().contiguous()
+            rows, cols = wf.shape
+            assert cols % FWHT_BLOCK == 0, wf.shape
+            q = torch.empty((rows, cols), dtype=torch.int8)
+            sc = torch.empty((rows, cols // GROUP_G), dtype=torch.float32)
+            lib.fwht128_quant_strata_f32(wf.data_ptr(), rows, cols, int(code), q.data_ptr(), sc.data_ptr())
+            return q, sc
+    return quantize_to_strata_codes(fwht128(W), code)
 
 TILE = 32
 GROUP_G = 64

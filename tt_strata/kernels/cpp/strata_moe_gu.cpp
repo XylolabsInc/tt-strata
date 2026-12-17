@@ -476,7 +476,6 @@ void kernel_main() {
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t KW = get_compile_time_arg_val(1);
-    constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(2);
     constexpr uint32_t NC = get_compile_time_arg_val(2);
     constexpr uint32_t K = get_compile_time_arg_val(3);
     constexpr uint32_t EXP_CPB = get_compile_time_arg_val(4);
@@ -485,14 +484,15 @@ void kernel_main() {
     constexpr bool IDS32 = get_compile_time_arg_val(7) != 0;
     constexpr uint32_t W2_PAGES = get_compile_time_arg_val(8);
     constexpr uint32_t GU_PS = get_compile_time_arg_val(9);
-    constexpr auto h_args = TensorAccessorArgs<10>();
+    constexpr uint32_t ACT_MODE = get_compile_time_arg_val(10);  // 0=SwiGLU, 1=ClampedReLU2Pair
+    constexpr auto h_args = TensorAccessorArgs<11>();
     constexpr auto i_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto m_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t Q = PAIRS / BANKS, R = PAIRS % BANKS;
     constexpr uint32_t NCH = KT / KW;
     constexpr uint32_t CB_STEP = KW * NC;
-    constexpr uint32_t OUT_STEP = 3u;
+    constexpr uint32_t OUT_STEP = (ACT_MODE == 0u) ? 3u : 6u;
 
     uint32_t a = 0;
     const uint32_t h_addr = get_arg_val<uint32_t>(a++);
@@ -630,8 +630,14 @@ void kernel_main() {
 
         cb_wait_front(cb_out, OUT_STEP);
         const uint32_t rd = get_read_ptr(cb_out);
-        for (uint32_t p = 0; p < pc; ++p) {
-            noc_async_write_page(u_slot[u] * PAIRS + u_p0[u] + p, h_acc, rd + p * BF_TILE);
+        if constexpr (ACT_MODE == 0u) {
+            for (uint32_t p = 0; p < pc; ++p) {
+                noc_async_write_page(u_slot[u] * PAIRS + u_p0[u] + p, h_acc, rd + p * BF_TILE);
+            }
+        } else {
+            for (uint32_t j = 0; j < cols; ++j) {
+                noc_async_write_page(u_slot[u] * (PAIRS * 2u) + u_p0[u] * 2u + j, h_acc, rd + j * BF_TILE);
+            }
         }
         noc_async_write_barrier();
         cb_pop_front(cb_out, OUT_STEP);
@@ -690,6 +696,29 @@ inline void smoe_mul_pairs_face(uint32_t hp) {
         }
         if (hp >= 3u) {
             sfpi::dst_reg[2 * T] = sfpi::dst_reg[4 * T] * sfpi::dst_reg[5 * T];
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+template <int ITER, uint32_t LIM_BITS, uint32_t TWO_INV_LIM_BITS>
+inline void smoe_clamped_relu2_mul_s_tile(uint32_t w_bits) {
+    const sfpi::vFloat w = sfpi::as<sfpi::vFloat>(sfpi::vInt(w_bits));
+    const sfpi::vFloat lim = sfpi::as<sfpi::vFloat>(sfpi::vInt(LIM_BITS));
+    const sfpi::vFloat two_inv_lim = sfpi::as<sfpi::vFloat>(sfpi::vInt(TWO_INV_LIM_BITS));
+#pragma GCC unroll 4
+    for (int d = 0; d < ITER; ++d) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        if constexpr (LIM_BITS != 0u) {
+            sfpi::vFloat s = _sfpu_sigmoid_<true>(x * two_inv_lim);
+            sfpi::vFloat y = lim * (2.0f * s - 1.0f);
+            v_if(x <= 0.0f) { y = 0.0f; }
+            v_endif;
+            sfpi::dst_reg[0] = (y * y) * w;
+        } else {
+            v_if(x < 0.0f) { x = 0.0f; }
+            v_endif;
+            sfpi::dst_reg[0] = (x * x) * w;
         }
         sfpi::dst_reg++;
     }
@@ -877,6 +906,14 @@ ALWI void mul_pairs_rows([[maybe_unused]] uint32_t hp) {
     MATH((SMOE_UPARAMS((ckernel::sfpu::smoe_mul_pairs_face<ITER>), 0, hp)));
 }
 
+template <int ITER, uint32_t LIM_BITS, uint32_t TWO_INV_LIM_BITS>
+ALWI void clamped_relu2_mul_s_rows([[maybe_unused]] uint32_t cols, [[maybe_unused]] uint32_t w_bits) {
+    for (uint32_t j = 0; j < cols; ++j) {
+        MATH((SMOE_UPARAMS(
+            (ckernel::sfpu::smoe_clamped_relu2_mul_s_tile<ITER, LIM_BITS, TWO_INV_LIM_BITS>), j, w_bits)));
+    }
+}
+
 template <int ITER>
 ALWI void mul_s_rows([[maybe_unused]] uint32_t d, [[maybe_unused]] uint32_t w_bits) {
     MATH(SFPU_UNARY_CALL(
@@ -989,11 +1026,11 @@ ALWI void accum_pass_ds(uint32_t cols, bool acc) {
     sm_ops::pop(cb_s, NC_FIXED);
 }
 
-// Finalize cb_ds (sum across NP passes): ones @ cb_ds + SwiGLU * w_s -> cb_out
-template <uint32_t LIM_BITS>
-ALWI void finalize_ds_swiglu(uint32_t pc, uint32_t w_bits) {
+// Finalize cb_ds (sum across NP passes): ones @ cb_ds + activation * w_s -> cb_out
+template <uint32_t LIM_BITS, uint32_t TWO_INV_LIM_BITS, uint32_t ACT_MODE>
+ALWI void finalize_ds_act(uint32_t pc, uint32_t w_bits) {
     constexpr uint32_t NC_FIXED = 6u;
-    constexpr uint32_t OUT_STEP = 3u;
+    constexpr uint32_t OUT_STEP = (ACT_MODE == 0u) ? 3u : 6u;
     const uint32_t cols = pc * 2u;
 
     cb_push_back(cb_ds, NC_FIXED);
@@ -1006,20 +1043,30 @@ ALWI void finalize_ds_swiglu(uint32_t pc, uint32_t w_bits) {
     for (uint32_t j = 0; j < cols; ++j) {
         matmul_block(cb_one, cb_ds, 0, j, j, 0, 1, 1, 1);
     }
-    clamp_gu_rows<2, LIM_BITS>(pc);
-    silu_tile_init();
-    for (uint32_t p = 0; p < pc; ++p) {
-        sm_ops::silu_rows<2>(2u * p);
-    }
-    mul_pairs_rows<2>(pc);
-    binop_with_scalar_tile_init();
-    for (uint32_t p = 0; p < pc; ++p) {
-        mul_s_rows<2>(p, w_bits);
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t p = 0; p < pc; ++p) {
-        pack_tile(p, cb_out);
+    if constexpr (ACT_MODE == 0u) {
+        clamp_gu_rows<2, LIM_BITS>(pc);
+        silu_tile_init();
+        for (uint32_t p = 0; p < pc; ++p) {
+            sm_ops::silu_rows<2>(2u * p);
+        }
+        mul_pairs_rows<2>(pc);
+        binop_with_scalar_tile_init();
+        for (uint32_t p = 0; p < pc; ++p) {
+            mul_s_rows<2>(p, w_bits);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t p = 0; p < pc; ++p) {
+            pack_tile(p, cb_out);
+        }
+    } else {
+        silu_tile_init();
+        clamped_relu2_mul_s_rows<2, LIM_BITS, TWO_INV_LIM_BITS>(cols, w_bits);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < cols; ++j) {
+            pack_tile(j, cb_out);
+        }
     }
     tile_regs_release();
     cb_push_back(cb_out, OUT_STEP);
@@ -1032,6 +1079,8 @@ void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t KW = get_compile_time_arg_val(1);
     constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(2);
+    constexpr uint32_t ACT_MODE = get_compile_time_arg_val(3);  // 0=SwiGLU, 1=ClampedReLU2Pair
+    constexpr uint32_t TWO_INV_LIM_BITS = get_compile_time_arg_val(4);
     constexpr uint32_t NCH = KT / KW;
     constexpr uint32_t G_CNT = KT / 2u;
     constexpr uint32_t NP = (G_CNT + 31u) / 32u;
@@ -1058,7 +1107,7 @@ void kernel_main() {
     if (x_mask & 2u) cb_wait_front(cb_xs, KT);
 
     constexpr uint32_t NC_FIXED = 6u;
-    constexpr uint32_t OUT_STEP = 3u;
+    constexpr uint32_t OUT_STEP = (ACT_MODE == 0u) ? 3u : 6u;
     constexpr uint32_t CB_STEP = KW * NC_FIXED;
 
     for (uint32_t u = 0; u < n_units; ++u) {
@@ -1081,20 +1130,30 @@ void kernel_main() {
                 }
                 sm_ops::pop(wcb, CB_STEP);
             }
-            smoe_c::clamp_gu_rows<2, SWIGLU_LIMIT_BITS>(pc);
-            silu_tile_init();
-            for (uint32_t p = 0; p < pc; ++p) {
-                sm_ops::silu_rows<2>(2u * p);
-            }
-            smoe_c::mul_pairs_rows<2>(pc);
-            binop_with_scalar_tile_init();
-            for (uint32_t p = 0; p < pc; ++p) {
-                smoe_c::mul_s_rows<2>(p, w_bits);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t p = 0; p < pc; ++p) {
-                pack_tile(p, cb_out);
+            if constexpr (ACT_MODE == 0u) {
+                smoe_c::clamp_gu_rows<2, SWIGLU_LIMIT_BITS>(pc);
+                silu_tile_init();
+                for (uint32_t p = 0; p < pc; ++p) {
+                    sm_ops::silu_rows<2>(2u * p);
+                }
+                smoe_c::mul_pairs_rows<2>(pc);
+                binop_with_scalar_tile_init();
+                for (uint32_t p = 0; p < pc; ++p) {
+                    smoe_c::mul_s_rows<2>(p, w_bits);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t p = 0; p < pc; ++p) {
+                    pack_tile(p, cb_out);
+                }
+            } else {
+                silu_tile_init();
+                smoe_c::clamped_relu2_mul_s_rows<2, SWIGLU_LIMIT_BITS, TWO_INV_LIM_BITS>(cols, w_bits);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < cols; ++j) {
+                    pack_tile(j, cb_out);
+                }
             }
             tile_regs_release();
             cb_push_back(cb_out, OUT_STEP);
@@ -1128,7 +1187,7 @@ void kernel_main() {
 
                 smoe_c::accum_pass_ds(cols, pass > 0u);
             }
-            smoe_c::finalize_ds_swiglu<SWIGLU_LIMIT_BITS>(pc, w_bits);
+            smoe_c::finalize_ds_act<SWIGLU_LIMIT_BITS, TWO_INV_LIM_BITS, ACT_MODE>(pc, w_bits);
         } else if (codec == CODEC_S2K) {
             cb_reserve_back(cb_ds, NC_FIXED);
             for (uint32_t pass = 0; pass < NP; ++pass) {
@@ -1161,7 +1220,7 @@ void kernel_main() {
                 cb_push_back(cb_d, NC_FIXED);
                 smoe_c::accum_pass_ds(cols, pass > 0u);
             }
-            smoe_c::finalize_ds_swiglu<SWIGLU_LIMIT_BITS>(pc, w_bits);
+            smoe_c::finalize_ds_act<SWIGLU_LIMIT_BITS, TWO_INV_LIM_BITS, ACT_MODE>(pc, w_bits);
         } else if (codec == CODEC_S3K) {
             cb_reserve_back(cb_ds, NC_FIXED);
             for (uint32_t pass = 0; pass < NP; ++pass) {
@@ -1243,7 +1302,7 @@ void kernel_main() {
                 cb_push_back(cb_d, NC_FIXED);
                 smoe_c::accum_pass_ds(cols, pass > 0u);
             }
-            smoe_c::finalize_ds_swiglu<SWIGLU_LIMIT_BITS>(pc, w_bits);
+            smoe_c::finalize_ds_act<SWIGLU_LIMIT_BITS, TWO_INV_LIM_BITS, ACT_MODE>(pc, w_bits);
         }
     }
 
