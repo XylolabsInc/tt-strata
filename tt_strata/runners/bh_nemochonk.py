@@ -649,27 +649,22 @@ class BlackholeGDP:
         bet_all = ttnn.slice(db_all, [0, 0, 0, self.dec_pad], [1, 1, t_pad, self.dec_pad + self.bet_pad])
         ttnn.deallocate(db_all)
 
-        # 1) Vectorized causal depthwise conv1d over all real_n rows (4 ops, updates conv_ring in place!)
+        # 1) Vectorized causal depthwise conv1d over all t_pad rows (constant multiple of 32 -> ZERO per-real_n JIT!)
         qkv_rm_all = ttnn.to_layout(qkv_raw, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qkv_raw)
-        if real_n < t_pad:
-            qkv_rm = ttnn.slice(qkv_rm_all, [0, 0, 0, 0], [1, 1, real_n, self.c_conv])
-            ttnn.deallocate(qkv_rm_all)
-        else:
-            qkv_rm = qkv_rm_all
         ring_rms = [ttnn.to_layout(self.conv_ring[j], ttnn.ROW_MAJOR_LAYOUT) for j in range(self.conv_k - 1)]
-        buf = ttnn.concat(ring_rms + [qkv_rm], dim=2)
+        buf = ttnn.concat(ring_rms + [qkv_rm_all], dim=2)
         for rr in ring_rms:
             ttnn.deallocate(rr)
-        ttnn.deallocate(qkv_rm)
-        tot_r = (self.conv_k - 1) + real_n
+        ttnn.deallocate(qkv_rm_all)
+        tot_real = (self.conv_k - 1) + real_n
         for j in range(self.conv_k - 1):
-            row_j = ttnn.slice(buf, [0, 0, tot_r - (self.conv_k - 1) + j, 0], [1, 1, tot_r - (self.conv_k - 1) + j + 1, self.c_conv])
+            row_j = ttnn.slice(buf, [0, 0, tot_real - (self.conv_k - 1) + j, 0], [1, 1, tot_real - (self.conv_k - 1) + j + 1, self.c_conv])
             row_t = ttnn.to_layout(row_j, ttnn.TILE_LAYOUT); ttnn.deallocate(row_j)
             ttnn.copy(row_t, self.conv_ring[j]); ttnn.deallocate(row_t)
 
         acc = None
         for j in range(self.conv_k):
-            sl_rm = ttnn.slice(buf, [0, 0, j, 0], [1, 1, j + real_n, self.c_conv])
+            sl_rm = ttnn.slice(buf, [0, 0, j, 0], [1, 1, j + t_pad, self.c_conv])
             sl_t = ttnn.to_layout(sl_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(sl_rm)
             term = ttnn.multiply(sl_t, self.conv_taps[j]); ttnn.deallocate(sl_t)
             if acc is None:
@@ -679,20 +674,25 @@ class BlackholeGDP:
         ttnn.deallocate(buf)
         qkv_c_all = ttnn.silu(acc); ttnn.deallocate(acc)
 
-        # 2) Vectorized chunk setup: C=32 tokens/chunk -> M = C * U micro-steps/chunk
+        # 2) Vectorized chunk setup: C=32 tokens/chunk -> M = C * U micro-steps/chunk (T_c == t_pad ALWAYS!)
         C = TILE
         U = self.U
         M = C * U
         hl = self.H_loc
-        nc = (real_n + C - 1) // C
-        T_c = nc * C
-        pad_c = T_c - real_n
+        nc = t_pad // C
+        T_c = t_pad
         masks = _get_gdp_wy_masks(self.dev, self.chips, C, U)
 
+        m_valid_bf = m_valid_f32 = None
+        if real_n < t_pad:
+            kw = _rep_kw(self.dev, self.chips)
+            mv = torch.zeros((1, 1, t_pad, 1), dtype=torch.float32)
+            mv[:, :, :real_n, :] = 1.0
+            m_valid_f32 = ttnn.as_tensor(mv, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
+            m_valid_bf = ttnn.as_tensor(mv.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
+            qkv_m = ttnn.multiply(qkv_c_all, m_valid_bf); ttnn.deallocate(qkv_c_all); qkv_c_all = qkv_m
+
         qkv_c_rm = ttnn.to_layout(qkv_c_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qkv_c_all)
-        if pad_c > 0:
-            qkv_p = ttnn.pad(qkv_c_rm, [(0, 0), (0, 0), (0, pad_c), (0, 0)], 0.0)
-            ttnn.deallocate(qkv_c_rm); qkv_c_rm = qkv_p
         q_rm = ttnn.slice(qkv_c_rm, [0, 0, 0, 0], [1, 1, T_c, self.q_loc])
         k_rm = ttnn.slice(qkv_c_rm, [0, 0, 0, self.q_loc], [1, 1, T_c, self.q_loc + self.k_loc])
         v_rm = ttnn.slice(qkv_c_rm, [0, 0, 0, self.q_loc + self.k_loc], [1, 1, T_c, self.c_conv])
@@ -716,33 +716,32 @@ class BlackholeGDP:
         v_t = ttnn.to_layout(ttnn.reshape(v_p4, (nc, hl, M, self.Dv)), ttnn.TILE_LAYOUT); ttnn.deallocate(v_p4)
         vc = ttnn.typecast(v_t, ttnn.float32); ttnn.deallocate(v_t)
 
-        # Decay log-g: vectorized over all rows, strictly 0.0 on padded rows -> [nc, hl, 1, C] FP32 TILE
+        # Decay log-g: vectorized over all t_pad rows, strictly 0.0 on padded rows -> [nc, hl, 1, C] FP32 TILE
         dec_sh = ttnn.add(dec_all, self.dt_bias); ttnn.deallocate(dec_all)
         sp = ttnn.softplus(dec_sh); ttnn.deallocate(dec_sh)
         g_pad = ttnn.multiply(self.neg_exp_a, sp); ttnn.deallocate(sp)
         if self.decay_lb is not None:
             g_cl = ttnn.clamp(g_pad, min=self.decay_lb); ttnn.deallocate(g_pad); g_pad = g_cl
+        if m_valid_f32 is not None:
+            g_m = ttnn.multiply(g_pad, m_valid_f32); ttnn.deallocate(g_pad); g_pad = g_m
         g_rm_all = ttnn.to_layout(g_pad, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(g_pad)
-        if real_n == int(g_rm_all.shape[-2]) and hl == int(g_rm_all.shape[-1]):
+        if hl == int(g_rm_all.shape[-1]):
             g_rm = g_rm_all
         else:
-            g_rm = ttnn.slice(g_rm_all, [0, 0, 0, 0], [1, 1, real_n, hl]); ttnn.deallocate(g_rm_all)
-        if pad_c > 0:
-            g_p = ttnn.pad(g_rm, [(0, 0), (0, 0), (0, pad_c), (0, 0)], 0.0)
-            ttnn.deallocate(g_rm); g_rm = g_p
+            g_rm = ttnn.slice(g_rm_all, [0, 0, 0, 0], [1, 1, T_c, hl]); ttnn.deallocate(g_rm_all)
         g_p4 = ttnn.permute(ttnn.reshape(g_rm, (nc, C, hl, 1)), (0, 2, 3, 1)); ttnn.deallocate(g_rm)
         gc_row = ttnn.to_layout(g_p4, ttnn.TILE_LAYOUT); ttnn.deallocate(g_p4)
 
-        # Beta: vectorized sigmoid over all rows, strictly 0.0 on padded rows -> [nc, hl, M, 1] FP32 TILE
+        # Beta: vectorized sigmoid over all t_pad rows, strictly 0.0 on padded rows -> [nc, hl, M, 1] FP32 TILE
         bet_sig = ttnn.sigmoid(bet_all); ttnn.deallocate(bet_all)
+        if m_valid_f32 is not None:
+            b_m = ttnn.multiply(bet_sig, m_valid_f32); ttnn.deallocate(bet_sig); bet_sig = b_m
+            ttnn.deallocate(m_valid_f32)
         bet_rm_all = ttnn.to_layout(bet_sig, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(bet_sig)
-        if real_n == int(bet_rm_all.shape[-2]) and (hl * U) == int(bet_rm_all.shape[-1]):
+        if (hl * U) == int(bet_rm_all.shape[-1]):
             bet_rm = bet_rm_all
         else:
-            bet_rm = ttnn.slice(bet_rm_all, [0, 0, 0, 0], [1, 1, real_n, hl * U]); ttnn.deallocate(bet_rm_all)
-        if pad_c > 0:
-            b_p = ttnn.pad(bet_rm, [(0, 0), (0, 0), (0, pad_c), (0, 0)], 0.0)
-            ttnn.deallocate(bet_rm); bet_rm = b_p
+            bet_rm = ttnn.slice(bet_rm_all, [0, 0, 0, 0], [1, 1, T_c, hl * U]); ttnn.deallocate(bet_rm_all)
         b_p4 = ttnn.permute(ttnn.reshape(bet_rm, (nc, C, hl, U)), (0, 2, 1, 3)); ttnn.deallocate(bet_rm)
         bc = ttnn.to_layout(ttnn.reshape(b_p4, (nc, hl, M, 1)), ttnn.TILE_LAYOUT); ttnn.deallocate(b_p4)
 
@@ -831,10 +830,10 @@ class BlackholeGDP:
 
         # 5) Vectorized RMSNormGated over all T_c == t_pad rows at once!
         o_all = _concat_chunked(out_chunks, dim=2, chunk=16)  # [1, hl, T_c, Dv] FP32 TILE
+        if m_valid_bf is not None:
+            g_m = ttnn.multiply(gate_all, m_valid_bf); ttnn.deallocate(gate_all); gate_all = g_m
+            ttnn.deallocate(m_valid_bf)
         gate_rm_all = ttnn.to_layout(gate_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(gate_all)
-        if pad_c > 0:
-            g_sl = ttnn.slice(gate_rm_all, [0, 0, 0, 0], [1, 1, real_n, self.g_loc]); ttnn.deallocate(gate_rm_all)
-            gate_rm_all = ttnn.pad(g_sl, [(0, 0), (0, 0), (0, pad_c), (0, 0)], 0.0); ttnn.deallocate(g_sl)
         g_p4 = ttnn.permute(ttnn.reshape(gate_rm_all, (1, T_c, hl, self.Dv)), (0, 2, 1, 3)); ttnn.deallocate(gate_rm_all)
         g_t = ttnn.to_layout(g_p4, ttnn.TILE_LAYOUT); ttnn.deallocate(g_p4)
         g_f = ttnn.typecast(g_t, ttnn.float32); ttnn.deallocate(g_t)
@@ -1609,44 +1608,23 @@ class BlackholeNanoLosslessMoE:
         t_pad = int(ffn_in.shape[-2])
         shared_out = self.shared_mlp(ffn_in, rows=t_pad, reduce=True, out_mc=ttnn.DRAM_MEMORY_CONFIG)
         z_all = tp4.local_linear(shortcut, self.w_down, fid)
-        ids_glob_rm, w_rm = self.router.route_batch(shortcut, real_n)
+        # Route & compute all t_pad rows in constant 32-row chunks -> ZERO per-real_n JIT compiles!
+        ids_glob_rm, w_rm = self.router.route_batch(shortcut, t_pad)
         if self.chips > 1:
             ids_loc_rm = ep_remap_ids(ids_glob_rm, self.rank_t, chips=self.chips, k=self.k, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(ids_glob_rm)
         else:
             ids_loc_rm = ids_glob_rm
 
-        # Process in 32-row tile chunks for moe_relu2.up_relu2_rows + moe8.down_rows
         z_rm = ttnn.to_layout(z_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(z_all)
         yr_chunks = []
-        z_rows = int(z_rm.shape[-2])
-        ids_rows = int(ids_loc_rm.shape[-2])
-        for r0 in range(0, real_n, TILE):
-            rc = min(TILE, real_n - r0)
-            if r0 == 0 and rc == z_rows:
-                zc_rm = z_rm
+        for r0 in range(0, t_pad, TILE):
+            if r0 == 0 and t_pad == TILE:
+                zc_rm, ic_rm, wc_rm = z_rm, ids_loc_rm, w_rm
             else:
-                zc_rm = ttnn.slice(z_rm, [0, 0, r0, 0], [1, 1, r0 + rc, self.latent_dim])
-            if r0 == 0 and rc == ids_rows:
-                ic_rm = ids_loc_rm
-                wc_rm = w_rm
-            else:
-                ic_rm = ttnn.slice(ids_loc_rm, [0, 0, r0, 0], [1, 1, r0 + rc, 32])
-                wc_rm = ttnn.slice(w_rm, [0, 0, r0, 0], [1, 1, r0 + rc, 32])
-            if rc < TILE:
-                pad_r = TILE - rc
-                z2 = ttnn.pad(zc_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0.0)
-                if zc_rm is not z_rm:
-                    ttnn.deallocate(zc_rm)
-                zc_rm = z2
-                i2 = ttnn.pad(ic_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0xFFFF)
-                if ic_rm is not ids_loc_rm:
-                    ttnn.deallocate(ic_rm)
-                ic_rm = i2
-                w2 = ttnn.pad(wc_rm, [(0, 0), (0, 0), (0, pad_r), (0, 0)], 0.0)
-                if wc_rm is not w_rm:
-                    ttnn.deallocate(wc_rm)
-                wc_rm = w2
+                zc_rm = ttnn.slice(z_rm, [0, 0, r0, 0], [1, 1, r0 + TILE, self.latent_dim])
+                ic_rm = ttnn.slice(ids_loc_rm, [0, 0, r0, 0], [1, 1, r0 + TILE, 32])
+                wc_rm = ttnn.slice(w_rm, [0, 0, r0, 0], [1, 1, r0 + TILE, 32])
             zc_t = ttnn.to_layout(zc_rm, ttnn.TILE_LAYOUT)
             if zc_rm is not z_rm:
                 ttnn.deallocate(zc_rm)
@@ -1657,24 +1635,17 @@ class BlackholeNanoLosslessMoE:
             if wc_rm is not w_rm:
                 ttnn.deallocate(wc_rm)
             hc = moe_relu2.up_relu2_rows(
-                zc_t, self.P, ic_t, wc_t, self.k, rc,
+                zc_t, self.P, ic_t, wc_t, self.k, TILE,
                 kw=self.kw_up, fidelity="hifi4", clamp_limit=self.clamp_scale,
             )
             ttnn.deallocate(zc_t); ttnn.deallocate(wc_t)
-            yc_loc = moe8.down_rows(hc, self.P, ic_t, self.k, rc, kw=self.kw_dn, fidelity="hifi4")
+            yc_loc = moe8.down_rows(hc, self.P, ic_t, self.k, TILE, kw=self.kw_dn, fidelity="hifi4")
             ttnn.deallocate(hc); ttnn.deallocate(ic_t)
             yc = sm.reduce_sum_mesh(yc_loc, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else yc_loc
-            yc_rm = ttnn.to_layout(yc, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(yc)
-            if rc < TILE:
-                ys = ttnn.slice(yc_rm, [0, 0, 0, 0], [1, 1, rc, self.latent_dim]); ttnn.deallocate(yc_rm); yc_rm = ys
-            yr_chunks.append(yc_rm)
+            yr_chunks.append(yc)
         ttnn.deallocate(z_rm); ttnn.deallocate(ids_loc_rm); ttnn.deallocate(w_rm)
 
-        yr_cat = _concat_chunked(yr_chunks, dim=2, chunk=16)
-        if real_n < t_pad:
-            yr_pad = ttnn.pad(yr_cat, [(0, 0), (0, 0), (0, t_pad - real_n), (0, 0)], 0.0)
-            ttnn.deallocate(yr_cat); yr_cat = yr_pad
-        yr_tile = ttnn.to_layout(yr_cat, ttnn.TILE_LAYOUT); ttnn.deallocate(yr_cat)
+        yr_tile = _concat_chunked(yr_chunks, dim=2, chunk=16)
         yr_norm = tp4.fast_rms_norm(yr_tile, self.routed_norm_w, self.eps); ttnn.deallocate(yr_tile)
         if self.sharded_up:
             up_loc = tp4.local_linear(yr_norm, self.w_up, fid)

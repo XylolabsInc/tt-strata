@@ -836,9 +836,9 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
     # 1) pp512 + tg128 d0
     prompt_base = tok.encode_chat("Write a clear, concise summary of how hybrid linear and sparse attention models work in 2026.")
     p512 = (prompt_base * ((512 // len(prompt_base)) + 2))[:512]
+    # Warmup full 512-token prefill so JIT kernels for nc=16 compile before timing pp512!
     host.reset_states()
-    # Warmup 1 short prefill (32 tokens) so JIT kernels compile before measuring pp512!
-    host.prefill(p512[:32])
+    host.prefill(p512)
     ttnn.synchronize_device(host.device)
     host.reset_states()
     ps_pp = PowerSampler(4.0)
@@ -850,6 +850,7 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
     t_pp512 = t1 - t0
     pwr_pp512 = ps_pp.stop_and_summarize(t0, t1, 512)
     w_pp512 = pwr_pp512["total_w"]
+    print(f"[bench] pp512: {512.0/t_pp512:.2f} tok/s ({t_pp512:.3f}s, {w_pp512:.1f}W)", flush=True)
 
     # Warmup 3 steps (includes trace capture), then measure 128 decode steps at d0
     pos = 512
