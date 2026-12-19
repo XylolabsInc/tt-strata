@@ -1,0 +1,1168 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""100% on-NPU Blackhole 4-chip `P300x2` `tt-strata` runner for `PrimeIntellect/INTELLECT-4`
+(`deepseek_v4`, 284.3B, 43L, H=4096, I=2048, E=256 top-6, 1 shared expert).
+
+ZERO host compute: embedding, 4-stream Sinkhorn-20 mHC (`BlackholeSinkhornMHC`), shared-KV single-KV-head
+attention (16Q/chip TP4, `D=512`, trailing-64 interleaved RoPE via `J_64` + inverse output RoPE, exact
+`attn_sink` softmax, sliding_window=128 + CSA/HCA compressor, 8-group `wo_a` + `wo_b`), `L0..2` hash router
+& `L3..42` `sqrtsoftplus` top-6 router, stock `strata_moe` EP4 (`MCKP_2.95`, 64 experts/chip, `swiglu_limit=10.0`,
+ZERO C++ kernel changes!), TP4 Megatron `BlackholeSwiGLUClamped` shared expert, HyperHead collapse, final
+RMSNorm, and TP4 `lm_head_fast_top1` argmax ALL run on Blackhole silicon (~26.6 GiB/chip resident).
+"""
+from __future__ import annotations
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import threading
+import time
+
+import torch
+from safetensors import safe_open
+
+from . import paths as _paths
+
+_paths.ensure_kernels_on_path()
+
+TILE = 32
+ANS7 = [
+    ("capital_france", "What is the capital of France? Answer with the city name only.", ("paris",)),
+    ("mul_17_23", "What is 17 * 23? Answer with the integer only.", ("391",)),
+    ("element_au", "What chemical element has the symbol Au? Answer with the element name only.", ("gold",)),
+    ("planet_red", "Which planet is known as the Red Planet? Answer with the planet name only.", ("mars",)),
+    ("korean_hello", "Translate 'thank you' into polite Korean (one word/phrase).", ("감사합니다", "고맙습니다")),
+    ("python_sq", "Write a one-line Python expression for the sum of squares from 1 to 10 (no explanation).", ("sum(", "range(", "385")),
+    ("bool_logic", "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Answer Yes or No.", ("yes",)),
+]
+
+
+def _chat_ids(tok, msgs: list[dict]) -> list[int]:
+    if getattr(tok, "chat_template", None):
+        out = tok.apply_chat_template(msgs, add_generation_prompt=True)
+        if isinstance(out, list):
+            return [int(x) for x in out]
+        if hasattr(out, "input_ids"):
+            ids = out.input_ids
+            return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+        if isinstance(out, dict) and "input_ids" in out:
+            ids = out["input_ids"]
+            return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+        return [int(x) for x in tok.encode(str(out))]
+    # Native DeepSeek-V4 / INTELLECT-4 tokens when no Jinja chat_template is set
+    parts = ["<｜begin▁of▁sentence｜>"]
+    for m in msgs:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if role == "system":
+            parts.append(f"<｜system｜>{content}</｜system｜>")
+        elif role == "assistant":
+            parts.append(f"<｜Assistant｜>{content}<｜end▁of▁sentence｜>")
+        else:
+            parts.append(f"<｜User｜>{content}")
+    parts.append("<｜Assistant｜></think>\n")
+    return [int(x) for x in tok.encode("".join(parts), add_special_tokens=False)]
+
+
+def _to_dev_rep(dev, t: torch.Tensor, chips: int, *, dtype=None, layout=None, mc=None):
+    import ttnn
+    from . import bh_tp4_ops as tp4
+
+    dt = dtype or ttnn.bfloat16
+    lo = layout or ttnn.TILE_LAYOUT
+    m = mc or ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.from_torch(t, dtype=dt, layout=lo, device=dev, memory_config=m, **tp4.rep_kw(dev, chips))
+
+
+def _unpack_q8_g32(q: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
+    sh = q.shape
+    return (q.float().reshape(*sh[:-1], sh[-1] // 32, 32) * sc.float().unsqueeze(-1)).reshape(sh).to(torch.bfloat16).contiguous()
+
+
+def _deq_mxfp8(wf8: torch.Tensor, su8: torch.Tensor) -> torch.Tensor:
+    sh = wf8.shape
+    wf = wf8.float().reshape(*sh[:-1], sh[-1] // 32, 32)
+    su = su8.view(torch.uint8).reshape(*sh[:-1], sh[-1] // 32)
+    s = torch.where(su == 0, torch.tensor(2.0 ** -127), (su.to(torch.int32) << 23).view(torch.float32))
+    return (wf * s.unsqueeze(-1)).reshape(sh).to(torch.bfloat16).contiguous()
+
+
+class Intellect4Store:
+    """Loads Strata MCKP experts from `store_dir/experts/` and non-expert trunk from `dense_dir`
+    (quantized `dense_q8/`, `dense/`, or upstream MXFP8 HF snapshot)."""
+
+    def __init__(self, store_dir: str | Path, dense_dir: str | Path | None = None):
+        self.root = Path(store_dir)
+        self.cfg = json.loads((self.root / "config.json").read_text())
+        self.meta = json.loads((self.root / "pack_meta.json").read_text()) if (self.root / "pack_meta.json").is_file() else {}
+        self._handles: dict[str, object] = {}
+        self._dense_dir: Path | None = None
+        self._upstream_dir: Path | None = None
+        self._wm: dict[str, str] | None = None
+
+        cands = []
+        if dense_dir is not None:
+            cands.append(Path(dense_dir))
+        cands.extend([self.root / "dense", self.root / "dense_q8"])
+        for c in cands:
+            if (c / "global.safetensors").is_file():
+                self._dense_dir = c
+                break
+            if (c / "model.safetensors.index.json").is_file():
+                self._upstream_dir = c
+                self._wm = json.loads((c / "model.safetensors.index.json").read_text())["weight_map"]
+                break
+        if self._dense_dir is None and self._upstream_dir is None:
+            raise FileNotFoundError(f"No dense/global.safetensors or upstream index found under {cands}")
+
+    def _open(self, path: Path):
+        sp = str(path)
+        if sp not in self._handles:
+            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+        return self._handles[sp]
+
+    def _get_from_st(self, path: Path, key: str) -> torch.Tensor:
+        h = self._open(path)
+        ks = h.keys()
+        if key in ks:
+            return h.get_tensor(key)
+        if (key + ".q8") in ks:
+            return _unpack_q8_g32(h.get_tensor(key + ".q8"), h.get_tensor(key + ".q8_s"))
+        raise KeyError(f"{key!r} not in {path}")
+
+    def get_global(self, key: str) -> torch.Tensor:
+        if self._dense_dir is not None:
+            return self._get_from_st(self._dense_dir / "global.safetensors", key)
+        assert self._upstream_dir is not None and self._wm is not None
+        return self._open(self._upstream_dir / self._wm[key]).get_tensor(key)
+
+    def get_layer(self, lid: int, key: str) -> torch.Tensor:
+        if self._dense_dir is not None:
+            return self._get_from_st(self._dense_dir / f"layer_{lid:02d}.safetensors", key)
+        assert self._upstream_dir is not None and self._wm is not None
+        fk = f"layers.{lid}.{key}"
+        t = self._open(self._upstream_dir / self._wm[fk]).get_tensor(fk)
+        sk = fk[:-len(".weight")] + ".weight_scale" if fk.endswith(".weight") else ""
+        if sk and sk in self._wm and t.dtype == torch.float8_e4m3fn:
+            return _deq_mxfp8(t, self._open(self._upstream_dir / self._wm[sk]).get_tensor(sk))
+        return t
+
+    def expert_prefix(self, lid: int) -> Path:
+        return self.root / "experts" / f"layer_{lid:02d}.mckp"
+
+
+def _make_j64_dev(dev, chips: int, rdim: int = 64):
+    """Constant skew-symmetric matrix J [1, 1, 64, 64] so `x @ J == rotate_half_interleaved(x)` on Tensix."""
+    j = torch.zeros((rdim, rdim), dtype=torch.bfloat16)
+    for p in range(0, rdim, 2):
+        # row p (even): output col p+1 gets +x[p]
+        # row p+1 (odd): output col p gets -x[p+1]
+        j[p, p + 1] = 1.0
+        j[p + 1, p] = -1.0
+    return _to_dev_rep(dev, j.reshape(1, 1, rdim, rdim).contiguous(), chips)
+
+
+def _build_dsv4_rope_dev(dev, chips: int, cfg: dict, max_seq: int) -> dict[str, tuple]:
+    """One-time init precompute of exact HF `DeepseekV4RotaryEmbedding` tables -> uploaded to Blackhole DRAM."""
+    import ttnn
+    from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
+    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RotaryEmbedding
+
+    c = DeepseekV4Config(**cfg)
+    rot = DeepseekV4RotaryEmbedding(c)
+    pos = torch.arange(max_seq, dtype=torch.long).unsqueeze(0)
+    dummy = torch.zeros((1, max_seq, 1), dtype=torch.float32)
+    out = {}
+    for lt in ("main", "compress"):
+        cos, sin = rot(dummy, position_ids=pos, layer_type=lt)
+        cos_bf = cos[0].to(torch.bfloat16).contiguous()  # [max_seq, 64]
+        sin_bf = sin[0].to(torch.bfloat16).contiguous()
+        out[lt] = (
+            _to_dev_rep(dev, cos_bf.reshape(1, 1, max_seq, 64), chips, layout=ttnn.TILE_LAYOUT),
+            _to_dev_rep(dev, sin_bf.reshape(1, 1, max_seq, 64), chips, layout=ttnn.TILE_LAYOUT),
+            _to_dev_rep(dev, cos_bf, chips, layout=ttnn.ROW_MAJOR_LAYOUT),
+            _to_dev_rep(dev, sin_bf, chips, layout=ttnn.ROW_MAJOR_LAYOUT),
+        )
+        if lt == "compress":
+            for rate in sorted({int(v) for v in cfg.get("compress_rates", {}).values() if int(v) > 0}):
+                n_g = max(TILE, ((max_seq // rate + TILE - 1) // TILE) * TILE) + TILE
+                idx = (torch.arange(n_g) * rate).clamp_max(max_seq - 1)
+                out[f"compress_g{rate}"] = (
+                    _to_dev_rep(dev, cos_bf[idx].reshape(1, 1, n_g, 64).contiguous(), chips, layout=ttnn.TILE_LAYOUT),
+                    _to_dev_rep(dev, sin_bf[idx].reshape(1, 1, n_g, 64).contiguous(), chips, layout=ttnn.TILE_LAYOUT),
+                )
+    return out
+
+
+def _apply_trailing_rope_npu(x, cos_d, sin_d, j64, *, inverse: bool = False):
+    """100% on-NPU trailing-64 interleaved RoPE on `[..., T, 512]` (tile-aligned 448 + 64 split!)."""
+    import ttnn
+
+    sh = list(x.shape)
+    d = sh[-1]
+    r = int(cos_d.shape[-1])
+    x_pass = ttnn.slice(x, [0, 0, 0, 0], [sh[0], sh[1], sh[2], d - r])
+    x_rot = ttnn.slice(x, [0, 0, 0, d - r], [sh[0], sh[1], sh[2], d])
+    xr_j = ttnn.matmul(x_rot, j64)
+    p1 = ttnn.multiply(x_rot, cos_d)
+    ttnn.deallocate(x_rot)
+    p2 = ttnn.multiply(xr_j, sin_d)
+    ttnn.deallocate(xr_j)
+    xr_out = ttnn.subtract(p1, p2) if inverse else ttnn.add(p1, p2)
+    ttnn.deallocate(p1)
+    ttnn.deallocate(p2)
+    out = ttnn.concat([x_pass, xr_out], dim=3)
+    ttnn.deallocate(x_pass)
+    ttnn.deallocate(xr_out)
+    return out
+
+
+class BlackholeDeepseekV4Attention:
+    """100% on-NPU TP4 DeepseekV4Attention (16Q/chip, 1KV replicated, D=512, trailing-64 RoPE, exact attn_sink)."""
+
+    def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, *, max_seq: int, rope_dev: dict, j64, attn_fmt: str = "bfp8"):
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        c = store.cfg
+        self.dev = dev
+        self.chips = chips
+        self.lid = lid
+        self.H = int(c["hidden_size"])
+        self.n_q = int(c["num_attention_heads"])
+        self.H_loc = self.n_q // chips  # 16
+        self.D = int(c["head_dim"])      # 512
+        self.R = int(c["qk_rope_head_dim"])  # 64
+        self.o_rank = int(c["o_lora_rank"])  # 1024
+        self.o_groups = int(c["o_groups"])   # 8
+        self.o_groups_loc = self.o_groups // chips  # 2
+        self.window = int(c["sliding_window"])      # 128
+        self.eps = float(c["rms_norm_eps"])
+        self.scale = self.D ** -0.5
+        self.layer_type = c["layer_types"][lid]
+        self.rope_type = "main" if self.layer_type == "sliding_attention" else "compress"
+        self.cos_tile, self.sin_tile, self.cos_rm, self.sin_rm = rope_dev[self.rope_type]
+        self.cos_c_rm, self.sin_c_rm = rope_dev["compress"][2], rope_dev["compress"][3]
+        self.j64 = j64
+        self.fmt = attn_fmt
+        self.max_seq = max_seq
+
+        self.w_qa = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.wq_a.weight"), attn_fmt, chips)
+        self.q_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.q_norm.weight"), offset=0.0)
+        self.w_qb = tp4.sharded_col_matrix(dev, store.get_layer(lid, "attn.wq_b.weight"), attn_fmt, chips)
+        self.w_kv = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.wkv.weight"), attn_fmt, chips)
+        self.kv_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.kv_norm.weight"), offset=0.0)
+
+        # wo_a: [8 groups, 1024, 4096] -> 2 groups/chip TP4
+        woa = store.get_layer(lid, "attn.wo_a.weight").reshape(self.o_groups, self.o_rank, -1)
+        self.w_oa_groups = []
+        for g_loc in range(self.o_groups_loc):
+            ranks = [woa[r * self.o_groups_loc + g_loc].contiguous() for r in range(chips)]
+            self.w_oa_groups.append(tp4.sharded_col_ranks(dev, ranks, attn_fmt, chips))
+        self.w_ob = tp4.sharded_row_matrix(dev, store.get_layer(lid, "attn.wo_b.weight"), attn_fmt, chips)
+
+        # Per-chip attn_sink [1, H_loc, 1, 1] sharded on dim=1 across chips
+        sinks_full = store.get_layer(lid, "attn.attn_sink").to(torch.bfloat16).reshape(1, self.n_q, 1, 1).contiguous()
+        if chips > 1:
+            self.sinks_dev = ttnn.from_torch(
+                sinks_full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=1),
+            )
+        else:
+            self.sinks_dev = ttnn.from_torch(
+                sinks_full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        # O(1) Paged LatentCache in TILE_LAYOUT (+1 spare page so slice never aliases pages!)
+        self.n_kv_pages = math.ceil(max_seq / TILE) + 1
+        self.kv_table = _to_dev_rep(
+            dev, torch.arange(self.n_kv_pages, dtype=torch.int32)[None], chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
+        )
+        self.cache_shard = ttnn.create_sharded_memory_config(
+            shape=(TILE, self.D),
+            core_grid=ops.user_grid(dev, 1),
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        self.kv_pages = _to_dev_rep(dev, torch.zeros((self.n_kv_pages, 1, TILE, self.D), dtype=torch.bfloat16), chips, layout=ttnn.TILE_LAYOUT)
+        self.has_comp = (self.layer_type != "sliding_attention")
+        if self.has_comp:
+            self.comp_rate = int(c["compress_rates"][self.layer_type])
+            self.overlap = int(self.layer_type == "compressed_sparse_attention")
+            self.cos_cg_tile, self.sin_cg_tile = rope_dev[f"compress_g{self.comp_rate}"]
+            self.comp_wkv = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.compressor.wkv.weight"), attn_fmt, chips)
+            self.comp_wgate = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.compressor.wgate.weight"), attn_fmt, chips)
+            ape_t = store.get_layer(lid, "attn.compressor.ape").to(torch.bfloat16)  # [rate, (1+ov)*512]
+            self.comp_ape_dev = _to_dev_rep(dev, ape_t.reshape(1, 1, self.comp_rate, -1).contiguous(), chips)
+            self.comp_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.compressor.norm.weight"), offset=0.0)
+            self.max_comp = max(TILE, ((max_seq // self.comp_rate) + TILE - 1) // TILE * TILE)
+            self.n_comp_pages = self.max_comp // TILE + 1
+            self.comp_table = _to_dev_rep(
+                dev, torch.arange(self.n_comp_pages, dtype=torch.int32)[None], chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            self.comp_pages = _to_dev_rep(dev, torch.zeros((self.n_comp_pages, 1, TILE, self.D), dtype=torch.bfloat16), chips, layout=ttnn.TILE_LAYOUT)
+            if self.overlap:
+                self._zero_grp_rm = _to_dev_rep(dev, torch.zeros((1, 1, self.comp_rate, self.D), dtype=torch.bfloat16), chips, layout=ttnn.ROW_MAJOR_LAYOUT)
+                self._neg_grp_rm = _to_dev_rep(dev, torch.full((1, 1, self.comp_rate, self.D), -1e9, dtype=torch.bfloat16), chips, layout=ttnn.ROW_MAJOR_LAYOUT)
+                ape_32 = torch.cat([ape_t[:, : self.D], ape_t[:, self.D :]], dim=0).reshape(1, 1, 2 * self.comp_rate, self.D).contiguous()
+                self.comp_ape_32_dev = _to_dev_rep(dev, ape_32, chips, layout=ttnn.TILE_LAYOUT)
+                self.comp_ape_b_dev = _to_dev_rep(dev, ape_t[:, self.D :].reshape(1, 1, self.comp_rate, self.D).contiguous(), chips, layout=ttnn.TILE_LAYOUT)
+            self._tail_kv_rows: list = []
+            self._tail_g_rows: list = []
+            self._n_comp = 0
+        self._seen = 0
+
+    def reset(self) -> None:
+        import ttnn
+        self._seen = 0
+        if self.has_comp:
+            for t in self._tail_kv_rows:
+                ttnn.deallocate(t)
+            for t in self._tail_g_rows:
+                ttnn.deallocate(t)
+            self._tail_kv_rows = []
+            self._tail_g_rows = []
+            self._n_comp = 0
+
+    def _sink_attn_npu(self, q_1htd, kv_11sd, mask_11ts):
+        """100% on-NPU exact `attn_sink` softmax attention: `Q [1, 16, T, 512]`, `KV [1, 1, S, 512]`."""
+        import ttnn
+
+        kt = ttnn.transpose(kv_11sd, 2, 3)  # [1, 1, 512, S]
+        logits = ttnn.matmul(q_1htd, kt)
+        ttnn.deallocate(kt)
+        logits_s = ttnn.multiply(logits, self.scale)
+        ttnn.deallocate(logits)
+        if mask_11ts is not None:
+            l_m = ttnn.add(logits_s, mask_11ts)
+            ttnn.deallocate(logits_s)
+            logits_s = l_m
+
+        # Exact sink softmax without non-tile-aligned concat: m = max(max(L), sink)
+        m_l = ttnn.max(logits_s, dim=3, keepdim=True)
+        m = ttnn.maximum(m_l, self.sinks_dev)
+        ttnn.deallocate(m_l)
+        diff_l = ttnn.subtract(logits_s, m)
+        ttnn.deallocate(logits_s)
+        e_l = ttnn.exp(diff_l)
+        ttnn.deallocate(diff_l)
+        diff_s = ttnn.subtract(self.sinks_dev, m)
+        ttnn.deallocate(m)
+        e_s = ttnn.exp(diff_s)
+        ttnn.deallocate(diff_s)
+        s_l = ttnn.sum(e_l, dim=3, keepdim=True)
+        denom = ttnn.add(s_l, e_s)
+        ttnn.deallocate(s_l)
+        ttnn.deallocate(e_s)
+        inv_d = ttnn.reciprocal(denom)
+        ttnn.deallocate(denom)
+        probs = ttnn.multiply(e_l, inv_d)
+        ttnn.deallocate(e_l)
+        ttnn.deallocate(inv_d)
+
+        out = ttnn.matmul(probs, kv_11sd)  # [1, 16, T, 512]
+        ttnn.deallocate(probs)
+        return out
+
+    def _finish_output_npu(self, ao_1htd, cos_q, sin_q, t_pad: int, real_n: int):
+        """Undo query RoPE -> 2 local `wo_a` groups/chip -> concat -> TP4 `wo_b` -> CCL reduce."""
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        fid = ops.fidelity_for(self.fmt)
+        ao_unrot = _apply_trailing_rope_npu(ao_1htd, cos_q, sin_q, self.j64, inverse=True)
+        ttnn.deallocate(ao_1htd)
+        # [1, 16, t_pad, 512] -> permute [1, t_pad, 16, 512] -> split into 2 groups of [1, 1, t_pad, 8*512=4096]
+        ao_rm = ttnn.to_layout(ao_unrot, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(ao_unrot)
+        ao_p = ttnn.permute(ao_rm, (0, 2, 1, 3))
+        ttnn.deallocate(ao_rm)
+        ao_flat = ttnn.reshape(ao_p, (1, 1, t_pad, self.H_loc * self.D))
+        grp_w = (self.H_loc // self.o_groups_loc) * self.D  # 4096
+        oa_outs = []
+        for gl in range(self.o_groups_loc):
+            g_rm = ttnn.slice(ao_flat, [0, 0, 0, gl * grp_w], [1, 1, t_pad, (gl + 1) * grp_w])
+            g_tile = ttnn.to_layout(g_rm, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(g_rm)
+            oa_outs.append(tp4.local_linear(g_tile, self.w_oa_groups[gl], fid))
+            ttnn.deallocate(g_tile)
+        del ao_flat
+        ttnn.deallocate(ao_p)
+        oa_cat = ttnn.concat(oa_outs, dim=3)
+        for t in oa_outs:
+            ttnn.deallocate(t)
+        y_part = tp4.local_linear(oa_cat, self.w_ob, fid)
+        ttnn.deallocate(oa_cat)
+        y = tp4.reduce_sum_mesh(y_part, self.chips) if self.chips > 1 else y_part
+        return ops.rows(y, t_pad if real_n > 1 else 1)
+
+    def _update_paged_one(self, pages, table, row_tile, idx: int) -> None:
+        import ttnn
+        pos_i32 = _to_dev_rep(self.dev, torch.tensor([idx], dtype=torch.int32), self.chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        shard = ttnn.interleaved_to_sharded(row_tile, self.cache_shard)
+        ttnn.experimental.paged_update_cache(pages, shard, update_idxs_tensor=pos_i32, page_table=table)
+        ttnn.deallocate(shard)
+        ttnn.deallocate(pos_i32)
+
+    def _compress_update_npu(self, x_dev, real_n: int, start_pos: int):
+        """100% on-NPU vectorized prefill + O(1) decode compressor -> writes directly to paged `self.comp_pages`."""
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        fid = ops.fidelity_for(self.fmt)
+        ckv = tp4.local_linear(x_dev, self.comp_wkv, fid)
+        cg = tp4.local_linear(x_dev, self.comp_wgate, fid)
+        ckv_rm = ttnn.to_layout(ckv, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(ckv)
+        cg_rm = ttnn.to_layout(cg, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(cg)
+        pdim = int(ckv_rm.shape[-1])
+
+        if start_pos == 0 and real_n >= self.comp_rate:
+            n_grp = real_n // self.comp_rate
+            cut = n_grp * self.comp_rate
+            # Vectorized batch compression of ALL n_grp groups in ONE shot (zero Python token loop!)
+            k_cut = ckv_rm if cut == int(ckv_rm.shape[2]) else ttnn.slice(ckv_rm, [0, 0, 0, 0], [1, 1, cut, pdim])
+            g_cut = cg_rm if cut == int(cg_rm.shape[2]) else ttnn.slice(cg_rm, [0, 0, 0, 0], [1, 1, cut, pdim])
+            k_4d_rm = ttnn.reshape(k_cut, (1, n_grp, self.comp_rate, pdim))
+            g_4d_rm = ttnn.reshape(g_cut, (1, n_grp, self.comp_rate, pdim))
+
+            if self.overlap:
+                kv_b_rm = ttnn.slice(k_4d_rm, [0, 0, 0, self.D], [1, n_grp, self.comp_rate, 2 * self.D])
+                g_b_rm = ttnn.slice(g_4d_rm, [0, 0, 0, self.D], [1, n_grp, self.comp_rate, 2 * self.D])
+                if n_grp == 1:
+                    del k_4d_rm, g_4d_rm
+                    if k_cut is not ckv_rm:
+                        ttnn.deallocate(k_cut); ttnn.deallocate(g_cut)
+                    kv_cat = ttnn.to_layout(kv_b_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(kv_b_rm)
+                    g_b_t = ttnn.to_layout(g_b_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(g_b_rm)
+                    g_cat = ttnn.add(g_b_t, self.comp_ape_b_dev); ttnn.deallocate(g_b_t)
+                else:
+                    kv_a_rm = ttnn.slice(k_4d_rm, [0, 0, 0, 0], [1, n_grp - 1, self.comp_rate, self.D])
+                    g_a_rm = ttnn.slice(g_4d_rm, [0, 0, 0, 0], [1, n_grp - 1, self.comp_rate, self.D])
+                    del k_4d_rm, g_4d_rm
+                    if k_cut is not ckv_rm:
+                        ttnn.deallocate(k_cut); ttnn.deallocate(g_cut)
+                    kv_a_sh = ttnn.concat([self._zero_grp_rm, kv_a_rm], dim=1); ttnn.deallocate(kv_a_rm)
+                    g_a_sh = ttnn.concat([self._neg_grp_rm, g_a_rm], dim=1); ttnn.deallocate(g_a_rm)
+                    kv_cat_rm = ttnn.concat([kv_a_sh, kv_b_rm], dim=2); ttnn.deallocate(kv_a_sh); ttnn.deallocate(kv_b_rm)
+                    g_cat_rm = ttnn.concat([g_a_sh, g_b_rm], dim=2); ttnn.deallocate(g_a_sh); ttnn.deallocate(g_b_rm)
+                    kv_cat = ttnn.to_layout(kv_cat_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(kv_cat_rm)
+                    g_cat_t = ttnn.to_layout(g_cat_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(g_cat_rm)
+                    g_cat = ttnn.add(g_cat_t, self.comp_ape_32_dev); ttnn.deallocate(g_cat_t)
+            else:
+                kv_cat = ttnn.to_layout(k_4d_rm, ttnn.TILE_LAYOUT); del k_4d_rm
+                g_raw = ttnn.to_layout(g_4d_rm, ttnn.TILE_LAYOUT); del g_4d_rm
+                if k_cut is not ckv_rm:
+                    ttnn.deallocate(k_cut); ttnn.deallocate(g_cut)
+                g_cat = ttnn.add(g_raw, self.comp_ape_dev); ttnn.deallocate(g_raw)
+
+            gt = ttnn.transpose(g_cat, 2, 3); ttnn.deallocate(g_cat)
+            wt = ttnn.softmax(gt, dim=3); ttnn.deallocate(gt)
+            w = ttnn.transpose(wt, 2, 3); ttnn.deallocate(wt)
+            prod = ttnn.multiply(kv_cat, w); ttnn.deallocate(kv_cat); ttnn.deallocate(w)
+            pooled_4 = ttnn.sum(prod, dim=2, keepdim=True); ttnn.deallocate(prod)  # [1, n_grp, 1, 512]
+            p_rm = ttnn.to_layout(pooled_4, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(pooled_4)
+            p_1n = ttnn.reshape(p_rm, (1, 1, n_grp, self.D))
+            c_pad = ((n_grp + TILE - 1) // TILE) * TILE
+            if c_pad > n_grp:
+                p_pad_rm = ttnn.pad(p_1n, [(0, 0), (0, 0), (0, c_pad - n_grp), (0, 0)], 0.0)
+                del p_1n; ttnn.deallocate(p_rm)
+                p_tile = ttnn.to_layout(p_pad_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(p_pad_rm)
+            else:
+                p_tile = ttnn.to_layout(p_1n, ttnn.TILE_LAYOUT); del p_1n; ttnn.deallocate(p_rm)
+
+            p_norm = ops.rms_norm(p_tile, self.comp_norm_w, self.eps); ttnn.deallocate(p_tile)
+            c_g = ttnn.slice(self.cos_cg_tile, [0, 0, 0, 0], [1, 1, c_pad, self.R])
+            s_g = ttnn.slice(self.sin_cg_tile, [0, 0, 0, 0], [1, 1, c_pad, self.R])
+            p_rot = _apply_trailing_rope_npu(p_norm, c_g, s_g, self.j64)
+            ttnn.deallocate(p_norm); ttnn.deallocate(c_g); ttnn.deallocate(s_g)
+            ttnn.experimental.paged_fill_cache(self.comp_pages, p_rot, self.comp_table, batch_idx=0)
+            ttnn.deallocate(p_rot)
+            self._n_comp = min(n_grp, self.max_comp)
+
+            # Keep only the final tail needed for upcoming decode steps
+            tail_start = (cut - self.comp_rate) if self.overlap else cut
+            for i in range(tail_start, real_n):
+                self._tail_kv_rows.append(ttnn.slice(ckv_rm, [0, 0, i, 0], [1, 1, i + 1, pdim]))
+                self._tail_g_rows.append(ttnn.slice(cg_rm, [0, 0, i, 0], [1, 1, i + 1, pdim]))
+            ttnn.deallocate(ckv_rm); ttnn.deallocate(cg_rm)
+            return
+
+        owned_ckv = True
+        for i in range(real_n):
+            if real_n == 1 and int(ckv_rm.shape[2]) == 1:
+                r_kv, r_g = ckv_rm, cg_rm
+                owned_ckv = False
+            else:
+                r_kv = ttnn.slice(ckv_rm, [0, 0, i, 0], [1, 1, i + 1, pdim])
+                r_g = ttnn.slice(cg_rm, [0, 0, i, 0], [1, 1, i + 1, pdim])
+            self._tail_kv_rows.append(r_kv)
+            self._tail_g_rows.append(r_g)
+            pos_after = start_pos + i + 1
+            if pos_after % self.comp_rate == 0:
+                g_idx = pos_after // self.comp_rate - 1
+                grp_pos = g_idx * self.comp_rate
+                cur_kv_rm = ttnn.concat(self._tail_kv_rows[-self.comp_rate :], dim=2)
+                cur_g_rm = ttnn.concat(self._tail_g_rows[-self.comp_rate :], dim=2)
+                if self.overlap:
+                    kv_b_rm = ttnn.slice(cur_kv_rm, [0, 0, 0, self.D], [1, 1, self.comp_rate, 2 * self.D])
+                    g_b_rm = ttnn.slice(cur_g_rm, [0, 0, 0, self.D], [1, 1, self.comp_rate, 2 * self.D])
+                    ttnn.deallocate(cur_kv_rm); ttnn.deallocate(cur_g_rm)
+                    if g_idx == 0:
+                        kv_cat = ttnn.to_layout(kv_b_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(kv_b_rm)
+                        g_b_t = ttnn.to_layout(g_b_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(g_b_rm)
+                        g_cat = ttnn.add(g_b_t, self.comp_ape_b_dev); ttnn.deallocate(g_b_t)
+                    else:
+                        pkv_rm = ttnn.concat(self._tail_kv_rows[-2 * self.comp_rate : -self.comp_rate], dim=2)
+                        pg_rm = ttnn.concat(self._tail_g_rows[-2 * self.comp_rate : -self.comp_rate], dim=2)
+                        kv_a_rm = ttnn.slice(pkv_rm, [0, 0, 0, 0], [1, 1, self.comp_rate, self.D])
+                        g_a_rm = ttnn.slice(pg_rm, [0, 0, 0, 0], [1, 1, self.comp_rate, self.D])
+                        ttnn.deallocate(pkv_rm); ttnn.deallocate(pg_rm)
+                        kv_cat_rm = ttnn.concat([kv_a_rm, kv_b_rm], dim=2); ttnn.deallocate(kv_a_rm); ttnn.deallocate(kv_b_rm)
+                        g_cat_rm = ttnn.concat([g_a_rm, g_b_rm], dim=2); ttnn.deallocate(g_a_rm); ttnn.deallocate(g_b_rm)
+                        kv_cat = ttnn.to_layout(kv_cat_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(kv_cat_rm)
+                        g_cat_t = ttnn.to_layout(g_cat_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(g_cat_rm)
+                        g_cat = ttnn.add(g_cat_t, self.comp_ape_32_dev); ttnn.deallocate(g_cat_t)
+                    while len(self._tail_kv_rows) > self.comp_rate:
+                        ttnn.deallocate(self._tail_kv_rows.pop(0))
+                        ttnn.deallocate(self._tail_g_rows.pop(0))
+                else:
+                    kv_cat = ttnn.to_layout(cur_kv_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(cur_kv_rm)
+                    g_t = ttnn.to_layout(cur_g_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(cur_g_rm)
+                    g_cat = ttnn.add(g_t, self.comp_ape_dev); ttnn.deallocate(g_t)
+                    for t in self._tail_kv_rows:
+                        ttnn.deallocate(t)
+                    for t in self._tail_g_rows:
+                        ttnn.deallocate(t)
+                    self._tail_kv_rows = []
+                    self._tail_g_rows = []
+                gt = ttnn.transpose(g_cat, 2, 3); ttnn.deallocate(g_cat)
+                wt = ttnn.softmax(gt, dim=3); ttnn.deallocate(gt)
+                w = ttnn.transpose(wt, 2, 3); ttnn.deallocate(wt)
+                prod = ttnn.multiply(kv_cat, w); ttnn.deallocate(kv_cat); ttnn.deallocate(w)
+                pooled = ttnn.sum(prod, dim=2, keepdim=True); ttnn.deallocate(prod)  # [1, 1, 1, 512]
+                p_norm = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
+                pos_u = _to_dev_rep(self.dev, torch.tensor([[grp_pos]], dtype=torch.int32).to(torch.uint32), self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                c_g = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.cos_c_rm, layout=ttnn.TILE_LAYOUT))
+                s_g = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.sin_c_rm, layout=ttnn.TILE_LAYOUT))
+                ttnn.deallocate(pos_u)
+                p_rot = _apply_trailing_rope_npu(p_norm, c_g, s_g, self.j64); ttnn.deallocate(p_norm); ttnn.deallocate(c_g); ttnn.deallocate(s_g)
+                if self._n_comp < self.max_comp:
+                    self._update_paged_one(self.comp_pages, self.comp_table, p_rot, self._n_comp)
+                    self._n_comp += 1
+                ttnn.deallocate(p_rot)
+        if owned_ckv:
+            ttnn.deallocate(ckv_rm)
+            ttnn.deallocate(cg_rm)
+
+    def forward(self, x_dev, real_n: int, start_pos: int):
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        fid = ops.fidelity_for(self.fmt)
+        t_pad = int(x_dev.shape[-2])
+        qa_raw = tp4.local_linear(x_dev, self.w_qa, fid)
+        qa = tp4.fast_rms_norm(qa_raw, self.q_norm_w, self.eps); ttnn.deallocate(qa_raw)
+        qb_flat = tp4.local_linear(qa, self.w_qb, fid); ttnn.deallocate(qa)
+        kv_raw = tp4.local_linear(x_dev, self.w_kv, fid)
+        kv = tp4.fast_rms_norm(kv_raw, self.kv_norm_w, self.eps); ttnn.deallocate(kv_raw)
+
+        # Reshape Q [1, 1, t_pad, 16*512] -> [1, 16, t_pad, 512] TILE + unweighted RMSNorm
+        qb_rm = ttnn.to_layout(qb_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qb_flat)
+        qb_4 = ttnn.permute(ttnn.reshape(qb_rm, (1, t_pad, self.H_loc, self.D)), (0, 2, 1, 3)); ttnn.deallocate(qb_rm)
+        q_t = ttnn.to_layout(qb_4, ttnn.TILE_LAYOUT); ttnn.deallocate(qb_4)
+        q_n = ops.rms_norm(q_t, None, self.eps); ttnn.deallocate(q_t)
+
+        # Fetch cos/sin [1, 1, t_pad, 64] on NPU
+        if real_n == 1:
+            pos_u = _to_dev_rep(self.dev, torch.tensor([[start_pos]], dtype=torch.int32).to(torch.uint32), self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            cos_q = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.cos_rm, layout=ttnn.TILE_LAYOUT))
+            sin_q = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.sin_rm, layout=ttnn.TILE_LAYOUT))
+            ttnn.deallocate(pos_u)
+        else:
+            cos_q = ttnn.slice(self.cos_tile, [0, 0, start_pos, 0], [1, 1, start_pos + t_pad, self.R])
+            sin_q = ttnn.slice(self.sin_tile, [0, 0, start_pos, 0], [1, 1, start_pos + t_pad, self.R])
+
+        q_rot = _apply_trailing_rope_npu(q_n, cos_q, sin_q, self.j64); ttnn.deallocate(q_n)
+        kv_rot = _apply_trailing_rope_npu(kv, cos_q, sin_q, self.j64); ttnn.deallocate(kv)
+
+        # O(1) tiled KV cache update (ZERO layout conversion, ZERO per-pos kernel recompile!)
+        if start_pos == 0 and real_n > 1:
+            ttnn.experimental.paged_fill_cache(self.kv_pages, kv_rot, self.kv_table, batch_idx=0)
+        elif real_n == 1:
+            self._update_paged_one(self.kv_pages, self.kv_table, kv_rot, start_pos)
+        else:
+            ttnn.experimental.paged_fill_cache(self.kv_pages, kv_rot, self.kv_table, batch_idx=0)
+        ttnn.deallocate(kv_rot)
+        self._seen = start_pos + real_n
+
+        if self.has_comp:
+            self._compress_update_npu(x_dev, real_n, start_pos)
+
+        # Pure TILE-aligned slice of sliding window + compressed cache (zero ROW_MAJOR roundtrip!)
+        sl_start = max(0, self._seen - self.window - real_n + 1)
+        sl_t0 = (sl_start // TILE) * TILE
+        sl_t1 = ((self._seen + TILE - 1) // TILE) * TILE
+        kv_seq_t = ttnn.reshape(self.kv_pages, (1, 1, self.n_kv_pages * TILE, self.D))
+        kv_sl_tile = ttnn.slice(kv_seq_t, [0, 0, sl_t0, 0], [1, 1, sl_t1, self.D])
+        del kv_seq_t
+        sl_tlen = sl_t1 - sl_t0
+
+        n_comp = self._n_comp if self.has_comp else 0
+        if n_comp > 0:
+            c_pad = ((n_comp + TILE - 1) // TILE) * TILE
+            c_seq_t = ttnn.reshape(self.comp_pages, (1, 1, self.n_comp_pages * TILE, self.D))
+            c_tile = ttnn.slice(c_seq_t, [0, 0, 0, 0], [1, 1, c_pad, self.D])
+            del c_seq_t
+            kv_all_tile = ttnn.concat([kv_sl_tile, c_tile], dim=2)
+            ttnn.deallocate(kv_sl_tile); ttnn.deallocate(c_tile)
+        else:
+            c_pad = 0
+            kv_all_tile = kv_sl_tile
+        s_pad = sl_tlen + c_pad
+
+        # Exact causal + sliding + compressed mask [1, 1, t_pad, s_pad] (masks unused tile-pad cols cleanly)
+        mask = torch.full((1, 1, t_pad, s_pad), -1e9, dtype=torch.bfloat16)
+        q_pos = torch.arange(start_pos, start_pos + real_n).unsqueeze(1)
+        k_sl_pos = torch.arange(sl_t0, sl_t1).unsqueeze(0)
+        sl_ok = (k_sl_pos >= sl_start) & (k_sl_pos < self._seen) & (k_sl_pos <= q_pos) & (k_sl_pos > (q_pos - self.window))
+        mask[0, 0, :real_n, :sl_tlen] = torch.where(sl_ok, torch.tensor(0.0, dtype=torch.bfloat16), torch.tensor(-1e9, dtype=torch.bfloat16))
+        if n_comp > 0:
+            c_idx = torch.arange(c_pad).unsqueeze(0)
+            c_ok = (c_idx < n_comp) & (c_idx < ((q_pos + 1) // self.comp_rate))
+            mask[0, 0, :real_n, sl_tlen : sl_tlen + c_pad] = torch.where(c_ok, torch.tensor(0.0, dtype=torch.bfloat16), torch.tensor(-1e9, dtype=torch.bfloat16))
+        mask_dev = _to_dev_rep(self.dev, mask, self.chips)
+
+        ao = self._sink_attn_npu(q_rot, kv_all_tile, mask_dev)
+        ttnn.deallocate(q_rot); ttnn.deallocate(kv_all_tile); ttnn.deallocate(mask_dev)
+        out = self._finish_output_npu(ao, cos_q, sin_q, t_pad, real_n)
+        ttnn.deallocate(cos_q); ttnn.deallocate(sin_q)
+        return out
+
+
+class BlackholeDeepseekV4MoE:
+    """100% on-NPU DeepseekV4MoE: on-NPU router + stock `strata_moe` EP4 + TP4 `BlackholeSwiGLUClamped`."""
+
+    def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, h128):
+        import ttnn
+        from tt_strata.kernels import strata_moe as sm
+        from .bh_kda_mla import BlackholeSwiGLUClamped
+        from . import bh_tp4_ops as tp4
+
+        c = store.cfg
+        self.dev = dev
+        self.chips = chips
+        self.lid = lid
+        self.H = int(c["hidden_size"])
+        self.I = int(c["moe_intermediate_size"])
+        self.E = int(c["n_routed_experts"])
+        self.k = int(c["num_experts_per_tok"])
+        self.scale = float(c["routed_scaling_factor"])
+        self.limit = float(c.get("swiglu_limit", 10.0))
+        self.is_hash = lid < int(c.get("num_hash_layers", 3))
+        self.h128 = h128
+
+        self.w_gate = tp4.replicated_matrix(dev, store.get_layer(lid, "ffn.gate.weight"), "bf16", chips)
+        if self.is_hash:
+            t2e = store.get_layer(lid, "ffn.gate.tid2eid").to(torch.int32)  # [V, 6], values in [0, 255] (bit-exact in bf16!)
+            pad_t2e = torch.zeros((t2e.shape[0], 32), dtype=torch.bfloat16)
+            pad_t2e[:, : self.k] = t2e.to(torch.bfloat16)
+            self.tid2eid_dev = _to_dev_rep(dev, pad_t2e, chips, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            self.bias_dev = None
+        else:
+            self.tid2eid_dev = None
+            b = store.get_layer(lid, "ffn.gate.bias").to(torch.bfloat16).reshape(1, 1, 1, self.E).contiguous()
+            self.bias_dev = _to_dev_rep(dev, b, chips)
+
+        m_k = torch.zeros((1, 1, 1, 32), dtype=torch.bfloat16)
+        m_k[0, 0, 0, : self.k] = 1.0
+        self.mask_k6 = _to_dev_rep(dev, m_k, chips)
+
+        self.shared_mlp = BlackholeSwiGLUClamped(
+            dev,
+            store.get_layer(lid, "ffn.shared_experts.w1.weight"),
+            store.get_layer(lid, "ffn.shared_experts.w3.weight"),
+            store.get_layer(lid, "ffn.shared_experts.w2.weight"),
+            fmt="bfp8",
+            swiglu_limit=self.limit,
+            chips=chips,
+        )
+        self.P = sm.pack_layer_from_mixed_store(
+            dev,
+            store.expert_prefix(lid),
+            H=self.H,
+            I=self.I,
+            E=self.E,
+            chips=chips,
+            act_mode="swiglu",
+            alloc_inv_sxd=False,
+        )
+
+    def _route_npu(self, x_dev, real_n: int, tok_ids_dev):
+        """100% on-NPU `sqrtsoftplus` + `tid2eid` / `noaux_tc` top-6 router -> `(ids_rm [1,1,real_n,32] u16, w_rm bf16)`."""
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        logits = tp4.local_linear(x_dev, self.w_gate, "hifi4")  # [1, 1, t_pad, 256]
+        sp = ttnn.softplus(logits); ttnn.deallocate(logits)
+        scores = ttnn.sqrt(sp); ttnn.deallocate(sp)
+
+        if self.is_hash:
+            idx_e = ttnn.embedding(tok_ids_dev, self.tid2eid_dev, layout=ttnn.TILE_LAYOUT)
+            t_in = int(idx_e.shape[1])
+            idx_bf = ttnn.reshape(idx_e, (1, 1, t_in, 32))
+            if t_in > int(scores.shape[2]):
+                idx_sl = ttnn.slice(idx_bf, [0, 0, 0, 0], [1, 1, int(scores.shape[2]), 32])
+                del idx_bf
+                ttnn.deallocate(idx_e)
+                idx_bf = idx_sl
+            idx32 = ttnn.typecast(idx_bf, ttnn.uint32)
+            idx_u16 = ttnn.typecast(idx_bf, ttnn.uint16)
+            ttnn.deallocate(idx_bf)
+        else:
+            biased = ttnn.add(scores, self.bias_dev)
+            _, idx_u16 = ttnn.topk(biased, k=32, dim=3, largest=True, sorted=True)
+            ttnn.deallocate(biased)
+            idx32 = ttnn.typecast(idx_u16, ttnn.uint32)
+
+        w_raw = ttnn.gather(scores, dim=3, index=idx32)
+        ttnn.deallocate(scores); ttnn.deallocate(idx32)
+        w_m = ttnn.multiply(w_raw, self.mask_k6); ttnn.deallocate(w_raw)
+        w_sum = ttnn.sum(w_m, dim=3, keepdim=True)
+        w_inv = ttnn.multiply(ttnn.reciprocal(ttnn.add(w_sum, 1e-20)), self.scale)
+        ttnn.deallocate(w_sum)
+        w_norm = ttnn.multiply(w_m, w_inv); ttnn.deallocate(w_m); ttnn.deallocate(w_inv)
+
+        mc = ttnn.L1_MEMORY_CONFIG if real_n == 1 else ttnn.DRAM_MEMORY_CONFIG
+        ids_rm_all = ttnn.to_layout(idx_u16, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(idx_u16)
+        w_rm_all = ttnn.to_layout(w_norm, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(w_norm)
+        if int(ids_rm_all.shape[2]) > real_n:
+            ids_sl = ttnn.slice(ids_rm_all, [0, 0, 0, 0], [1, 1, real_n, 32]); ttnn.deallocate(ids_rm_all)
+            w_sl = ttnn.slice(w_rm_all, [0, 0, 0, 0], [1, 1, real_n, 32]); ttnn.deallocate(w_rm_all)
+            ids_rm_all, w_rm_all = ids_sl, w_sl
+        if real_n == 1:
+            if ids_rm_all.memory_config() != mc:
+                ids_out = ttnn.to_memory_config(ids_rm_all, mc)
+                ttnn.deallocate(ids_rm_all)
+            else:
+                ids_out = ids_rm_all
+            if w_rm_all.memory_config() != mc:
+                w_out = ttnn.to_memory_config(w_rm_all, mc)
+                ttnn.deallocate(w_rm_all)
+            else:
+                w_out = w_rm_all
+            return ids_out, w_out
+        return ids_rm_all, w_rm_all
+
+    def decode(self, x_row, tok_ids_dev):
+        import ttnn
+        from tt_strata.kernels import strata_moe as sm
+
+        ids_d, w_d = self._route_npu(x_row, 1, tok_ids_dev)
+        yr_loc = sm.moe_layer_ep(
+            x_row, self.P, ids_d, w_d, self.k, self.h128,
+            swiglu_limit=self.limit, act_mode="swiglu", reduce=False, memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(ids_d); ttnn.deallocate(w_d)
+        ys_loc = self.shared_mlp.forward_partial(x_row, rows=1, out_mc=ttnn.L1_MEMORY_CONFIG)
+        y_loc = ttnn.add(yr_loc, ys_loc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
+        return sm.reduce_sum_mesh(y_loc, self.chips) if self.chips > 1 else y_loc
+
+    def prefill(self, x_tile, real_n: int, tok_ids_dev):
+        import ttnn
+        from tensix_runner import ops
+        from tt_strata.kernels import strata_moe as sm
+        from tt_strata.kernels import strata_moe_prefill as smp
+
+        t_pad = int(x_tile.shape[-2])
+        ids_rm, w_rm = self._route_npu(x_tile, real_n, tok_ids_dev)
+        yr_loc = smp.moe_prefill_mckp_ep(
+            x_tile, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.h128,
+            gu_exp_cpb=3, swiglu_limit=self.limit, act_mode="swiglu", reduce=False,
+        )
+        ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
+        ys_loc = self.shared_mlp.forward_partial(x_tile, rows=t_pad)
+        y_loc = ttnn.add(yr_loc, ys_loc); ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
+        y = sm.reduce_sum_mesh(y_loc, self.chips) if self.chips > 1 else y_loc
+        return ops.rows(y, t_pad)
+
+
+class Intellect4StrataHost:
+    def __init__(self, store: Intellect4Store, dev, *, chips: int = 4, max_seq: int = 4096, attn_fmt: str = "bfp8", max_layers: int | None = None):
+        import ttnn
+        from tensix_runner import ops
+        from tt_strata.kernels import strata_moe as sm
+        from .bh_kda_mla import BlackholeSinkhornMHC
+        from . import bh_tp4_ops as tp4
+
+        self.store = store
+        self.dev = dev
+        self.chips = chips
+        self.cfg = store.cfg
+        self.H = int(self.cfg["hidden_size"])
+        self.hc_mult = int(self.cfg["hc_mult"])
+        self.hc_eps = float(self.cfg["hc_eps"])
+        self.eps = float(self.cfg["rms_norm_eps"])
+        self.vocab = int(self.cfg["vocab_size"])
+        self.n_layers = min(int(self.cfg["num_hidden_layers"]), max_layers) if max_layers else int(self.cfg["num_hidden_layers"])
+
+        t0 = time.perf_counter()
+        self.embed_w = ttnn.as_tensor(
+            store.get_global("embed.weight").to(torch.bfloat16).contiguous(),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG, **tp4.rep_kw(dev, chips),
+        )
+        self.final_norm_w = ops.norm_weight(dev, store.get_global("norm.weight"), offset=0.0)
+        hw = store.get_global("head.weight").to(torch.bfloat16)
+        v_pad = max(((self.vocab + chips * TILE - 1) // (chips * TILE)) * (chips * TILE), chips * 32768)
+        if hw.shape[0] < v_pad:
+            pad_w = torch.zeros((v_pad - hw.shape[0], hw.shape[1]), dtype=hw.dtype)
+            hw = torch.cat([hw, pad_w], dim=0).contiguous()
+        self.lm_head = tp4.sharded_col_lm_head(dev, hw, "bfp8", chips)
+        self.v_loc = v_pad // chips
+
+        # 100% on-NPU HyperHead collapse parameters
+        hh_fn = torch.zeros((TILE, self.hc_mult * self.H), dtype=torch.bfloat16)
+        hh_fn[: self.hc_mult] = store.get_global("hc_head_fn").to(torch.bfloat16)
+        self.hc_head_fn_t = _to_dev_rep(dev, hh_fn.T.reshape(1, 1, self.hc_mult * self.H, TILE).contiguous(), chips)
+        hh_b = torch.zeros((1, 1, 1, TILE), dtype=torch.bfloat16)
+        hh_b[0, 0, 0, : self.hc_mult] = store.get_global("hc_head_base").to(torch.bfloat16)
+        self.hc_head_base_dev = _to_dev_rep(dev, hh_b, chips)
+        self.hc_head_scale = float(store.get_global("hc_head_scale").float().item())
+        hh_mask = torch.zeros((1, 1, 1, TILE), dtype=torch.bfloat16)
+        hh_mask[0, 0, 0, : self.hc_mult] = 1.0
+        self.hc_head_mask = _to_dev_rep(dev, hh_mask, chips)
+
+        rope_dev = _build_dsv4_rope_dev(dev, chips, self.cfg, max_seq)
+        j64 = _make_j64_dev(dev, chips, int(self.cfg["qk_rope_head_dim"]))
+        self.h128 = sm.fwht128_matrix(dev)
+
+        self.layers = []
+        for l in range(self.n_layers):
+            self.layers.append({
+                "attn_hc": BlackholeSinkhornMHC(
+                    dev, chips,
+                    store.get_layer(l, "hc_attn_fn"),
+                    store.get_layer(l, "hc_attn_base"),
+                    store.get_layer(l, "hc_attn_scale"),
+                    hc_mult=self.hc_mult, iters=int(self.cfg["hc_sinkhorn_iters"]),
+                    hc_eps=self.hc_eps, rms_eps=self.eps,
+                ),
+                "ffn_hc": BlackholeSinkhornMHC(
+                    dev, chips,
+                    store.get_layer(l, "hc_ffn_fn"),
+                    store.get_layer(l, "hc_ffn_base"),
+                    store.get_layer(l, "hc_ffn_scale"),
+                    hc_mult=self.hc_mult, iters=int(self.cfg["hc_sinkhorn_iters"]),
+                    hc_eps=self.hc_eps, rms_eps=self.eps,
+                ),
+                "attn_norm": ops.norm_weight(dev, store.get_layer(l, "attn_norm.weight"), offset=0.0),
+                "ffn_norm": ops.norm_weight(dev, store.get_layer(l, "ffn_norm.weight"), offset=0.0),
+                "attn": BlackholeDeepseekV4Attention(dev, chips, store, l, max_seq=max_seq, rope_dev=rope_dev, j64=j64, attn_fmt=attn_fmt),
+                "moe": BlackholeDeepseekV4MoE(dev, chips, store, l, self.h128),
+            })
+            if (l + 1) % 8 == 0 or l == self.n_layers - 1:
+                print(f"[intellect4_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
+
+    def reset_states(self) -> None:
+        for lay in self.layers:
+            lay["attn"].reset()
+
+    def _ids_and_embed(self, ids: list[int], *, pad_to_tile: bool = True):
+        import ttnn
+
+        real_n = len(ids)
+        raw_ids = list(ids)
+        t_pad = ((real_n + TILE - 1) // TILE) * TILE
+        if t_pad > real_n:
+            raw_ids.extend([0] * (t_pad - real_n))
+        t_ids = _to_dev_rep(
+            self.dev, torch.tensor([raw_ids], dtype=torch.int32).to(torch.uint32),
+            self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        e = ttnn.embedding(t_ids, self.embed_w, layout=ttnn.TILE_LAYOUT)
+        if pad_to_tile:
+            return t_ids, ttnn.reshape(e, (1, 1, t_pad, self.H))
+        return t_ids, ttnn.reshape(e, (1, 1, real_n, self.H), (1, 1, t_pad, self.H))
+
+    def _hyper_head_and_lm_npu(self, hyper_4xh):
+        """100% on-NPU HyperHead collapse + final RMSNorm + TP4 `lm_head_fast_top1`."""
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        h_rm = ttnn.to_layout(hyper_4xh, ttnn.ROW_MAJOR_LAYOUT)
+        if int(h_rm.shape[2]) > self.hc_mult:
+            h_4 = ttnn.slice(h_rm, [0, 0, 0, 0], [1, 1, self.hc_mult, self.H])
+            ttnn.deallocate(h_rm)
+        else:
+            h_4 = h_rm
+        h_32_rm = ttnn.pad(h_4, [(0, 0), (0, 0), (0, TILE - self.hc_mult), (0, 0)], 0.0)
+        h_32_t = ttnn.to_layout(h_32_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(h_32_rm)
+        flat_rm = ttnn.reshape(h_4, (1, 1, 1, self.hc_mult * self.H))
+        flat_t = ttnn.to_layout(flat_rm, ttnn.TILE_LAYOUT)
+        del flat_rm
+        ttnn.deallocate(h_4)
+        flat_n = ops.rms_norm(flat_t, None, self.eps); ttnn.deallocate(flat_t)
+        mix = ttnn.matmul(flat_n, self.hc_head_fn_t); ttnn.deallocate(flat_n)  # [1, 1, 1, 32]
+        scaled = ttnn.add(ttnn.multiply(mix, self.hc_head_scale), self.hc_head_base_dev); ttnn.deallocate(mix)
+        pre_all = ttnn.add(ttnn.sigmoid(scaled), self.hc_eps); ttnn.deallocate(scaled)
+        pre_m = ttnn.multiply(pre_all, self.hc_head_mask); ttnn.deallocate(pre_all)  # [1, 1, 1, 32]
+        h_last = ttnn.matmul(pre_m, h_32_t); ttnn.deallocate(pre_m); ttnn.deallocate(h_32_t)  # [1, 1, 1, H]
+
+        hn = tp4.fast_rms_norm(h_last, self.final_norm_w, self.eps); ttnn.deallocate(h_last)
+        max16, v_loc = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
+        if max16 is not None:
+            tok_id = tp4.decode_local_max16_host(max16, v_loc, self.chips); ttnn.deallocate(max16)
+            if 0 <= tok_id < self.vocab:
+                ttnn.deallocate(hn)
+                return int(tok_id)
+        logits = tp4.lm_head_linear(hn, self.lm_head, self.chips, fidelity="hifi4"); ttnn.deallocate(hn)
+        lg_sl = ttnn.slice(logits, [0, 0, 0, 0], [1, 1, 1, self.vocab]); ttnn.deallocate(logits)
+        tok_d = ttnn.argmax(lg_sl, dim=3); ttnn.deallocate(lg_sl)
+        tok_id = int(tp4.read_first(tok_d, self.chips).reshape(-1)[0].item()); ttnn.deallocate(tok_d)
+        return tok_id
+
+    def prefill(self, ids: list[int]) -> int:
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        self.reset_states()
+        real_n = len(ids)
+        t_ids, e = self._ids_and_embed(ids, pad_to_tile=True)
+        streams = tuple(ttnn.clone(e) if s > 0 else e for s in range(self.hc_mult))
+        for lay in self.layers:
+            mhc_a, col_a = lay["attn_hc"].collapse_batch(streams)
+            xn = tp4.fast_rms_norm(col_a, lay["attn_norm"], self.eps); ttnn.deallocate(col_a)
+            ao = lay["attn"].forward(xn, real_n, 0); ttnn.deallocate(xn)
+            streams = lay["attn_hc"].inject_batch(streams, ao, mhc_a)
+
+            mhc_f, col_f = lay["ffn_hc"].collapse_batch(streams)
+            xm = tp4.fast_rms_norm(col_f, lay["ffn_norm"], self.eps); ttnn.deallocate(col_f)
+            mo = lay["moe"].prefill(xm, real_n, t_ids); ttnn.deallocate(xm)
+            streams = lay["ffn_hc"].inject_batch(streams, mo, mhc_f)
+        ttnn.deallocate(t_ids)
+
+        last_rows = []
+        for s in streams:
+            s_rm = ttnn.to_layout(s, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(s)
+            if int(s_rm.shape[2]) > 1:
+                r_rm = ttnn.slice(s_rm, [0, 0, real_n - 1, 0], [1, 1, real_n, self.H]); ttnn.deallocate(s_rm)
+            else:
+                r_rm = s_rm
+            last_rows.append(r_rm)
+        st4_rm = ttnn.concat(last_rows, dim=2)
+        for r_rm in last_rows:
+            ttnn.deallocate(r_rm)
+        st4 = ttnn.to_layout(st4_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(st4_rm)
+        tok = self._hyper_head_and_lm_npu(st4)
+        ttnn.deallocate(st4)
+        return tok
+
+    def decode_step(self, tok_id: int, pos_int: int) -> int:
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        t_ids, e = self._ids_and_embed([tok_id], pad_to_tile=False)
+        e_rm = ttnn.to_layout(e, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(e)
+        if int(e_rm.shape[2]) > 1:
+            e1_rm = ttnn.slice(e_rm, [0, 0, 0, 0], [1, 1, 1, self.H]); ttnn.deallocate(e_rm)
+        else:
+            e1_rm = e_rm
+        st4_rm = ttnn.concat([e1_rm] * self.hc_mult, dim=2); ttnn.deallocate(e1_rm)
+        hyper = ttnn.to_layout(st4_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(st4_rm)
+
+        for lay in self.layers:
+            post_a, comb_a, col_a = lay["attn_hc"].collapse(hyper)
+            xn = tp4.fast_rms_norm(col_a, lay["attn_norm"], self.eps); ttnn.deallocate(col_a)
+            ao = lay["attn"].forward(xn, 1, pos_int); ttnn.deallocate(xn)
+            hyper = lay["attn_hc"].inject(hyper, ao, post_a, comb_a)
+
+            post_f, comb_f, col_f = lay["ffn_hc"].collapse(hyper)
+            xm = tp4.fast_rms_norm(col_f, lay["ffn_norm"], self.eps); ttnn.deallocate(col_f)
+            mo = lay["moe"].decode(xm, t_ids); ttnn.deallocate(xm)
+            hyper = lay["ffn_hc"].inject(hyper, mo, post_f, comb_f)
+        ttnn.deallocate(t_ids)
+
+        tok = self._hyper_head_and_lm_npu(hyper)
+        ttnn.deallocate(hyper)
+        return tok
+
+    def generate(self, prompt_ids: list[int], max_new_tokens: int = 128, eos_ids: set[int] | None = None) -> tuple[list[int], dict]:
+        eos = eos_ids or set()
+        t0 = time.perf_counter()
+        nxt = self.prefill(prompt_ids)
+        t_pp = time.perf_counter() - t0
+        gen = [nxt]
+        pos = len(prompt_ids)
+        t_dec0 = time.perf_counter()
+        for _ in range(max_new_tokens - 1):
+            if nxt in eos:
+                break
+            nxt = self.decode_step(nxt, pos)
+            gen.append(nxt)
+            pos += 1
+        t_dec = time.perf_counter() - t_dec0
+        return gen, {
+            "prompt_tokens": len(prompt_ids),
+            "gen_tokens": len(gen),
+            "ttft_s": round(t_pp, 3),
+            "pp_tok_s": round(len(prompt_ids) / max(t_pp, 1e-6), 2),
+            "tg_tok_s": round(max(len(gen) - 1, 0) / max(t_dec, 1e-6), 2),
+            "dec_s": round(t_dec, 3),
+        }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--store", type=Path, required=True)
+    ap.add_argument("--dense-dir", type=Path, default=None)
+    ap.add_argument("--chips", type=int, default=4)
+    ap.add_argument("--max-seq", type=int, default=4096)
+    ap.add_argument("--max-layers", type=int, default=None)
+    ap.add_argument("--mode", choices=("bench", "generate", "serve"), default="bench")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=20000)
+    ap.add_argument("--model-id", default="PrimeIntellect/INTELLECT-4")
+    ap.add_argument("--prompt", default="Say hello in one sentence.")
+    ap.add_argument("--max-new-tokens", type=int, default=128)
+    ap.add_argument("--out", type=Path, default=None)
+    args = ap.parse_args()
+
+    os.environ.setdefault("STRATA_FAST_LINEAR", "1")
+    os.environ.setdefault("STRATA_FAST_RMSNORM", "1")
+    os.environ.setdefault("STRATA_FAST_HEAD", "1")
+    os.environ.setdefault("STRATA_CCL_MODE", "ag_r4")
+    os.environ.setdefault("STRATA_CCL_L1", "1")
+
+    import ttnn
+    from transformers import AutoTokenizer
+    from . import bh_tp4_ops as tp4
+    from .ling32_runner import PowerSampler, dram_usage_summary
+
+    store = Intellect4Store(args.store, dense_dir=args.dense_dir)
+    tok = AutoTokenizer.from_pretrained(str(args.store))
+    eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
+    dev = tp4.open_mesh(chips=args.chips, trace_region_size=0)
+    try:
+        host = Intellect4StrataHost(store, dev, chips=args.chips, max_seq=args.max_seq, max_layers=args.max_layers)
+        if args.mode == "generate":
+            ids = _chat_ids(tok, [{"role": "user", "content": args.prompt}])
+            gids, st = host.generate(ids, max_new_tokens=args.max_new_tokens, eos_ids=eos)
+            print("=== OUTPUT ===\n" + tok.decode(gids, skip_special_tokens=True))
+            print("=== STATS ===\n" + json.dumps(st, indent=2))
+        elif args.mode == "serve":
+            import threading
+            from http.server import BaseHTTPRequestHandler, HTTPServer
+
+            _lock = threading.Lock()
+            _ = host.generate([1, 2, 3, 4], max_new_tokens=2, eos_ids=set())
+
+            class _Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *a):
+                    pass
+
+                def _json(self, code: int, obj: dict) -> None:
+                    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    if self.path == "/health":
+                        self._json(200, {"status": "ok", "model": args.model_id})
+                    elif self.path == "/v1/models":
+                        self._json(200, {"object": "list", "data": [{"id": args.model_id, "object": "model"}]})
+                    else:
+                        self._json(404, {"error": "not found"})
+
+                def do_POST(self):
+                    if self.path != "/v1/chat/completions":
+                        self._json(404, {"error": "not found"})
+                        return
+                    n = int(self.headers.get("Content-Length", "0"))
+                    req = json.loads(self.rfile.read(n).decode("utf-8"))
+                    msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "")}]
+                    max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or args.max_new_tokens)
+                    with _lock:
+                        ids = _chat_ids(tok, msgs)
+                        gids, st = host.generate(ids, max_new_tokens=max_tok, eos_ids=eos)
+                        txt = tok.decode(gids, skip_special_tokens=True)
+                    self._json(200, {
+                        "id": f"chatcmpl-{int(time.time())}",
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": req.get("model") or args.model_id,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": txt}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": st["prompt_tokens"],
+                            "completion_tokens": st["gen_tokens"],
+                            "total_tokens": st["prompt_tokens"] + st["gen_tokens"],
+                        },
+                    })
+
+            srv = HTTPServer((args.host, args.port), _Handler)
+            print(f"[intellect4-strata] Listening on http://{args.host}:{args.port} ({args.model_id})", flush=True)
+            srv.serve_forever()
+        else:
+            pp_ids = ([1] + list(range(100, 611)))[:512]
+            t_w0 = time.perf_counter()
+            _ = host.generate([1, 2, 3, 4], max_new_tokens=4, eos_ids=set())
+            print(f"[intellect4_strata] Warmup 4-tok done ({time.perf_counter()-t_w0:.1f}s)", flush=True)
+            t_w1 = time.perf_counter()
+            _ = host.generate(pp_ids, max_new_tokens=2, eos_ids=set())
+            print(f"[intellect4_strata] Warmup pp512 done ({time.perf_counter()-t_w1:.1f}s)", flush=True)
+            pwr = PowerSampler(4.0)
+            pwr.start()
+            t0 = time.perf_counter()
+            _, st_bench = host.generate(pp_ids, max_new_tokens=128, eos_ids=set())
+            t1 = time.perf_counter()
+            p_res = pwr.stop_and_summarize(t0, t1, st_bench["gen_tokens"])
+            print(f"[intellect4_strata] Bench pp512+tg128 done: {st_bench} | {p_res}", flush=True)
+
+            checks = []
+            passed = 0
+            for name, q, needles in ANS7:
+                ids = _chat_ids(tok, [{"role": "user", "content": q}])
+                gids, _ = host.generate(ids, max_new_tokens=64, eos_ids=eos)
+                txt = tok.decode(gids, skip_special_tokens=True)
+                ok = any(n in txt.lower() for n in needles)
+                passed += int(ok)
+                checks.append({"name": name, "pass": ok, "reply": txt[:160]})
+                print(f"[intellect4_strata] ans7 {name}: {'PASS' if ok else 'FAIL'} -> {txt[:80]!r}", flush=True)
+            out = {
+                "model": "PrimeIntellect/INTELLECT-4",
+                "revision": "05bf9276cb6d",
+                "codec": "MCKP_2.95",
+                "chips": args.chips,
+                "bench_pp512_tg128": st_bench,
+                "power": p_res,
+                "dram": dram_usage_summary(dev),
+                "ans7": f"{passed}/{len(ANS7)}",
+                "checks": checks,
+            }
+            print(json.dumps(out, indent=2, ensure_ascii=False), flush=True)
+            if args.out:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
+    finally:
+        if args.chips > 1:
+            ttnn.close_mesh_device(dev)
+        else:
+            ttnn.close_device(dev)
+
+
+if __name__ == "__main__":
+    main()
