@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""Blackhole `tt-strata` runner for `meta-models/Muse-Glimmer-1.5-30B` (`muse_glimmer`, 52L, H=6656, I=19968).
+
+Runs 100% on-NPU across 4-chip Blackhole `P300x2` (TP4+EP4) OR single-chip `p300c`:
+  - On-NPU token embedding lookup + weightless RMSNorm (`eps=1e-5`)
+  - 52 decoder layers: 39 sliding-window (`window=2048`, NeoX RoPE `theta=500000`) + 13 global NoPE (`l % 4 == 3`)
+  - 4 centered RMSNorms per layer (`1.0 + weight`, `rms_norm_eps=1e-5` / `post_norm_eps=1e-8`)
+  - Gated GQA (`32Q` TP-sharded across chips / `2KV` replicated, weightless Q/K RMSNorm, `scale = 3.87 / sqrt(128)`,
+    `sigmoid(gate_proj(x)) * attn_out`)
+  - Strata `S3_K` / `S2_K` FWHT-128 virtual-expert SwiGLU MLP (`E=16, I_v=1280`, 4 experts/chip on EP4,
+    batched `moe_prefill_mckp_ep` prefill + fused `moe_layer_ep` decode)
+  - Final RMSNorm (`offset=0.0`), TP4-sharded `lm_head` with on-NPU `lm_head_fast_top1` argmax
+    (monotonic `output_multiplier=0.19611613513818404` & softcap `20*tanh(x/20)`).
+"""
+from __future__ import annotations
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import threading
+import time
+
+import torch
+from safetensors import safe_open
+
+from . import paths as _paths
+
+_paths.ensure_kernels_on_path()
+
+TILE = 32
+ANS7 = [
+    ("capital_france", "What is the capital of France? Answer with the city name only.", ("paris",)),
+    ("mul_17_23", "What is 17 * 23? Answer with the integer only.", ("391",)),
+    ("element_au", "What chemical element has the symbol Au? Answer with the element name only.", ("gold",)),
+    ("planet_red", "Which planet is known as the Red Planet? Answer with the planet name only.", ("mars",)),
+    ("korean_hello", "Translate 'thank you' into polite Korean (one word/phrase).", ("감사합니다", "고맙습니다")),
+    ("python_sq", "Write a one-line Python expression for the sum of squares from 1 to 10 (no explanation).", ("sum(", "range(", "385")),
+    ("bool_logic", "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Answer Yes or No.", ("yes",)),
+]
+
+
+class GlimmerStore:
+    """Loads Strata quantized MLP experts from `store_dir/experts/` and dense trunk/attn weights from
+    either `store_dir/dense/` OR directly from an upstream `meta-models/Muse-Glimmer-1.5-30B` HF snapshot."""
+
+    def __init__(self, store_dir: str | Path, upstream_dir: str | Path | None = None):
+        self.root = Path(store_dir)
+        self.upstream_dir = Path(upstream_dir) if upstream_dir else None
+        raw = json.loads((self.root / "config.json").read_text())
+        self.cfg = raw.get("text_config", raw)
+        self.meta = json.loads((self.root / "pack_meta.json").read_text())
+        self._handles: dict[str, object] = {}
+        self._has_dense = (self.root / "dense" / "global.safetensors").is_file()
+        self._wm: dict[str, str] | None = None
+        if not self._has_dense:
+            if self.upstream_dir is None:
+                cand = self.root / "upstream"
+                if (cand / "model.safetensors.index.json").is_file():
+                    self.upstream_dir = cand
+            if self.upstream_dir is None or not (self.upstream_dir / "model.safetensors.index.json").is_file():
+                raise FileNotFoundError(
+                    f"Neither {self.root}/dense/global.safetensors nor --upstream-dir model.safetensors.index.json found"
+                )
+            self._wm = json.loads((self.upstream_dir / "model.safetensors.index.json").read_text())["weight_map"]
+
+    def _open(self, path: Path):
+        sp = str(path)
+        if sp not in self._handles:
+            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+        return self._handles[sp]
+
+    def _get_upstream(self, key: str) -> torch.Tensor:
+        assert self.upstream_dir is not None and self._wm is not None
+        return self._open(self.upstream_dir / self._wm[key]).get_tensor(key)
+
+    def get_global(self, key: str) -> torch.Tensor:
+        if self._has_dense:
+            return self._open(self.root / "dense" / "global.safetensors").get_tensor(key)
+        assert self._wm is not None
+        for cand in (key, f"model.language_model.{key}", f"model.{key}"):
+            if cand in self._wm:
+                return self._get_upstream(cand)
+        raise KeyError(f"Global key {key!r} not found in upstream weight_map")
+
+    def get_layer(self, lid: int, key: str) -> torch.Tensor:
+        if self._has_dense:
+            return self._open(self.root / "dense" / f"layer_{lid:02d}.safetensors").get_tensor(key)
+        assert self._wm is not None
+        for pfx in (f"model.language_model.layers.{lid}.", f"model.layers.{lid}.", f"layers.{lid}."):
+            cand = pfx + key
+            if cand in self._wm:
+                return self._get_upstream(cand)
+        raise KeyError(f"Layer {lid} key {key!r} not found in upstream weight_map")
+
+    def expert_prefix(self, lid: int) -> Path:
+        return self.root / "experts" / f"layer_{lid:02d}.mckp"
+
+
+def _chat_ids(tok, msgs: list[dict]) -> list[int]:
+    out = tok.apply_chat_template(msgs, add_generation_prompt=True)
+    if isinstance(out, list):
+        return [int(x) for x in out]
+    if hasattr(out, "input_ids"):
+        ids = out.input_ids
+        return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+    if isinstance(out, dict) and "input_ids" in out:
+        ids = out["input_ids"]
+        return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+    return [int(x) for x in tok.encode(str(out))]
+
+
+def _to_mc_consume(t, mc):
+    import ttnn
+    if t.memory_config() == mc:
+        return t
+    out = ttnn.to_memory_config(t, mc)
+    ttnn.deallocate(t)
+    return out
+
+
+def _to_dev_rep(dev, t: torch.Tensor, chips: int, *, dtype=None, layout=None, mc=None):
+    import ttnn
+    from . import bh_tp4_ops as tp4
+
+    dt = dtype or ttnn.bfloat16
+    lo = layout or ttnn.TILE_LAYOUT
+    m = mc or ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.from_torch(t, dtype=dt, layout=lo, device=dev, memory_config=m, **tp4.rep_kw(dev, chips))
+
+
+def _concat_chunked(tensors: list, *, dim: int = 2, chunk: int = 16):
+    import ttnn
+
+    cur = list(tensors)
+    while len(cur) > 1:
+        nxt = []
+        for i in range(0, len(cur), chunk):
+            part = cur[i : i + chunk]
+            if len(part) == 1:
+                nxt.append(part[0])
+            else:
+                nxt.append(ttnn.concat(part, dim=dim))
+                for t in part:
+                    ttnn.deallocate(t)
+        cur = nxt
+    return cur[0]
+
+
+class BlackholeGlimmerAttention:
+    def __init__(
+        self,
+        dev,
+        chips: int,
+        store: GlimmerStore,
+        lid: int,
+        *,
+        max_seq: int,
+        attn_fmt: str = "bfp8",
+    ):
+        from tensix_runner.kv import PagedKV
+        from . import bh_tp4_ops as tp4
+
+        c = store.cfg
+        self.dev = dev
+        self.chips = chips
+        self.lid = lid
+        self.H = int(c["hidden_size"])
+        self.n_q = int(c["num_attention_heads"])
+        self.n_kv = int(c["num_key_value_heads"])
+        self.D = int(c.get("head_dim", 128))
+        assert self.n_q % chips == 0
+        self.H_loc = self.n_q // chips
+        self.q_loc = self.H_loc * self.D
+        grp = self.n_q // self.n_kv
+        kv_slices = []
+        for r in range(chips):
+            h0 = r * self.H_loc
+            h1 = h0 + self.H_loc - 1
+            kv_slices.append((h0 // grp, (h1 // grp) + 1))
+        self.local_kv_heads = kv_slices[0][1] - kv_slices[0][0]
+        assert all((s1 - s0) == self.local_kv_heads for s0, s1 in kv_slices)
+        self.eps = float(c.get("rms_norm_eps", 1e-5))
+        self.scale = float(c.get("qk_scale_factor", 3.87)) * (self.D ** -0.5)
+        lt = c.get("layer_types")
+        self.is_sliding = (lt[lid] == "sliding_attention") if lt else (lid % 4 != 3)
+        raw_thetas = c.get("layer_rope_theta")
+        self.use_rope = (float(raw_thetas[lid]) != 0.0) if raw_thetas else self.is_sliding
+        self.window = int(c.get("sliding_window", 2048)) if self.is_sliding else None
+        self.fmt = attn_fmt
+
+        wq = store.get_layer(lid, "self_attn.q_proj.weight")
+        wg = store.get_layer(lid, "self_attn.gate_proj.weight")
+        wk = store.get_layer(lid, "self_attn.k_proj.weight")
+        wv = store.get_layer(lid, "self_attn.v_proj.weight")
+        wo = store.get_layer(lid, "self_attn.o_proj.weight")
+
+        self.w_q = tp4.sharded_col_matrix(dev, wq, attn_fmt, chips)
+        self.w_g = tp4.sharded_col_matrix(dev, wg, attn_fmt, chips)
+        if chips > 1:
+            k_ranks = [wk[s0 * self.D : s1 * self.D].contiguous() for s0, s1 in kv_slices]
+            v_ranks = [wv[s0 * self.D : s1 * self.D].contiguous() for s0, s1 in kv_slices]
+            self.w_k = tp4.sharded_col_ranks(dev, k_ranks, attn_fmt, chips)
+            self.w_v = tp4.sharded_col_ranks(dev, v_ranks, attn_fmt, chips)
+        else:
+            self.w_k = tp4.replicated_matrix(dev, wk, attn_fmt, 1)
+            self.w_v = tp4.replicated_matrix(dev, wv, attn_fmt, 1)
+        self.w_o = tp4.sharded_row_matrix(dev, wo, attn_fmt, chips)
+
+        self.kv = PagedKV(dev, self.local_kv_heads, self.D, max_seq)
+
+    def reset(self) -> None:
+        import ttnn
+
+        for buf in (self.kv.k, self.kv.v):
+            z = ttnn.zeros_like(buf)
+            ttnn.copy(z, buf)
+            ttnn.deallocate(z)
+
+    def _head_norm(self, x, decode: bool):
+        import ttnn
+        from tensix_runner import ops
+
+        if not decode:
+            out = ops.rms_norm(x, None, self.eps)
+            ttnn.deallocate(x)
+            return out
+        mc = x.memory_config()
+        x_l1 = _to_mc_consume(x, ttnn.L1_MEMORY_CONFIG)
+        y = ops.rms_norm(x_l1, None, self.eps, ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(x_l1)
+        return _to_mc_consume(y, mc)
+
+    def prefill(self, x, cos, sin):
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        fid = ops.fidelity_for(self.fmt)
+        q_flat = tp4.local_linear(x, self.w_q, fid)
+        g_flat = tp4.local_linear(x, self.w_g, fid)
+        k_flat = tp4.local_linear(x, self.w_k, fid)
+        v_flat = tp4.local_linear(x, self.w_v, fid)
+        qkv = ttnn.concat([q_flat, k_flat, v_flat], dim=3)
+        ttnn.deallocate(q_flat)
+        ttnn.deallocate(k_flat)
+        ttnn.deallocate(v_flat)
+
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv,
+            num_heads=self.H_loc,
+            num_kv_heads=self.local_kv_heads,
+            transpose_k_heads=False,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(qkv)
+
+        q = self._head_norm(q, False)
+        k = self._head_norm(k, False)
+        if self.use_rope:
+            q_r = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
+            ttnn.deallocate(q)
+            q = q_r
+            k_r = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
+            ttnn.deallocate(k)
+            k = k_r
+
+        self.kv.fill(k, v)
+        sdpa_kw = {"sliding_window_size": self.window} if self.window is not None else {}
+        a = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=True,
+            scale=self.scale,
+            compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=self.dev),
+            program_config=ops.sdpa_config(self.dev),
+            **sdpa_kw,
+        )
+        ttnn.deallocate(q)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+
+        o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(a)
+        gated = ttnn.multiply(g_flat, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
+        ttnn.deallocate(g_flat)
+        ttnn.deallocate(o)
+
+        y_part = tp4.local_linear(gated, self.w_o, fid)
+        ttnn.deallocate(gated)
+        return tp4.reduce_sum_mesh(y_part, self.chips) if self.chips > 1 else y_part
+
+    def decode(self, x_row, cur_pos_i32, cos_dec, sin_dec, mcs: dict):
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        fid = ops.fidelity_for(self.fmt)
+        x1 = ops.rows(x_row, 1)
+        q_flat = tp4.local_linear(x1, self.w_q, fid, mc=ttnn.L1_MEMORY_CONFIG)
+        g_flat = tp4.local_linear(x1, self.w_g, fid, mc=ttnn.L1_MEMORY_CONFIG)
+        k_flat = tp4.local_linear(x1, self.w_k, fid, mc=ttnn.L1_MEMORY_CONFIG)
+        v_flat = tp4.local_linear(x1, self.w_v, fid, mc=ttnn.L1_MEMORY_CONFIG)
+        qkv = ttnn.concat([q_flat, k_flat, v_flat], dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(q_flat)
+        ttnn.deallocate(k_flat)
+        ttnn.deallocate(v_flat)
+
+        w_tot = int(qkv.shape[-1])
+        qkv = ttnn.reshape(qkv, (1, 1, 1, w_tot), (1, 1, TILE, w_tot))
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
+            qkv,
+            num_heads=self.H_loc,
+            num_kv_heads=self.local_kv_heads,
+            memory_config=mcs["heads"],
+        )
+        ttnn.deallocate(qkv)
+
+        q = self._head_norm(q, True)
+        k = self._head_norm(k, True)
+        if self.use_rope:
+            q_r = ttnn.experimental.rotary_embedding_hf(q, cos_dec, sin_dec, is_decode_mode=True)
+            ttnn.deallocate(q)
+            q = q_r
+            k_r = ttnn.experimental.rotary_embedding_hf(k, cos_dec, sin_dec, is_decode_mode=True)
+            ttnn.deallocate(k)
+            k = k_r
+
+        self.kv.update(k, v, cur_pos_i32, 1)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+
+        a = self.kv.attend(q, cur_pos_i32, self.scale, ops.compute_config("hifi4", matmul=True, device=self.dev), 1, self.window)
+        ttnn.deallocate(q)
+
+        a_sh = _to_mc_consume(a, mcs["sdpa_out"])
+        o_sh = ttnn.experimental.nlp_concat_heads_decode(a_sh, num_heads=self.H_loc)
+        ttnn.deallocate(a_sh)
+        o_l1 = _to_mc_consume(o_sh, ttnn.L1_MEMORY_CONFIG)
+        o = ops.rows(o_l1, 1)
+        g_l1 = _to_mc_consume(g_flat, ttnn.L1_MEMORY_CONFIG)
+        g = ops.rows(g_l1, 1)
+
+        gated = ttnn.multiply(g, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID], memory_config=ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(g)
+        ttnn.deallocate(o)
+
+        y_part = tp4.local_linear(gated, self.w_o, fid, mc=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(gated)
+        y = tp4.reduce_sum_mesh(y_part, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else y_part
+        return ops.rows(y, 1)
+
+
+class BlackholeGlimmerStrataMLP:
+    """100% on-NPU Strata S3_K/S2_K virtual-expert SwiGLU MLP (E=16, I_v=1280, 4 experts/chip EP4)."""
+
+    def __init__(self, dev, chips: int, store: GlimmerStore, lid: int, h128, ids_const, w_const, *, prefill_mode: str = "batch"):
+        from tt_strata.kernels import strata_moe as sm
+
+        self.dev = dev
+        self.chips = chips
+        self.h128 = h128
+        self.ids_const = ids_const
+        self.w_const = w_const
+        self.prefill_mode = prefill_mode
+        self.E = int(store.meta["E_virtual"])
+        self.H = int(store.meta["H"])
+        self.I_v = int(store.meta["I_virtual"])
+        self.P = sm.pack_layer_from_mixed_store(
+            dev,
+            store.expert_prefix(lid),
+            H=self.H,
+            I=self.I_v,
+            E=self.E,
+            chips=chips,
+            act_mode="swiglu",
+            alloc_inv_sxd=False,
+        )
+
+    def forward_row(self, x_row):
+        import ttnn
+        from tt_strata.kernels import strata_moe as sm
+
+        return sm.moe_layer_ep(
+            x_row,
+            self.P,
+            self.ids_const,
+            self.w_const,
+            self.E,
+            self.h128,
+            act_mode="swiglu",
+            reduce=True,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def forward_seq(self, x, real_n: int, ids_rm=None, w_rm=None):
+        import ttnn
+        from tt_strata.kernels import strata_moe as sm
+        from tt_strata.kernels import strata_moe_prefill as smp
+
+        t_pad = int(x.shape[-2])
+        if self.prefill_mode == "batch" and real_n <= 512 and ids_rm is not None and w_rm is not None:
+            return smp.moe_prefill_mckp_ep(
+                x,
+                self.P,
+                ids_rm,
+                w_rm,
+                T=real_n,
+                k=self.E,
+                h128=self.h128,
+                gu_exp_cpb=4,
+                act_mode="swiglu",
+                reduce=True,
+            )
+
+        # Safe row-major sliced fallback (also handles arbitrary real_n > 512)
+        x_rot_rm = smp._fwht128_batched_tile(x, self.h128, rows_pad=t_pad, dim=self.H)
+        yr_rows_rm = []
+        for r in range(real_n):
+            xr_rm = ttnn.slice(x_rot_rm, [0, 0, r, 0], [1, 1, r + 1, self.H])
+            xr_t = ttnn.to_layout(xr_rm, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(xr_rm)
+            xr_l1 = ttnn.to_memory_config(xr_t, ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(xr_t)
+            yr_loc = sm.moe_layer_ep(
+                None,
+                self.P,
+                self.ids_const,
+                self.w_const,
+                self.E,
+                self.h128,
+                act_mode="swiglu",
+                x_rot=xr_l1,
+                reduce=False,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(xr_l1)
+            yr_rows_rm.append(ttnn.to_layout(yr_loc, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+            ttnn.deallocate(yr_loc)
+        ttnn.deallocate(x_rot_rm)
+        yr_cat = _concat_chunked(yr_rows_rm, dim=2, chunk=16)
+        if real_n < t_pad:
+            yr_pad = ttnn.pad(yr_cat, [(0, 0), (0, 0), (0, t_pad - real_n), (0, 0)], 0.0)
+            ttnn.deallocate(yr_cat)
+            yr_cat = yr_pad
+        yr_loc_tile = ttnn.to_layout(yr_cat, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(yr_cat)
+        return sm.reduce_sum_mesh(yr_loc_tile, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else yr_loc_tile
+
+
+class GlimmerStrataHost:
+    def __init__(
+        self,
+        store: GlimmerStore,
+        dev,
+        *,
+        chips: int = 4,
+        max_seq: int = 4096,
+        attn_fmt: str = "bfp8",
+        lm_head_fmt: str = "bfp8",
+        prefill_mode: str = "batch",
+        max_layers: int | None = None,
+    ):
+        import ttnn
+        from tensix_runner import ops
+        from tensix_runner.rope import HfRope
+        from tt_strata.kernels import strata_moe as sm
+        from . import bh_tp4_ops as tp4
+
+        self.store = store
+        self.dev = dev
+        self.chips = chips
+        self.max_seq = max_seq
+        self.cfg = store.cfg
+        self.H = int(self.cfg["hidden_size"])
+        self.D = int(self.cfg.get("head_dim", 128))
+        self.H_loc = int(self.cfg["num_attention_heads"]) // chips
+        self.vocab = int(self.cfg["vocab_size"])
+        self.n_layers = min(int(self.cfg["num_hidden_layers"]), max_layers) if max_layers else int(self.cfg["num_hidden_layers"])
+        self.eps = float(self.cfg.get("rms_norm_eps", 1e-5))
+        self.post_eps = float(self.cfg.get("post_norm_eps", 1e-8))
+        self.out_mult = float(self.cfg.get("output_multiplier", 0.19611613513818404))
+        self.softcap = float(self.cfg.get("final_logit_softcapping", 20.0))
+        self.prefill_mode = prefill_mode
+
+        t0 = time.perf_counter()
+        self.embed_w = ttnn.as_tensor(
+            store.get_global("embed_tokens.weight").to(torch.bfloat16).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **tp4.rep_kw(dev, chips),
+        )
+        self.final_norm_w = ops.norm_weight(dev, store.get_global("norm.weight"), offset=0.0)
+        lm_w = store.get_global("lm_head.weight")
+        align_v = TILE * max(chips, 1)
+        v_pad = ((self.vocab + align_v - 1) // align_v) * align_v
+        if v_pad > self.vocab:
+            pad_rows = torch.zeros((v_pad - self.vocab, lm_w.shape[1]), dtype=lm_w.dtype)
+            lm_w = torch.cat([lm_w, pad_rows], dim=0).contiguous()
+        self.lm_head = tp4.sharded_col_lm_head(dev, lm_w, lm_head_fmt, chips)
+        self.lm_head_fmt = lm_head_fmt
+        self.v_loc = v_pad // max(chips, 1)
+
+        rope_theta = float((self.cfg.get("rope_parameters") or {}).get("rope_theta", self.cfg.get("rope_theta", 500000.0)))
+        self.rope = HfRope(dev, self.D, max_seq, rope_theta)
+
+        grid1 = ops.user_grid(dev, 1)
+        heads_mc = ttnn.create_sharded_memory_config(
+            shape=(TILE, self.D),
+            core_grid=grid1,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        sdpa_out_mc = ttnn.create_sharded_memory_config(
+            shape=(math.ceil(self.H_loc / TILE) * TILE, self.D),
+            core_grid=grid1,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        self.mcs = {"heads": heads_mc, "sdpa_out": sdpa_out_mc, "rope": heads_mc}
+
+        self.h128 = sm.fwht128_matrix(dev)
+        self.E_v = int(store.meta["E_virtual"])
+        ids_pad = torch.full((1, 1, 1, 32), 0xFFFF, dtype=torch.int32)
+        ids_pad[0, 0, 0, : self.E_v] = torch.arange(self.E_v, dtype=torch.int32)
+        w_pad = torch.zeros((1, 1, 1, 32), dtype=torch.bfloat16)
+        w_pad[0, 0, 0, : self.E_v] = 1.0
+        self.ids_const = _to_dev_rep(
+            dev, ids_pad.to(torch.uint16), chips, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, mc=ttnn.L1_MEMORY_CONFIG
+        )
+        self.w_const = _to_dev_rep(
+            dev, w_pad, chips, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mc=ttnn.L1_MEMORY_CONFIG
+        )
+
+        self.layers = []
+        for l in range(self.n_layers):
+            self.layers.append({
+                "in_norm": ops.norm_weight(dev, store.get_layer(l, "input_layernorm.weight"), offset=1.0),
+                "post_attn_norm": ops.norm_weight(dev, store.get_layer(l, "post_attention_layernorm.weight"), offset=1.0),
+                "pre_ffn_norm": ops.norm_weight(dev, store.get_layer(l, "pre_feedforward_layernorm.weight"), offset=1.0),
+                "post_ffn_norm": ops.norm_weight(dev, store.get_layer(l, "post_feedforward_layernorm.weight"), offset=1.0),
+                "attn": BlackholeGlimmerAttention(
+                    dev, chips, store, l, max_seq=max_seq, attn_fmt=attn_fmt,
+                ),
+                "mlp": BlackholeGlimmerStrataMLP(
+                    dev, chips, store, l, self.h128, self.ids_const, self.w_const, prefill_mode=prefill_mode,
+                ),
+            })
+            if (l + 1) % 13 == 0 or l == self.n_layers - 1:
+                print(f"[glimmer_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
+
+    def reset_states(self) -> None:
+        for lay in self.layers:
+            lay["attn"].reset()
+
+    def _embed_normed(self, ids: list[int], *, pad_to_tile: bool = True):
+        import ttnn
+        from tensix_runner import ops
+
+        real_n = len(ids)
+        raw_ids = list(ids)
+        t_pad = ((real_n + TILE - 1) // TILE) * TILE
+        if t_pad > real_n:
+            raw_ids.extend([0] * (t_pad - real_n))
+        t_ids = _to_dev_rep(
+            self.dev,
+            torch.tensor([raw_ids], dtype=torch.int32).to(torch.uint32),
+            self.chips,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        e = ttnn.embedding(t_ids, self.embed_w, layout=ttnn.TILE_LAYOUT)
+        ttnn.deallocate(t_ids)
+        if pad_to_tile:
+            e4 = ttnn.reshape(e, (1, 1, t_pad, self.H))
+        else:
+            e4 = ttnn.reshape(e, (1, 1, real_n, self.H), (1, 1, t_pad, self.H))
+        out = ops.rms_norm(e4, None, self.eps)
+        ttnn.deallocate(e4)
+        return out
+
+    def _lm_head_next(self, h_row, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        hn = tp4.fast_rms_norm(h_row, self.final_norm_w, self.eps)
+        if not return_logits and os.environ.get("STRATA_FAST_HEAD", "1") != "0":
+            max16, v_loc = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
+            if max16 is not None:
+                ttnn.deallocate(hn)
+                tok_id = tp4.decode_local_max16_host(max16, v_loc, self.chips)
+                ttnn.deallocate(max16)
+                if 0 <= tok_id < self.vocab:
+                    return int(tok_id), None
+                hn = tp4.fast_rms_norm(h_row, self.final_norm_w, self.eps)
+
+        lg_dev = tp4.lm_head_linear(hn, self.lm_head, self.chips, fidelity="hifi4")
+        ttnn.deallocate(hn)
+        c0 = ttnn.get_device_tensors(lg_dev)[0] if self.chips > 1 else lg_dev
+        lg = ttnn.to_torch(c0).float()[0, 0, 0, : self.vocab]
+        ttnn.deallocate(lg_dev)
+        lg = self.softcap * torch.tanh((lg * self.out_mult) / self.softcap)
+        return int(lg.argmax().item()), (lg if return_logits else None)
+
+    def prefill(self, ids: list[int], *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        self.reset_states()
+        real_n = len(ids)
+        t_pad = ((real_n + TILE - 1) // TILE) * TILE
+        h = self._embed_normed(ids, pad_to_tile=True)
+        cos_p, sin_p = self.rope.prefill(0, t_pad)
+
+        ids_rm = w_rm = None
+        if self.prefill_mode == "batch" and real_n <= 512:
+            ids_t = torch.full((1, 1, real_n, 32), 0xFFFF, dtype=torch.int32)
+            ids_t[0, 0, :, : self.E_v] = torch.arange(self.E_v, dtype=torch.int32)
+            w_t = torch.zeros((1, 1, real_n, 32), dtype=torch.bfloat16)
+            w_t[0, 0, :, : self.E_v] = 1.0
+            ids_rm = _to_dev_rep(self.dev, ids_t.to(torch.uint16), self.chips, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            w_rm = _to_dev_rep(self.dev, w_t, self.chips, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+        for lay in self.layers:
+            xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
+            ao = lay["attn"].prefill(xn, cos_p, sin_p)
+            ttnn.deallocate(xn)
+            an = tp4.fast_rms_norm(ao, lay["post_attn_norm"], self.post_eps)
+            ttnn.deallocate(ao)
+            h2 = ttnn.add(h, an)
+            ttnn.deallocate(h)
+            ttnn.deallocate(an)
+            h = h2
+
+            xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
+            mo = lay["mlp"].forward_seq(xm, real_n, ids_rm=ids_rm, w_rm=w_rm)
+            ttnn.deallocate(xm)
+            mn = tp4.fast_rms_norm(mo, lay["post_ffn_norm"], self.post_eps)
+            ttnn.deallocate(mo)
+            h2 = ttnn.add(h, mn)
+            ttnn.deallocate(h)
+            ttnn.deallocate(mn)
+            h = h2
+
+        ttnn.deallocate(cos_p)
+        ttnn.deallocate(sin_p)
+        if ids_rm is not None:
+            ttnn.deallocate(ids_rm)
+            ttnn.deallocate(w_rm)
+
+        h_rm = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(h)
+        last_rm = ttnn.slice(h_rm, [0, 0, real_n - 1, 0], [1, 1, real_n, self.H])
+        ttnn.deallocate(h_rm)
+        last = ttnn.to_layout(last_rm, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(last_rm)
+        nxt, logits = self._lm_head_next(last, return_logits=return_logits)
+        ttnn.deallocate(last)
+        return nxt, logits
+
+    def decode_step(self, tok_id: int, pos_int: int, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        h = self._embed_normed([tok_id], pad_to_tile=False)
+        cur_pos_i32 = _to_dev_rep(
+            self.dev, torch.tensor([pos_int], dtype=torch.int32), self.chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
+        )
+        pos_u32 = _to_dev_rep(
+            self.dev, torch.tensor([[pos_int]], dtype=torch.int32).to(torch.uint32), self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+        )
+        cos_dec, sin_dec = self.rope.decode(pos_u32, self.mcs["rope"])
+        ttnn.deallocate(pos_u32)
+
+        for lay in self.layers:
+            xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
+            ao = lay["attn"].decode(xn, cur_pos_i32, cos_dec, sin_dec, self.mcs)
+            ttnn.deallocate(xn)
+            an = tp4.fast_rms_norm(ao, lay["post_attn_norm"], self.post_eps)
+            ttnn.deallocate(ao)
+            h2 = ttnn.add(h, an)
+            ttnn.deallocate(h)
+            ttnn.deallocate(an)
+            h = h2
+
+            xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
+            mo = lay["mlp"].forward_row(xm)
+            ttnn.deallocate(xm)
+            mn = tp4.fast_rms_norm(mo, lay["post_ffn_norm"], self.post_eps)
+            ttnn.deallocate(mo)
+            h2 = ttnn.add(h, mn)
+            ttnn.deallocate(h)
+            ttnn.deallocate(mn)
+            h = h2
+
+        ttnn.deallocate(cur_pos_i32)
+        ttnn.deallocate(cos_dec)
+        ttnn.deallocate(sin_dec)
+        nxt, logits = self._lm_head_next(h, return_logits=return_logits)
+        ttnn.deallocate(h)
+        return nxt, logits
+
+    def generate(self, prompt_ids: list[int], max_new_tokens: int = 128, eos_ids: set[int] | None = None) -> tuple[list[int], dict]:
+        eos = eos_ids or set()
+        t0 = time.perf_counter()
+        nxt, _ = self.prefill(prompt_ids)
+        t_pp = time.perf_counter() - t0
+        gen = [nxt]
+        pos = len(prompt_ids)
+        t_dec0 = time.perf_counter()
+        for _ in range(max_new_tokens - 1):
+            if nxt in eos:
+                break
+            nxt, _ = self.decode_step(nxt, pos)
+            gen.append(nxt)
+            pos += 1
+        t_dec = time.perf_counter() - t_dec0
+        return gen, {
+            "prompt_tokens": len(prompt_ids),
+            "gen_tokens": len(gen),
+            "ttft_s": round(t_pp, 3),
+            "pp_tok_s": round(len(prompt_ids) / max(t_pp, 1e-6), 2),
+            "tg_tok_s": round(max(len(gen) - 1, 0) / max(t_dec, 1e-6), 2),
+            "dec_s": round(t_dec, 3),
+        }
+
+
+def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bind_host: str, port: int) -> None:
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, obj: dict):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {"status": "ok", "model": model_name})
+            elif self.path == "/v1/models":
+                self._send(200, {"object": "list", "data": [{"id": model_name, "object": "model"}]})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            max_toks = int(body.get("max_tokens", 128))
+            if self.path == "/v1/chat/completions":
+                msgs = body.get("messages", [])
+                pids = _chat_ids(tok, msgs)
+                with lock:
+                    gids, stats = host.generate(pids, max_new_tokens=max_toks, eos_ids=eos)
+                text = tok.decode(gids, skip_special_tokens=True)
+                self._send(
+                    200,
+                    {
+                        "id": f"chatcmpl-{int(time.time())}",
+                        "object": "chat.completion",
+                        "model": model_name,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": stats["prompt_tokens"], "completion_tokens": stats["gen_tokens"], "total_tokens": stats["prompt_tokens"] + stats["gen_tokens"]},
+                        "timings": stats,
+                    },
+                )
+            else:
+                self._send(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer((bind_host, port), Handler)
+    print(f"[glimmer_strata] Listening on http://{bind_host}:{port} ({model_name})", flush=True)
+    srv.serve_forever()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--store", type=Path, required=True)
+    ap.add_argument("--upstream-dir", type=Path, default=None)
+    ap.add_argument("--chips", type=int, default=4)
+    ap.add_argument("--max-seq", type=int, default=4096)
+    ap.add_argument("--attn-fmt", default="bfp8")
+    ap.add_argument("--lm-head-fmt", default="bfp8")
+    ap.add_argument("--prefill-mode", choices=("batch", "row"), default="batch")
+    ap.add_argument("--max-layers", type=int, default=None)
+    ap.add_argument("--mode", choices=("bench", "generate", "serve"), default="bench")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=20000)
+    ap.add_argument("--model-name", default="meta-models/Muse-Glimmer-1.5-30B")
+    ap.add_argument("--prompt", default="Say hello in one sentence.")
+    ap.add_argument("--max-new-tokens", type=int, default=128)
+    ap.add_argument("--out", type=Path, default=None)
+    args = ap.parse_args()
+
+    os.environ.setdefault("STRATA_FAST_LINEAR", "1")
+    os.environ.setdefault("STRATA_FAST_RMSNORM", "1")
+    os.environ.setdefault("STRATA_FAST_HEAD", "1")
+    os.environ.setdefault("STRATA_CCL_MODE", "ag_r4")
+    os.environ.setdefault("STRATA_CCL_L1", "1")
+
+    import ttnn
+    from transformers import AutoTokenizer
+    from . import bh_tp4_ops as tp4
+    from .ling32_runner import PowerSampler, dram_usage_summary
+
+    store = GlimmerStore(args.store, upstream_dir=args.upstream_dir)
+    tok_src = args.upstream_dir if (args.upstream_dir and (args.upstream_dir / "tokenizer.json").is_file()) else args.store
+    tok = AutoTokenizer.from_pretrained(str(tok_src))
+    eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
+    dev = tp4.open_mesh(chips=args.chips, trace_region_size=0)
+    try:
+        host = GlimmerStrataHost(
+            store,
+            dev,
+            chips=args.chips,
+            max_seq=args.max_seq,
+            attn_fmt=args.attn_fmt,
+            lm_head_fmt=args.lm_head_fmt,
+            prefill_mode=args.prefill_mode,
+            max_layers=args.max_layers,
+        )
+        if args.mode == "serve":
+            run_server(host, tok, eos, args.model_name, args.host, args.port)
+        elif args.mode == "generate":
+            ids = _chat_ids(tok, [{"role": "user", "content": args.prompt}])
+            gids, st = host.generate(ids, max_new_tokens=args.max_new_tokens, eos_ids=eos)
+            print("=== OUTPUT ===\n" + tok.decode(gids, skip_special_tokens=True))
+            print("=== STATS ===\n" + json.dumps(st, indent=2))
+        else:
+            # Warmup BOTH pp512 and decode so zero JIT compiles fall inside timed pp512/tg128
+            pp_ids = ([1] + list(range(100, 611)))[:512]
+            _ = host.generate(pp_ids, max_new_tokens=4, eos_ids=set())
+            # Measured pp512 + tg128 with 4 Hz hwmon PowerSampler
+            pwr = PowerSampler(4.0)
+            pwr.start()
+            t_b0 = time.perf_counter()
+            _, st_bench = host.generate(pp_ids, max_new_tokens=128, eos_ids=set())
+            t_b1 = time.perf_counter()
+            p_res = pwr.stop_and_summarize(t_b0, t_b1, st_bench["gen_tokens"])
+
+            checks = []
+            passed = 0
+            for name, q, needles in ANS7:
+                ids = _chat_ids(tok, [{"role": "user", "content": q}])
+                gids, _ = host.generate(ids, max_new_tokens=64, eos_ids=eos)
+                txt = tok.decode(gids, skip_special_tokens=True)
+                ok = any(n in txt.lower() for n in needles)
+                passed += int(ok)
+                checks.append({"name": name, "pass": ok, "reply": txt[:160]})
+            out = {
+                "model": store.meta["model"],
+                "codec": store.meta["codec"],
+                "chips": args.chips,
+                "prefill_mode": args.prefill_mode,
+                "bench_pp512_tg128": st_bench,
+                "power": p_res,
+                "dram": dram_usage_summary(dev),
+                "ans7": f"{passed}/{len(ANS7)}",
+                "checks": checks,
+            }
+            print(json.dumps(out, indent=2, ensure_ascii=False), flush=True)
+            if args.out:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
+    finally:
+        if args.chips > 1:
+            ttnn.close_mesh_device(dev)
+        else:
+            ttnn.close_device(dev)
+
+
+if __name__ == "__main__":
+    main()

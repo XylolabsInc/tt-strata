@@ -171,7 +171,7 @@ void kernel_main() {
     constexpr uint32_t N_FULL16 = KT / 16u;
     constexpr uint32_t N_FULL32 = KT / 32u;
     constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
-    static_assert(KT % 16u == 0 && KT % KW == 0 && (NCH % 2u == 0) && NP <= 2u && K <= 16u, "strata_gu dims");
+    static_assert(KT % 16u == 0 && KT % KW == 0 && (NCH % 2u == 0) && NP <= 4u && K <= 16u, "strata_gu dims");
 
     uint32_t a = 0;
     const uint32_t x_addr = get_arg_val<uint32_t>(a++);
