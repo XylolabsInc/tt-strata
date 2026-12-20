@@ -10,16 +10,17 @@
 
 <h1 align="center">tt-strata</h1>
 
-<p align="center"><b>Strata v1.2 quantization, Blackhole kernels, and 4-chip TP4+EP4 MoE runners on stock ttnn</b></p>
+Strata packs MoE weights in mixed precision and runs them across four Tenstorrent Blackhole chips. [Prepare the model store and mesh descriptor](#quick-start), then benchmark Ling.
 
-<p align="center">
-  <a href="https://huggingface.co/Xylolabs">Hugging Face</a> ·
-  <a href="https://github.com/XylolabsInc/tensix-kernels">tensix-kernels</a> ·
-  <a href="https://github.com/XylolabsInc/tensix-runner">tensix-runner</a> ·
-  <a href="DEVELOPMENT.md">Development</a>
-</p>
+```sh
+python -m tt_strata.runners.ling32_runner --store /path/to/ling32_store \
+  --cache-dir /path/to/ttnn-cache --mgd /path/to/p300_x2_1x4_mesh_graph_descriptor.textproto \
+  --mode tp4ep4 --fabric FABRIC_1D_RING --trace --bench
+```
 
-Mixed-precision `.strata` v1.2 codecs, zero-semaphore Blackhole kernels, and 4-chip `TP4+EP4` runners for 100B-320B Mixture-of-Experts models on stock `tt-metal` and `ttnn`.
+Ling-3.2-air decoded [86.45 tokens/s](#measured-results-on-tt-quietbox-2) from an empty context on four Blackhole p300c chips, with BFP4_R experts, batch 1, traced decode and MTP off.
+
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/strata-quants-6b13c94c33d79537dc9e2c7d) · [Xylolabs](https://xylolabs.com)
 
 ## Measured results on TT-QuietBox 2
 
