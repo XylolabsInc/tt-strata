@@ -714,12 +714,23 @@ def main():
         load_s = time.perf_counter() - t_load0
         dram_info = dram_usage_summary(dev)
 
+        def _as_ids(out) -> list[int]:
+            if isinstance(out, list):
+                return [int(x) for x in out]
+            if hasattr(out, "input_ids"):
+                ids = out.input_ids
+                return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+            if isinstance(out, dict) and "input_ids" in out:
+                ids = out["input_ids"]
+                return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+            return [int(x) for x in tok.encode(str(out), add_special_tokens=False)]
+
         def _chat_ids(user_text: str) -> list[int]:
             msgs = [{"role": "user", "content": user_text}]
             try:
-                return tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False)
+                return _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False))
             except TypeError:
-                return tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+                return _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True))
 
         def _gen(prompt_ids: list[int], max_new: int) -> tuple[list[int], list[float], float]:
             host.reset()
@@ -768,9 +779,9 @@ def main():
                     msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "Hello")}]
                     max_new = int(req.get("max_tokens", 128))
                     try:
-                        pids = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False)
+                        pids = _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False))
                     except TypeError:
-                        pids = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+                        pids = _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True))
                     with srv_lock:
                         g_ids, ms_l, pf_s = _gen(pids, max_new)
                     reply = tok.decode(g_ids, skip_special_tokens=True)
