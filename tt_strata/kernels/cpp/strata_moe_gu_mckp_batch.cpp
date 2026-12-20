@@ -16,10 +16,13 @@ constexpr uint32_t BFP8_TB = 1088;
 
 constexpr uint32_t CODEC_S2K = 2;
 constexpr uint32_t CODEC_S3K = 3;
+constexpr uint32_t CODEC_S15_5TRIT = 4;
+constexpr uint32_t S15_5TRIT_TB = 208;
 
 constexpr uint32_t cb_x = 0;
 constexpr uint32_t cb_code = 4;
 constexpr uint32_t cb_wu = 5;
+constexpr uint32_t cb_wu_s15 = 13;
 constexpr uint32_t cb_s = 6;
 constexpr uint32_t cb_wdeq = 7;
 constexpr uint32_t cb_acc = 8;
@@ -99,6 +102,47 @@ inline uint32_t rank_of(uint32_t bank, uint32_t e) {
     return (bank + BANKS - (e % BANKS)) % BANKS;
 }
 
+inline void init_s15_bfp8_lut(volatile tt_l1_ptr uint8_t* lut) {
+    static constexpr uint8_t kM[3] = {0xC0u, 0x00u, 0x40u};
+    uint32_t idx = 0u;
+    for (uint32_t d4 = 0u; d4 < 3u; ++d4)
+        for (uint32_t d3 = 0u; d3 < 3u; ++d3)
+            for (uint32_t d2 = 0u; d2 < 3u; ++d2)
+                for (uint32_t d1 = 0u; d1 < 3u; ++d1)
+                    for (uint32_t d0 = 0u; d0 < 3u; ++d0) {
+                        lut[idx * 5u + 0u] = kM[d0];
+                        lut[idx * 5u + 1u] = kM[d1];
+                        lut[idx * 5u + 2u] = kM[d2];
+                        lut[idx * 5u + 3u] = kM[d3];
+                        lut[idx * 5u + 4u] = kM[d4];
+                        ++idx;
+                    }
+}
+
+inline void unpack_s15_5trit_tile_to_bfp8(uint32_t src_addr, uint32_t dst_addr, const volatile tt_l1_ptr uint8_t* lut) {
+    volatile tt_l1_ptr uint32_t* ep = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr);
+    constexpr uint32_t EXP_WORD = 0x7F7F7F7Fu;
+#pragma GCC unroll 8
+    for (uint32_t i = 0u; i < 16u; ++i) ep[i] = EXP_WORD;
+    const volatile tt_l1_ptr uint8_t* src = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(src_addr);
+    volatile tt_l1_ptr uint8_t* dst = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst_addr + 64u);
+    uint32_t di = 0u;
+    for (uint32_t si = 0u; si < 204u; ++si) {
+        const volatile tt_l1_ptr uint8_t* p = lut + static_cast<uint32_t>(src[si]) * 5u;
+        dst[di]      = p[0];
+        dst[di + 1u] = p[1];
+        dst[di + 2u] = p[2];
+        dst[di + 3u] = p[3];
+        dst[di + 4u] = p[4];
+        di += 5u;
+    }
+    const volatile tt_l1_ptr uint8_t* p = lut + static_cast<uint32_t>(src[204u]) * 5u;
+    dst[1020u] = p[0];
+    dst[1021u] = p[1];
+    dst[1022u] = p[2];
+    dst[1023u] = p[3];
+}
+
 }  // namespace smoe_m
 #endif
 
@@ -114,12 +158,13 @@ void kernel_main() {
     constexpr uint32_t BANKS = get_compile_time_arg_val(3);    // 8
     constexpr uint32_t PAIRS = get_compile_time_arg_val(4);    // 64
     constexpr uint32_t GU_PS = get_compile_time_arg_val(5);    // 4
-    constexpr auto x_args = TensorAccessorArgs<6>();
+    constexpr uint32_t GT = get_compile_time_arg_val(6);       // 2 (G=64) or 4 (G=128)
+    constexpr auto x_args = TensorAccessorArgs<7>();
     constexpr auto meta_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto hdr_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
     constexpr auto desc_args = TensorAccessorArgs<hdr_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t G_CNT = KT / 2u;
+    constexpr uint32_t G_CNT = KT / GT;
     constexpr uint32_t NP = (G_CNT + 31u) / 32u;
     constexpr uint32_t R_ACT_LAST = G_CNT - (NP - 1u) * 32u;
     constexpr uint32_t N_FULL16 = KT / 16u;
@@ -146,16 +191,18 @@ void kernel_main() {
     const auto desc_acc = TensorAccessor(desc_args, desc_addr, 128u);
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
 
-    // Scratch: [0..128) hdr, [128..256) desc, [256..320) gm, [1024..13312) scale_stg, [13312..) 16-row X staging
+    // Scratch: [0..128) hdr, [128..256) desc, [256..320) gm, [1024..13312) scale_stg, [13312..17408) lut, [17408..) 16-row X staging
     constexpr uint32_t SCALE_STG_BYTES = 12288u;
-    constexpr uint32_t SCR_PAGES = (1024u + SCALE_STG_BYTES + 16u * X_ROW_BYTES + 4095u) / 4096u;
+    constexpr uint32_t SCR_PAGES = (1024u + SCALE_STG_BYTES + 4096u + 16u * X_ROW_BYTES + 4095u) / 4096u;
     cb_reserve_back(cb_scr, SCR_PAGES);
     const uint32_t scr_base = get_write_ptr(cb_scr);
     const uint32_t hdr_l1 = scr_base;
     const uint32_t desc_l1 = scr_base + 128u;
     const uint32_t gm_l1 = scr_base + 256u;
     const uint32_t scale_stg_l1 = scr_base + 1024u;
-    const uint32_t xbuf_l1 = scr_base + 1024u + SCALE_STG_BYTES;
+    volatile tt_l1_ptr uint8_t* const lut_ptr = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(scale_stg_l1 + SCALE_STG_BYTES);
+    const uint32_t xbuf_l1 = scale_stg_l1 + SCALE_STG_BYTES + 4096u;
+    bool lut_ready = false;
 
     noc_async_read(hdr_acc.get_noc_addr(0), hdr_l1, 128u);
     noc_async_read_barrier();
@@ -269,6 +316,35 @@ void kernel_main() {
                         noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), get_write_ptr(cb_code), U32_TILE, noc_index, vc);
                         noc_async_read_barrier();
                         cb_push_back(cb_code, 3);
+                    }
+                }
+            } else if (codec == CODEC_S15_5TRIT) {
+                if (!lut_ready) {
+                    smoe_m::init_s15_bfp8_lut(lut_ptr);
+                    lut_ready = true;
+                }
+                const uint32_t ps_cols = 2u * ps_pc;
+                const uint32_t ps_wbase = wbase + (2u * ps_p0) * KT * S15_5TRIT_TB;
+                const uint32_t blk8_bytes = 8u * ps_cols * S15_5TRIT_TB;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const uint32_t lc = 2u * lp + c;
+                    for (uint32_t q = 0; q < N_FULL16; ++q) {
+                        cb_reserve_back(cb_wu_s15, 16);
+                        const uint32_t dst_wu = get_write_ptr(cb_wu_s15);
+                        for (uint32_t h = 0; h < 2u; ++h) {
+                            const uint32_t k_off = (q * 16u + h * 8u) * ps_cols * S15_5TRIT_TB;
+                            smoe_m::read_dram_chunked(bank, ps_wbase + k_off, scale_stg_l1, blk8_bytes, vc);
+                            noc_async_read_barrier();
+                            invalidate_l1_cache();
+                            for (uint32_t j = 0; j < 8u; ++j) {
+                                smoe_m::unpack_s15_5trit_tile_to_bfp8(
+                                    scale_stg_l1 + (j * ps_cols + lc) * S15_5TRIT_TB,
+                                    dst_wu + (h * 8u + j) * BFP8_TB,
+                                    lut_ptr);
+                            }
+                        }
+                        asm volatile("fence" ::: "memory");
+                        cb_push_back(cb_wu_s15, 16);
                     }
                 }
             } else {
@@ -559,21 +635,22 @@ ALWI void unpack_s3k_to_wu(uint32_t lo_slot) {
     tile_regs_release(); cb_push_back(cb_wu, 4);
 }
 
-template <uint32_t KT, uint32_t NC>
+template <uint32_t KT, uint32_t NC, uint32_t GT = 2u, uint32_t CB_WU = cb_wu>
 ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
-    const uint32_t pass = q >> 2;
-    const uint32_t g_base = (q & 3u) * 8u;
+    const uint32_t g0 = (q * 16u) / GT;
+    const uint32_t pass = g0 >> 5;
+    const uint32_t g_base = g0 & 31u;
     const uint32_t s_idx = pass * NC + col_c;
 
-    reconfig_data_format(cb_wu, cb_s);
+    reconfig_data_format(CB_WU, cb_s);
     pack_reconfig_data_format(cb_wdeq);
-    mul_bcast_rows_init(cb_wu, cb_s);
-    cb_wait_front(cb_wu, 16);
+    mul_bcast_rows_init(CB_WU, cb_s);
+    cb_wait_front(CB_WU, 16);
     cb_reserve_back(cb_wdeq, 16);
     for (uint32_t k0 = 0; k0 < 16u; k0 += 8u) {
         tile_regs_acquire();
         for (uint32_t j = 0; j < 8u; ++j) {
-            mul_tiles_bcast_rows(cb_wu, cb_s, k0 + j, s_idx, j, g_base + ((k0 + j) >> 1));
+            mul_tiles_bcast_rows(CB_WU, cb_s, k0 + j, s_idx, j, g_base + ((k0 + j) / GT));
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -581,7 +658,7 @@ ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
         tile_regs_release();
     }
     cb_push_back(cb_wdeq, 16);
-    sm_ops::pop(cb_wu, 16);
+    sm_ops::pop(CB_WU, 16);
 
     reconfig_data_format(cb_wdeq, cb_x);
     pack_reconfig_data_format(cb_acc);
@@ -607,9 +684,10 @@ void kernel_main() {
     constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(1);
     constexpr uint32_t TWO_INV_LIM_BITS = get_compile_time_arg_val(2);
     constexpr uint32_t ACT_MODE = get_compile_time_arg_val(3);  // 0=SwiGLU, 1=ClampedReLU2Pair
+    constexpr uint32_t GT = get_compile_time_arg_val(4);
     constexpr uint32_t NC_FIXED = 6u;
     constexpr uint32_t OUT_STEP = (ACT_MODE == 0u) ? 3u : 6u;
-    constexpr uint32_t NP = ((KT / 2u) + 31u) / 32u;
+    constexpr uint32_t NP = ((KT / GT) + 31u) / 32u;
     constexpr uint32_t N_FULL16 = KT / 16u;
     constexpr uint32_t N_FULL32 = KT / 32u;
     constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
@@ -641,7 +719,13 @@ void kernel_main() {
                         cb_wait_front(cb_code, 3);
                         smoe_mc::unpack_s2k_to_wu();
                         sm_ops::pop(cb_code, 3);
-                        smoe_mc::scale_and_mm_16<KT, NC_FIXED>(q, c, q > 0u);
+                        smoe_mc::scale_and_mm_16<KT, NC_FIXED, GT>(q, c, q > 0u);
+                    }
+                }
+            } else if (codec == CODEC_S15_5TRIT) {
+                for (uint32_t c = 0; c < cols; ++c) {
+                    for (uint32_t q = 0; q < N_FULL16; ++q) {
+                        smoe_mc::scale_and_mm_16<KT, NC_FIXED, GT, cb_wu_s15>(q, c, q > 0u);
                     }
                 }
             } else {
@@ -649,10 +733,10 @@ void kernel_main() {
                     for (uint32_t h = 0; h < N_FULL32; ++h) {
                         cb_wait_front(cb_code, 3);
                         smoe_mc::unpack_s3k_to_wu<0>(1);
-                        smoe_mc::scale_and_mm_16<KT, NC_FIXED>(2u * h, c, h > 0u);
+                        smoe_mc::scale_and_mm_16<KT, NC_FIXED, GT>(2u * h, c, h > 0u);
                         smoe_mc::unpack_s3k_to_wu<16>(2);
                         sm_ops::pop(cb_code, 3);
-                        smoe_mc::scale_and_mm_16<KT, NC_FIXED>(2u * h + 1u, c, true);
+                        smoe_mc::scale_and_mm_16<KT, NC_FIXED, GT>(2u * h + 1u, c, true);
                     }
                     if constexpr (HAS_HALF16) {
                         const uint32_t q_odd = 2u * N_FULL32;
@@ -660,7 +744,7 @@ void kernel_main() {
                         if ((c & 1u) == 0u) smoe_mc::unpack_s3k_to_wu<0>(1);
                         else smoe_mc::unpack_s3k_to_wu<16>(1);
                         sm_ops::pop(cb_code, 3);
-                        smoe_mc::scale_and_mm_16<KT, NC_FIXED>(q_odd, c, N_FULL32 > 0u);
+                        smoe_mc::scale_and_mm_16<KT, NC_FIXED, GT>(q_odd, c, N_FULL32 > 0u);
                     }
                 }
             }

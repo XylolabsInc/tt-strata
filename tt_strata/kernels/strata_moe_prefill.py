@@ -390,12 +390,14 @@ def _gate_up_mckp_batch(
 ):
     dev = x_rot_rm.device()
     H, I, banks, gu_ps = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["gu_ps"])
+    gt = int(P.get("gt", 2))
     kt = H // TILE
     act_code = 1 if act_mode == "clamped_relu2" else 0
     pairs = (I // TILE) // 2 if act_code == 1 else (I // TILE)
     nc = 6
     assert kt % 16 == 0, f"MCKP batched gate_up expects KT % 16 == 0, got {kt}"
-    np_cnt = ((kt // 2) + 31) // 32
+    assert kt % gt == 0 and (16 % gt == 0), f"MCKP batched gate_up expects KT%gt==0 and 16%gt==0, got kt={kt}, gt={gt}"
+    np_cnt = ((kt // gt) + 31) // 32
     lim_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
     two_inv_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", 2.0 / float(swiglu_limit)))[0]
     exp_cpb = min(int(exp_cpb), max(1, 12 // max(gu_ps, 1)))
@@ -405,18 +407,19 @@ def _gate_up_mckp_batch(
     )
     cpb = gu_ps * exp_cpb
     work = sm._place_cores(dev, banks, cpb)
-    key = ("strata_bmgu_mckp", id(dev), H, I, banks, gu_ps, exp_cpb, max_buckets, lim_bits, act_code)
+    key = ("strata_bmgu_mckp", id(dev), H, I, banks, gu_ps, exp_cpb, max_buckets, lim_bits, act_code, gt)
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
         x_row_bytes = kt * 64
-        scr_pages = (1024 + 12288 + 16 * x_row_bytes + 4095) // 4096
+        scr_pages = (1024 + 12288 + 4096 + 16 * x_row_bytes + 4095) // 4096
         out_pages = 12 if act_code == 1 else 6
         cbs = [
             _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
             _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
             _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
             _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
+            _cb(cores, 13, ttnn.bfloat8_b, BFP8_TB, 16),
             _cb(cores, 7, ttnn.bfloat16, BF_TILE, 16),
             _cb(cores, 8, ttnn.float32, FP32_TILE, nc),
             _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
@@ -424,13 +427,13 @@ def _gate_up_mckp_batch(
             _cb(cores, 12, ttnn.uint32, 4096, 1),
             _cb(cores, 16, ttnn.bfloat16, BF_TILE, out_pages),
         ]
-        ct_r = [kt, nc, exp_cpb, banks, pairs, gu_ps]
+        ct_r = [kt, nc, exp_cpb, banks, pairs, gu_ps, gt]
         for t in (x_rot_rm, P["gu_meta"], hdr, desc):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_w = [exp_cpb, banks, pairs, gu_ps, act_code]
         for t in (h_bkt, hdr, desc):
             ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_c = [kt, lim_bits, two_inv_bits, act_code]
+        ct_c = [kt, lim_bits, two_inv_bits, act_code, gt]
 
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, b, j in work:
@@ -477,9 +480,11 @@ def _gate_up_mckp_batch(
 def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
     dev = h_rot_bkt.device()
     H, I, banks, cpb = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["dn_cpb"])
+    gt = int(P.get("gt", 2))
     it, ht = I // TILE, H // TILE
     assert it % 8 == 0, f"MCKP batched down_proj expects IT % 8 == 0, got {it}"
-    np_cnt = ((it // 2) + 31) // 32
+    assert it % gt == 0 and (8 % gt == 0), f"MCKP batched down_proj expects IT%gt==0 and 8%gt==0, got it={it}, gt={gt}"
+    np_cnt = ((it // gt) + 31) // 32
     core_slices = P["core_slices"]
     bank_cols = P["bank_cols"]
     max_nc = max(s[2] for s in core_slices)
@@ -489,7 +494,7 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
         ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     work = sm._place_cores(dev, banks, cpb)
-    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets)
+    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt)
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -498,20 +503,21 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
             _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
             _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
             _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * max_nc),
+            _cb(cores, 13, ttnn.bfloat8_b, BFP8_TB, 16),
             _cb(cores, 7, ttnn.bfloat16, BF_TILE, 16),
             _cb(cores, 8, ttnn.float32, FP32_TILE, max_nc),
             _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
-            _cb(cores, 11, ttnn.uint32, 4096, 3),
+            _cb(cores, 11, ttnn.uint32, 4096, 4),
             _cb(cores, 12, ttnn.uint32, 4096, 1),
             _cb(cores, 16, ttnn.bfloat16, BF_TILE, max(2 * max_nc, 4)),
         ]
-        ct_r = [it, max_nc, banks]
+        ct_r = [it, max_nc, banks, gt]
         for t in (h_rot_bkt, P["dn_meta"], hdr, desc):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_w = [ht]
         for t in (y_bkt, hdr):
             ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_c = [it, max_nc]
+        ct_c = [it, max_nc, gt]
 
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for (c, b, _j), (sb, coff, ncols, gcol0) in zip(work, core_slices):

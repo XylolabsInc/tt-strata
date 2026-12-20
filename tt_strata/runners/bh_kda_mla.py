@@ -1589,6 +1589,11 @@ class BlackholeAbsorbedMLA:
 
         cv_rm = ttnn.to_layout(ctx_v, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(ctx_v)
         flat = ttnn.to_layout(ttnn.reshape(cv_rm, (1, 1, 1, hl * self.v_dim)), ttnn.TILE_LAYOUT); ttnn.deallocate(cv_rm)
+        if self.head_parallel and not reduce:
+            from tt_strata.kernels import strata_moe as _sm
+            out = tp4.local_linear(flat, self.w_o, ops.fidelity_for(self.fmt), mc=_sm.ccl_mem_cfg())
+            ttnn.deallocate(flat)
+            return ops.rows(out, 1)
         out = lin(flat, self.w_o, ops.fidelity_for(self.fmt))
         ttnn.deallocate(flat)
         if self.head_parallel:

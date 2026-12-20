@@ -10,13 +10,17 @@
 constexpr uint32_t BF_TILE = 2048;
 constexpr uint32_t FP32_TILE = 4096;
 constexpr uint32_t U32_TILE = 4096;
+constexpr uint32_t BFP8_TB = 1088;
 
 constexpr uint32_t CODEC_S2K = 2;
 constexpr uint32_t CODEC_S3K = 3;
+constexpr uint32_t CODEC_S15_5TRIT = 4;
+constexpr uint32_t S15_5TRIT_TB = 208;
 
 constexpr uint32_t cb_h = 0;
 constexpr uint32_t cb_code = 4;
 constexpr uint32_t cb_wu = 5;
+constexpr uint32_t cb_wu_s15 = 13;
 constexpr uint32_t cb_s = 6;
 constexpr uint32_t cb_wdeq = 7;
 constexpr uint32_t cb_acc = 8;
@@ -75,6 +79,45 @@ inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t col
         }
     }
 }
+inline void init_s15_bfp8_lut(volatile tt_l1_ptr uint8_t* lut) {
+    static constexpr uint8_t kM[3] = {0xC0u, 0x00u, 0x40u};
+    uint32_t idx = 0u;
+    for (uint32_t d4 = 0u; d4 < 3u; ++d4)
+        for (uint32_t d3 = 0u; d3 < 3u; ++d3)
+            for (uint32_t d2 = 0u; d2 < 3u; ++d2)
+                for (uint32_t d1 = 0u; d1 < 3u; ++d1)
+                    for (uint32_t d0 = 0u; d0 < 3u; ++d0) {
+                        lut[idx * 5u + 0u] = kM[d0];
+                        lut[idx * 5u + 1u] = kM[d1];
+                        lut[idx * 5u + 2u] = kM[d2];
+                        lut[idx * 5u + 3u] = kM[d3];
+                        lut[idx * 5u + 4u] = kM[d4];
+                        ++idx;
+                    }
+}
+inline void unpack_s15_5trit_tile_to_bfp8(uint32_t src_addr, uint32_t dst_addr, const volatile tt_l1_ptr uint8_t* lut) {
+    volatile tt_l1_ptr uint32_t* ep = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr);
+    constexpr uint32_t EXP_WORD = 0x7F7F7F7Fu;
+#pragma GCC unroll 8
+    for (uint32_t i = 0u; i < 16u; ++i) ep[i] = EXP_WORD;
+    const volatile tt_l1_ptr uint8_t* src = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(src_addr);
+    volatile tt_l1_ptr uint8_t* dst = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst_addr + 64u);
+    uint32_t di = 0u;
+    for (uint32_t si = 0u; si < 204u; ++si) {
+        const volatile tt_l1_ptr uint8_t* p = lut + static_cast<uint32_t>(src[si]) * 5u;
+        dst[di]      = p[0];
+        dst[di + 1u] = p[1];
+        dst[di + 2u] = p[2];
+        dst[di + 3u] = p[3];
+        dst[di + 4u] = p[4];
+        di += 5u;
+    }
+    const volatile tt_l1_ptr uint8_t* p = lut + static_cast<uint32_t>(src[204u]) * 5u;
+    dst[1020u] = p[0];
+    dst[1021u] = p[1];
+    dst[1022u] = p[2];
+    dst[1023u] = p[3];
+}
 }  // namespace smdn_m
 #endif
 
@@ -87,12 +130,13 @@ void kernel_main() {
     constexpr uint32_t IT = get_compile_time_arg_val(0);      // 64
     constexpr uint32_t MAX_NC = get_compile_time_arg_val(1);  // 2
     constexpr uint32_t BANKS = get_compile_time_arg_val(2);   // 8
-    constexpr auto h_args = TensorAccessorArgs<3>();
+    constexpr uint32_t GT = get_compile_time_arg_val(3);      // 2 (G=64) or 4 (G=128)
+    constexpr auto h_args = TensorAccessorArgs<4>();
     constexpr auto meta_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto hdr_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
     constexpr auto desc_args = TensorAccessorArgs<hdr_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t G_CNT = IT / 2u;
+    constexpr uint32_t G_CNT = IT / GT;
     constexpr uint32_t NP = (G_CNT + 31u) / 32u;
     constexpr uint32_t R_ACT_LAST = G_CNT - (NP - 1u) * 32u;
     constexpr uint32_t N_FULL16 = IT / 16u;
@@ -120,12 +164,14 @@ void kernel_main() {
     const auto desc_acc = TensorAccessor(desc_args, desc_addr, 128u);
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
 
-    cb_reserve_back(cb_scr, 3);
+    cb_reserve_back(cb_scr, 4);
     const uint32_t scr = get_write_ptr(cb_scr);
     const uint32_t hdr_l1 = scr;
     const uint32_t desc_l1 = scr + 128u;
     const uint32_t dm_l1 = scr + 256u;
     const uint32_t scale_stg_l1 = scr + 1024u;
+    volatile tt_l1_ptr uint8_t* const lut_ptr = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(scr + 12288u);
+    bool lut_ready = false;
 
     noc_async_read(hdr_acc.get_noc_addr(0), hdr_l1, 128u);
     noc_async_read_barrier();
@@ -208,6 +254,49 @@ void kernel_main() {
                     noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), get_write_ptr(cb_code), U32_TILE, noc_index, vc);
                     noc_async_read_barrier();
                     cb_push_back(cb_code, 3);
+                }
+            }
+        } else if (codec == CODEC_S15_5TRIT) {
+            if (!lut_ready) {
+                smdn_m::init_s15_bfp8_lut(lut_ptr);
+                lut_ready = true;
+            }
+            const uint32_t slice_wbase = wbase + coff * IT * S15_5TRIT_TB;
+            const uint32_t blk8_bytes = 8u * ncols * S15_5TRIT_TB;
+            for (uint32_t c = 0; c < ncols; ++c) {
+                for (uint32_t q = 0; q < N_FULL16; ++q) {
+                    cb_reserve_back(cb_wu_s15, 16);
+                    const uint32_t dst_wu = get_write_ptr(cb_wu_s15);
+                    for (uint32_t h = 0; h < 2u; ++h) {
+                        const uint32_t k_off = (q * 16u + h * 8u) * ncols * S15_5TRIT_TB;
+                        smdn_m::read_dram_chunked(bank, slice_wbase + k_off, scale_stg_l1, blk8_bytes, vc);
+                        noc_async_read_barrier();
+                        invalidate_l1_cache();
+                        for (uint32_t j = 0; j < 8u; ++j) {
+                            smdn_m::unpack_s15_5trit_tile_to_bfp8(
+                                scale_stg_l1 + (j * ncols + c) * S15_5TRIT_TB,
+                                dst_wu + (h * 8u + j) * BFP8_TB,
+                                lut_ptr);
+                        }
+                    }
+                    asm volatile("fence" ::: "memory");
+                    cb_push_back(cb_wu_s15, 16);
+                }
+                if constexpr (REM16 == 8u) {
+                    const uint32_t k_off = (N_FULL16 * 16u) * ncols * S15_5TRIT_TB;
+                    smdn_m::read_dram_chunked(bank, slice_wbase + k_off, scale_stg_l1, blk8_bytes, vc);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                    cb_reserve_back(cb_wu_s15, 16);
+                    const uint32_t dst_wu = get_write_ptr(cb_wu_s15);
+                    for (uint32_t j = 0; j < 8u; ++j) {
+                        smdn_m::unpack_s15_5trit_tile_to_bfp8(
+                            scale_stg_l1 + (j * ncols + c) * S15_5TRIT_TB,
+                            dst_wu + j * BFP8_TB,
+                            lut_ptr);
+                    }
+                    asm volatile("fence" ::: "memory");
+                    cb_push_back(cb_wu_s15, 16);
                 }
             }
         } else {
@@ -383,26 +472,27 @@ ALWI void unpack_s3k_8_to_wu() {
     cb_reserve_back(cb_wu, 10); tile_regs_wait(); for (uint32_t j = 2; j <= 3; ++j) pack_tile(j, cb_wu); tile_regs_release(); cb_push_back(cb_wu, 10);
 }
 
-template <uint32_t IT, uint32_t MAX_NC>
+template <uint32_t IT, uint32_t MAX_NC, uint32_t GT = 2u, uint32_t CB_WU = cb_wu>
 ALWI void scale_and_mm_8(uint32_t q, uint32_t col_c, bool acc_l1) {
-    const uint32_t pass = q >> 2;
-    const uint32_t g_base = (q & 3u) * 8u;
+    const uint32_t g0 = (q * 16u) / GT;
+    const uint32_t pass = g0 >> 5;
+    const uint32_t g_base = g0 & 31u;
     const uint32_t s_idx = pass * MAX_NC + col_c;
-    reconfig_data_format(cb_wu, cb_s);
+    reconfig_data_format(CB_WU, cb_s);
     pack_reconfig_data_format(cb_wdeq);
-    mul_bcast_rows_init(cb_wu, cb_s);
-    cb_wait_front(cb_wu, 16);
+    mul_bcast_rows_init(CB_WU, cb_s);
+    cb_wait_front(CB_WU, 16);
     cb_reserve_back(cb_wdeq, 16);
     tile_regs_acquire();
     for (uint32_t j = 0; j < 8u; ++j) {
-        mul_tiles_bcast_rows(cb_wu, cb_s, j, s_idx, j, g_base + (j >> 1));
+        mul_tiles_bcast_rows(CB_WU, cb_s, j, s_idx, j, g_base + (j / GT));
     }
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t j = 0; j < 8u; ++j) pack_tile(j, cb_wdeq);
     tile_regs_release();
     cb_push_back(cb_wdeq, 16);
-    sm_ops::pop(cb_wu, 16);
+    sm_ops::pop(CB_WU, 16);
 
     reconfig_data_format(cb_wdeq, cb_h);
     pack_reconfig_data_format(cb_acc);
@@ -421,20 +511,21 @@ ALWI void scale_and_mm_8(uint32_t q, uint32_t col_c, bool acc_l1) {
     sm_ops::pop(cb_wdeq, 16);
 }
 
-template <uint32_t IT, uint32_t MAX_NC>
+template <uint32_t IT, uint32_t MAX_NC, uint32_t GT = 2u, uint32_t CB_WU = cb_wu>
 ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
-    const uint32_t pass = q >> 2;
-    const uint32_t g_base = (q & 3u) * 8u;
+    const uint32_t g0 = (q * 16u) / GT;
+    const uint32_t pass = g0 >> 5;
+    const uint32_t g_base = g0 & 31u;
     const uint32_t s_idx = pass * MAX_NC + col_c;
-    reconfig_data_format(cb_wu, cb_s);
+    reconfig_data_format(CB_WU, cb_s);
     pack_reconfig_data_format(cb_wdeq);
-    mul_bcast_rows_init(cb_wu, cb_s);
-    cb_wait_front(cb_wu, 16);
+    mul_bcast_rows_init(CB_WU, cb_s);
+    cb_wait_front(CB_WU, 16);
     cb_reserve_back(cb_wdeq, 16);
     for (uint32_t k0 = 0; k0 < 16u; k0 += 8u) {
         tile_regs_acquire();
         for (uint32_t j = 0; j < 8u; ++j) {
-            mul_tiles_bcast_rows(cb_wu, cb_s, k0 + j, s_idx, j, g_base + ((k0 + j) >> 1));
+            mul_tiles_bcast_rows(CB_WU, cb_s, k0 + j, s_idx, j, g_base + ((k0 + j) / GT));
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -442,7 +533,7 @@ ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
         tile_regs_release();
     }
     cb_push_back(cb_wdeq, 16);
-    sm_ops::pop(cb_wu, 16);
+    sm_ops::pop(CB_WU, 16);
 
     reconfig_data_format(cb_wdeq, cb_h);
     pack_reconfig_data_format(cb_acc);
@@ -466,7 +557,8 @@ ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
 void kernel_main() {
     constexpr uint32_t IT = get_compile_time_arg_val(0);
     constexpr uint32_t MAX_NC = get_compile_time_arg_val(1);
-    constexpr uint32_t NP = ((IT / 2u) + 31u) / 32u;
+    constexpr uint32_t GT = get_compile_time_arg_val(2);
+    constexpr uint32_t NP = ((IT / GT) + 31u) / 32u;
     constexpr uint32_t N_FULL16 = IT / 16u;
     constexpr uint32_t REM16 = IT % 16u;
     constexpr uint32_t N_FULL32 = IT / 32u;
@@ -498,14 +590,23 @@ void kernel_main() {
                     cb_wait_front(cb_code, 3);
                     smdn_mc::unpack_s2k_to_wu();
                     sm_ops::pop(cb_code, 3);
-                    smdn_mc::scale_and_mm_16<IT, MAX_NC>(q, c, q > 0u);
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC, GT>(q, c, q > 0u);
                 }
                 if constexpr (REM16 == 8u) {
                     cb_wait_front(cb_code, 3);
                     if ((gc & 1u) == 0u) smdn_mc::unpack_s2k_8_to_wu<0>();
                     else smdn_mc::unpack_s2k_8_to_wu<8>();
                     sm_ops::pop(cb_code, 3);
-                    smdn_mc::scale_and_mm_8<IT, MAX_NC>(N_FULL16, c, N_FULL16 > 0u);
+                    smdn_mc::scale_and_mm_8<IT, MAX_NC, GT>(N_FULL16, c, N_FULL16 > 0u);
+                }
+            }
+        } else if (codec == CODEC_S15_5TRIT) {
+            for (uint32_t c = 0; c < ncols; ++c) {
+                for (uint32_t q = 0; q < N_FULL16; ++q) {
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC, GT, cb_wu_s15>(q, c, q > 0u);
+                }
+                if constexpr (REM16 == 8u) {
+                    smdn_mc::scale_and_mm_8<IT, MAX_NC, GT, cb_wu_s15>(N_FULL16, c, N_FULL16 > 0u);
                 }
             }
         } else {
@@ -514,10 +615,10 @@ void kernel_main() {
                 for (uint32_t h = 0; h < N_FULL32; ++h) {
                     cb_wait_front(cb_code, 3);
                     smdn_mc::unpack_s3k_to_wu<0>(1);
-                    smdn_mc::scale_and_mm_16<IT, MAX_NC>(2u * h, c, h > 0u);
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC, GT>(2u * h, c, h > 0u);
                     smdn_mc::unpack_s3k_to_wu<16>(2);
                     sm_ops::pop(cb_code, 3);
-                    smdn_mc::scale_and_mm_16<IT, MAX_NC>(2u * h + 1u, c, true);
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC, GT>(2u * h + 1u, c, true);
                 }
                 if constexpr (HAS_HALF16) {
                     const uint32_t q_odd = 2u * N_FULL32;
@@ -525,7 +626,7 @@ void kernel_main() {
                     if ((gc & 1u) == 0u) smdn_mc::unpack_s3k_to_wu<0>(1);
                     else smdn_mc::unpack_s3k_to_wu<16>(1);
                     sm_ops::pop(cb_code, 3);
-                    smdn_mc::scale_and_mm_16<IT, MAX_NC>(q_odd, c, N_FULL32 > 0u);
+                    smdn_mc::scale_and_mm_16<IT, MAX_NC, GT>(q_odd, c, N_FULL32 > 0u);
                 }
                 if constexpr (REM16 == 8u) {
                     cb_wait_front(cb_code, 3);
@@ -536,7 +637,7 @@ void kernel_main() {
                         default: smdn_mc::unpack_s3k_8_to_wu<8, 24>(); break;
                     }
                     sm_ops::pop(cb_code, 3);
-                    smdn_mc::scale_and_mm_8<IT, MAX_NC>(N_FULL16, c, N_FULL16 > 0u);
+                    smdn_mc::scale_and_mm_8<IT, MAX_NC, GT>(N_FULL16, c, N_FULL16 > 0u);
                 }
             }
         }

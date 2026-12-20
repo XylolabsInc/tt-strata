@@ -22,11 +22,13 @@ import ttnn
 from tt_strata.format.tensix_format import (
     CODEC_BFP4_R,
     CODEC_S15,
+    CODEC_S15_5TRIT,
     CODEC_S2K,
     CODEC_S3K,
     TILE,
     get_h128,
     pack_bfp2c_tiles,
+    pack_s15_5trit_tiles,
     pack_scales_compact_bank,
     pack_strata_bank_codes,
 )
@@ -428,6 +430,7 @@ def pack_layer(
     dn_cpb: int = 5,
     replicate_to: Optional[int] = None,
     act_mode: str = "swiglu",
+    group_size: int = 64,
 ) -> dict:
     """Pack E mixed-codec experts into Blackhole DRAM with Fix A compact scales & zero-waste tails.
 
@@ -499,14 +502,14 @@ def pack_layer(
                 [sg.reshape(pairs, TILE, -1), su.reshape(pairs, TILE, -1)], dim=1
             ).reshape(2 * I, -1)
 
-        t_s15 = pack_bfp2c_tiles(q_inter) if codec == CODEC_S15 else None
+        t_s15 = pack_bfp2c_tiles(q_inter) if codec == CODEC_S15 else (pack_s15_5trit_tiles(q_inter) if codec == CODEC_S15_5TRIT else None)
         for b in range(banks):
             rank = (b + banks - (e % banks)) % banks
             b_pairs = q_p + (1 if rank < r_p else 0)
             b_p0 = rank * q_p + min(rank, r_p)
             c0, c1 = 2 * b_p0, 2 * (b_p0 + b_pairs)
             sbytes = pack_scales_compact_bank(s_inter[c0 * TILE : c1 * TILE])
-            if codec == CODEC_S15:
+            if codec in (CODEC_S15, CODEC_S15_5TRIT):
                 sub_q, sub_r = divmod(b_pairs, gu_ps)
                 parts = []
                 for ps in range(gu_ps):
@@ -649,10 +652,10 @@ def pack_layer(
 
         q_kn = ed["q"].T.contiguous()  # [I, H]
         sc = ed["scales"]  # [H, I // 64]
-        t_s15 = pack_bfp2c_tiles(q_kn) if codec == CODEC_S15 else None
+        t_s15 = pack_bfp2c_tiles(q_kn) if codec == CODEC_S15 else (pack_s15_5trit_tiles(q_kn) if codec == CODEC_S15_5TRIT else None)
         for b, (gc0, bnc) in enumerate(bank_cols):
             sbytes = pack_scales_compact_bank(sc[gc0 * TILE : (gc0 + bnc) * TILE])
-            if codec == CODEC_S15:
+            if codec in (CODEC_S15, CODEC_S15_5TRIT):
                 parts = [
                     t_s15[:, gcol0 : gcol0 + nc].contiguous().reshape(-1)
                     for sb, coff, nc, gcol0 in core_slices
@@ -792,6 +795,8 @@ def pack_layer(
         "dn_bytes": banks * dn_bank_size,
         "total_bytes": banks * (gu_bank_size + dn_bank_size) + E * I * 2,
         "act_mode": act_mode,
+        "group_size": group_size,
+        "gt": group_size // TILE,
     }
 
 
@@ -815,9 +820,10 @@ def gate_up(
     act_mode_id = 1 if mode == "clamped_relu2" else 0
     kt, it = H // TILE, I // TILE
     pairs = (it // 2) if act_mode_id == 1 else it
+    gt = int(P.get("gt", 2))
     kw = 8
     nc = 6
-    np_cnt = ((kt // 2) + 31) // 32
+    np_cnt = ((kt // gt) + 31) // 32
     g_sz = dev.compute_with_storage_grid_size()
     max_exp_cpb = max(1, (int(g_sz.x) * int(g_sz.y)) // (banks * gu_ps))
     exp_cpb = min(exp_cpb, max_exp_cpb)
@@ -838,6 +844,7 @@ def gate_up(
         gu_ps,
         k,
         exp_cpb,
+        gt,
         bool(ids32),
         lim_bits,
         act_mode_id,
@@ -869,13 +876,13 @@ def gate_up(
             _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w2_pages),
             _cb(cores, 16, ttnn.bfloat16, BF_TILE, 12),
         ]
-        ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps]
+        ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, gt]
         for t in (x_rot, ids, w, P["gu_meta"]):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_w = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id]
         for t in (h, ids, P["gu_meta"]):
             ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits]
+        ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits, gt]
 
         rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, b, idx_in_bank in work:
@@ -984,6 +991,7 @@ def down(
     dev = h_rot.device()
     H, I, banks, cpb = P["H"], P["I"], P["banks"], P["dn_cpb"]
     it = I // TILE
+    gt = int(P.get("gt", 2))
     kw = default_dn_kw(I)
     nch = it // kw
     core_slices = P["core_slices"]
@@ -1004,6 +1012,7 @@ def down(
         k,
         cpb,
         kw,
+        gt,
         bool(ids32),
         str(h_rot.memory_config()),
         str(ids.memory_config()),
@@ -1038,7 +1047,7 @@ def down(
             _cb(cores, 15, ttnn.bfloat16, BF_TILE, 18),
             _cb(cores, 16, ttnn.bfloat16, BF_TILE, nc_max),
         ]
-        ct_r = [k, it, kw, nc_max, banks, int(ids32), w_pages, nc_lcm, stage_bytes]
+        ct_r = [k, it, kw, nc_max, banks, int(ids32), w_pages, nc_lcm, stage_bytes, gt]
         for t in (h_rot, ids, P["dn_meta"]):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_w = [k, it, kw, banks, int(ids32), w_pages, stage_bytes]
@@ -1877,6 +1886,7 @@ def pack_layer_from_mixed_store(
                 "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
                 "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
                 "inv_sxd": inv_sxd_dev, "inv_sxd_unit": True, "act_mode": mode,
+                "group_size": int(epm.get("group_size", 64)), "gt": int(epm.get("group_size", 64)) // TILE,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
 

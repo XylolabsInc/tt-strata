@@ -17,11 +17,13 @@ constexpr uint32_t U32_TILE = 4096;
 constexpr uint32_t BFP4_TB = 576;
 constexpr uint32_t BFP2_TB = 320;
 constexpr uint32_t BFP2_DB = 256;
+constexpr uint32_t S15_5TRIT_DB = 208;
 
 constexpr uint32_t CODEC_BFP4_R = 0;
 constexpr uint32_t CODEC_S15 = 1;
 constexpr uint32_t CODEC_S2K = 2;
 constexpr uint32_t CODEC_S3K = 3;
+constexpr uint32_t CODEC_S15_5TRIT = 4;
 constexpr uint32_t CODEC_SKIP = 255;
 
 constexpr uint32_t cb_x = 0;
@@ -103,6 +105,47 @@ inline void init_bfp2_exponents(uint32_t cb, uint32_t pages) {
     }
 }
 
+inline void init_s15_5trit_lut(uint16_t* lut) {
+    static constexpr uint16_t kD[3] = {3u, 0u, 1u};
+    uint32_t idx = 0u;
+    for (uint32_t d4 = 0u; d4 < 3u; ++d4) {
+        const uint16_t b4 = kD[d4] << 8u;
+        for (uint32_t d3 = 0u; d3 < 3u; ++d3) {
+            const uint16_t b34 = b4 | (kD[d3] << 6u);
+            for (uint32_t d2 = 0u; d2 < 3u; ++d2) {
+                const uint16_t b234 = b34 | (kD[d2] << 4u);
+                for (uint32_t d1 = 0u; d1 < 3u; ++d1) {
+                    const uint16_t b1234 = b234 | (kD[d1] << 2u);
+                    for (uint32_t d0 = 0u; d0 < 3u; ++d0) {
+                        lut[idx++] = b1234 | kD[d0];
+                    }
+                }
+            }
+        }
+    }
+}
+
+inline void unpack_s15_5trit_tile_to_bfp2_mant(uint32_t src_addr, uint32_t dst_addr, const uint16_t* lut243) {
+    const volatile tt_l1_ptr uint8_t* src = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(src_addr);
+    volatile tt_l1_ptr uint8_t* dst = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst_addr);
+    uint32_t si = 0u;
+    uint32_t di = 0u;
+    for (uint32_t g = 0u; g < 51u; ++g) {
+        const uint32_t v0 = lut243[src[si]];
+        const uint32_t v1 = lut243[src[si + 1u]];
+        const uint32_t v2 = lut243[src[si + 2u]];
+        const uint32_t v3 = lut243[src[si + 3u]];
+        si += 4u;
+        dst[di]      = static_cast<uint8_t>(v0 & 0xFFu);
+        dst[di + 1u] = static_cast<uint8_t>((v0 >> 8u) | ((v1 & 0x3Fu) << 2u));
+        dst[di + 2u] = static_cast<uint8_t>((v1 >> 6u) | ((v2 & 0x0Fu) << 4u));
+        dst[di + 3u] = static_cast<uint8_t>((v2 >> 4u) | ((v3 & 0x03u) << 6u));
+        dst[di + 4u] = static_cast<uint8_t>(v3 >> 2u);
+        di += 5u;
+    }
+    dst[255u] = static_cast<uint8_t>(lut243[src[204u]] & 0xFFu);
+}
+
 // Fix A: unpack compact G=64 scale tiles ([cols, R_act * 64 B]) into pre-zeroed cb_s ([cols, 2048 B])
 inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t cols, uint32_t r_act) {
     const uint32_t tile_bytes = r_act * 64u;
@@ -158,20 +201,22 @@ void kernel_main() {
     constexpr bool IDS32 = get_compile_time_arg_val(7) != 0;
     constexpr uint32_t W2_PAGES = get_compile_time_arg_val(8);
     constexpr uint32_t GU_PS = get_compile_time_arg_val(9);    // pair splits per bank (1 or 4)
-    constexpr auto x_args = TensorAccessorArgs<10>();
+    constexpr uint32_t GT = get_compile_time_arg_val(10);      // 2 (G=64) or 4 (G=128)
+    constexpr auto x_args = TensorAccessorArgs<11>();
     constexpr auto i_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
     constexpr auto m_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t Q = PAIRS / BANKS, R = PAIRS % BANKS;
     constexpr uint32_t NCH = KT / KW;
-    constexpr uint32_t GT = 2u;
     constexpr uint32_t G_CNT = KT / GT;
     constexpr uint32_t NP = (G_CNT + 31u) / 32u;
+    constexpr uint32_t KT_PER_PASS = 32u * GT;
+    constexpr uint32_t Q_PER_PASS = 2u * GT;
     constexpr uint32_t N_FULL16 = KT / 16u;
     constexpr uint32_t N_FULL32 = KT / 32u;
     constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
-    static_assert(KT % 16u == 0 && KT % KW == 0 && (NCH % 2u == 0) && NP <= 4u && K <= 16u, "strata_gu dims");
+    static_assert(KT % 16u == 0 && KT % KW == 0 && (NCH % 2u == 0) && NP <= 4u && K <= 16u && (GT == 2u || GT == 4u), "strata_gu dims");
 
     uint32_t a = 0;
     const uint32_t x_addr = get_arg_val<uint32_t>(a++);
@@ -197,6 +242,7 @@ void kernel_main() {
     const uint32_t meta_l1 = scr + 128u;
     const uint32_t stage0_l1 = (scr + 1152u + 63u) & ~63u;
     const uint32_t stage1_l1 = stage0_l1 + 12288u;
+    uint16_t* const lut243 = reinterpret_cast<uint16_t*>(stage1_l1 + 12288u);
 
     noc_async_read(i_acc.get_noc_addr(0), ids_l1, 64);
     noc_async_read(w_acc.get_noc_addr(0), w_l1, 64);
@@ -227,7 +273,7 @@ void kernel_main() {
 
     uint32_t u_slot[16], u_codec[16], u_pc[16], u_bcols[16], u_coloff[16];
     uint32_t u_woff[16], u_soff[16], u_hoff[16], u_wbits[16];
-    bool need_x = false, need_xs = false, need_s15 = false;
+    bool need_x = false, need_xs = false, need_s15 = false, need_5trit = false;
     uint32_t n_units = 0;
     uint32_t act_idx = 0;
     for (uint32_t s = 0; s < K; ++s) {
@@ -259,7 +305,8 @@ void kernel_main() {
             need_x = true;
         } else {
             need_xs = true;
-            if (c == CODEC_S15) need_s15 = true;
+            if (c == CODEC_S15 || c == CODEC_S15_5TRIT) need_s15 = true;
+            if (c == CODEC_S15_5TRIT) need_5trit = true;
         }
         ++n_units;
     }
@@ -293,6 +340,9 @@ void kernel_main() {
     if (need_s15) {
         smoe::init_bfp2_exponents(cb_w2, W2_PAGES);
     }
+    if (need_5trit) {
+        smoe::init_s15_5trit_lut(lut243);
+    }
     if (need_xs) {
         noc_async_read_barrier();
     }
@@ -308,7 +358,7 @@ void kernel_main() {
         cb_push_back(cb_x, KT);
         if (need_xs) {
             for (uint32_t kt = 0; kt < KT; ++kt) {
-                const uint32_t ro = smoe::row_off((kt & 63u) / GT);
+                const uint32_t ro = smoe::row_off((kt % KT_PER_PASS) / GT);
                 const uint32_t sx = x_ptr + kt * BF_TILE;
                 const uint32_t dxs = xs_ptr + kt * BF_TILE;
                 smoe::copy32(dxs + ro, sx);
@@ -319,7 +369,7 @@ void kernel_main() {
     } else if (need_xs) {
         for (uint32_t kt = 0; kt < KT; ++kt) {
             const uint64_t sa = x_acc.get_noc_addr(kt);
-            const uint32_t ro = smoe::row_off((kt & 63u) / GT);
+            const uint32_t ro = smoe::row_off((kt % KT_PER_PASS) / GT);
             const uint32_t dxs = xs_ptr + kt * BF_TILE;
             noc_async_read(sa, dxs + ro, 32);
             noc_async_read(sa + 512u, dxs + ro + 512u, 32);
@@ -382,13 +432,15 @@ void kernel_main() {
                 cb_push_back(cb_w4, CB_STEP);
             }
             noc_async_read_set_trid(0);
-        } else if (codec == CODEC_S15) {
+        } else if (codec == CODEC_S15 || codec == CODEC_S15_5TRIT) {
             load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
 
             constexpr uint32_t CB_STEP = KW * NC;
-            const uint32_t sbase = wbase + col_off * KT * BFP2_DB;
+            const bool is_5trit = (codec == CODEC_S15_5TRIT);
+            const uint32_t db = is_5trit ? S15_5TRIT_DB : BFP2_DB;
+            const uint32_t sbase = wbase + col_off * KT * db;
             const uint32_t ntiles = KW * cols;
-            const uint32_t nbytes = ntiles * BFP2_DB;
+            const uint32_t nbytes = ntiles * db;
             const uint32_t stages[2] = {stage0_l1, stage1_l1};
             constexpr uint32_t M = NCH / 2u;
             noc_async_read_set_trid(1);
@@ -403,13 +455,19 @@ void kernel_main() {
                 cb_reserve_back(cb_w2, CB_STEP);
                 const uint32_t dst = get_write_ptr(cb_w2);
                 noc_async_read_barrier_with_trid(cur + 1u);
-                noc_async_read_set_trid(3);
                 const uint32_t stg = stages[cur];
-                for (uint32_t t = 0; t < ntiles; ++t) {
-                    noc_async_read<BFP2_DB>(
-                        get_noc_addr(stg + t * BFP2_DB), dst + t * BFP2_TB + 64u, BFP2_DB, noc_index, vc);
+                if (is_5trit) {
+                    for (uint32_t t = 0; t < ntiles; ++t) {
+                        smoe::unpack_s15_5trit_tile_to_bfp2_mant(stg + t * S15_5TRIT_DB, dst + t * BFP2_TB + 64u, lut243);
+                    }
+                } else {
+                    noc_async_read_set_trid(3);
+                    for (uint32_t t = 0; t < ntiles; ++t) {
+                        noc_async_read<BFP2_DB>(
+                            get_noc_addr(stg + t * BFP2_DB), dst + t * BFP2_TB + 64u, BFP2_DB, noc_index, vc);
+                    }
+                    noc_async_read_barrier_with_trid(3);
                 }
-                noc_async_read_barrier_with_trid(3);
                 cb_push_back(cb_w2, CB_STEP);
             }
             noc_async_read_set_trid(0);
@@ -417,8 +475,8 @@ void kernel_main() {
             load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
 
             for (uint32_t pass = 0; pass < NP; ++pass) {
-                const uint32_t q0 = pass * 4u;
-                const uint32_t q1 = (q0 + 4u < N_FULL16) ? (q0 + 4u) : N_FULL16;
+                const uint32_t q0 = pass * Q_PER_PASS;
+                const uint32_t q1 = (q0 + Q_PER_PASS < N_FULL16) ? (q0 + Q_PER_PASS) : N_FULL16;
                 for (uint32_t c = 0; c < cols; ++c) {
                     const uint32_t gc = col_off + c;
                     for (uint32_t q = q0; q < q1; ++q) {
@@ -436,8 +494,8 @@ void kernel_main() {
             const uint32_t hbase = gu_addr + u_hoff[u];
             const uint32_t h_half_base = hbase + N_FULL32 * bcols * U32_TILE;
             for (uint32_t pass = 0; pass < NP; ++pass) {
-                const uint32_t q0 = pass * 4u;
-                const uint32_t q1 = (q0 + 4u < N_FULL16) ? (q0 + 4u) : N_FULL16;
+                const uint32_t q0 = pass * Q_PER_PASS;
+                const uint32_t q1 = (q0 + Q_PER_PASS < N_FULL16) ? (q0 + Q_PER_PASS) : N_FULL16;
                 const uint32_t h0 = q0 / 2u;
                 const uint32_t h1 = q1 / 2u;  // full 32-blocks in this pass
                 const bool pass_has_half = (q1 & 1u) != 0u;
@@ -514,6 +572,7 @@ void kernel_main() {
     const uint32_t meta_l1 = scr + 64u;
     const uint32_t stage0_l1 = (scr + 1088u + 63u) & ~63u;
     const uint32_t stage1_l1 = stage0_l1 + 12288u;
+    uint16_t* const lut243 = reinterpret_cast<uint16_t*>(stage1_l1 + 12288u);
 
     noc_async_read(i_acc.get_noc_addr(0), ids_l1, 64);
     noc_async_read_barrier();
@@ -531,7 +590,7 @@ void kernel_main() {
     noc_async_read_barrier();
 
     uint32_t u_slot[16], u_pc[16], u_p0[16], u_coloff[16], u_codec[16], u_woff[16];
-    bool need_s15 = false;
+    bool need_s15 = false, need_5trit = false;
     uint32_t n_units = 0;
     uint32_t act_idx = 0;
     for (uint32_t s = 0; s < K; ++s) {
@@ -557,11 +616,15 @@ void kernel_main() {
         u_coloff[n_units] = local_p0 * 2u;
         u_codec[n_units] = c;
         u_woff[n_units] = m[1];
-        if (c == CODEC_S15) need_s15 = true;
+        if (c == CODEC_S15 || c == CODEC_S15_5TRIT) need_s15 = true;
+        if (c == CODEC_S15_5TRIT) need_5trit = true;
         ++n_units;
     }
     if (need_s15) {
         smoe::init_bfp2_exponents(cb_w2b, W2_PAGES);
+    }
+    if (need_5trit) {
+        smoe::init_s15_5trit_lut(lut243);
     }
 
     const uint32_t w4b_base = get_write_ptr(cb_w4b);
@@ -600,10 +663,12 @@ void kernel_main() {
                 cb_push_back(cb_w4b, CB_STEP);
             }
             noc_async_read_set_trid(0);
-        } else if (codec == CODEC_S15) {
-            const uint32_t sbase = wbase + col_off * KT * BFP2_DB;
+        } else if (codec == CODEC_S15 || codec == CODEC_S15_5TRIT) {
+            const bool is_5trit = (codec == CODEC_S15_5TRIT);
+            const uint32_t db = is_5trit ? S15_5TRIT_DB : BFP2_DB;
+            const uint32_t sbase = wbase + col_off * KT * db;
             const uint32_t ntiles = KW * cols;
-            const uint32_t nbytes = ntiles * BFP2_DB;
+            const uint32_t nbytes = ntiles * db;
             noc_async_read_set_trid(1);
             smoe::read_dram_chunked(bank, sbase + nbytes, stages[0], nbytes, vc);
             for (uint32_t p = 0; p < M; ++p) {
@@ -616,13 +681,19 @@ void kernel_main() {
                 cb_reserve_back(cb_w2b, CB_STEP);
                 const uint32_t dst = get_write_ptr(cb_w2b);
                 noc_async_read_barrier_with_trid(cur + 1u);
-                noc_async_read_set_trid(3);
                 const uint32_t stg = stages[cur];
-                for (uint32_t t = 0; t < ntiles; ++t) {
-                    noc_async_read<BFP2_DB>(
-                        get_noc_addr(stg + t * BFP2_DB), dst + t * BFP2_TB + 64u, BFP2_DB, noc_index, vc);
+                if (is_5trit) {
+                    for (uint32_t t = 0; t < ntiles; ++t) {
+                        smoe::unpack_s15_5trit_tile_to_bfp2_mant(stg + t * S15_5TRIT_DB, dst + t * BFP2_TB + 64u, lut243);
+                    }
+                } else {
+                    noc_async_read_set_trid(3);
+                    for (uint32_t t = 0; t < ntiles; ++t) {
+                        noc_async_read<BFP2_DB>(
+                            get_noc_addr(stg + t * BFP2_DB), dst + t * BFP2_TB + 64u, BFP2_DB, noc_index, vc);
+                    }
+                    noc_async_read_barrier_with_trid(3);
                 }
-                noc_async_read_barrier_with_trid(3);
                 cb_push_back(cb_w2b, CB_STEP);
             }
             noc_async_read_set_trid(0);
@@ -1081,11 +1152,13 @@ void kernel_main() {
     constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(2);
     constexpr uint32_t ACT_MODE = get_compile_time_arg_val(3);  // 0=SwiGLU, 1=ClampedReLU2Pair
     constexpr uint32_t TWO_INV_LIM_BITS = get_compile_time_arg_val(4);
+    constexpr uint32_t GT = get_compile_time_arg_val(5);
     constexpr uint32_t NCH = KT / KW;
-    constexpr uint32_t G_CNT = KT / 2u;
+    constexpr uint32_t G_CNT = KT / GT;
     constexpr uint32_t NP = (G_CNT + 31u) / 32u;
     constexpr uint32_t N_FULL16 = KT / 16u;
-    constexpr uint32_t CH_PER_PASS = 64u / KW;  // 8
+    constexpr uint32_t CH_PER_PASS = (32u * GT) / KW;
+    constexpr uint32_t Q_PER_PASS = 2u * GT;
 
     sm_ops::mm_init(cb_x, cb_w4, cb_out, 6, 1, KT);
     silu_tile_init();
@@ -1157,7 +1230,7 @@ void kernel_main() {
             }
             tile_regs_release();
             cb_push_back(cb_out, OUT_STEP);
-        } else if (codec == CODEC_S15) {
+        } else if (codec == CODEC_S15 || codec == CODEC_S15_5TRIT) {
             cb_reserve_back(cb_ds, NC_FIXED);
             for (uint32_t pass = 0; pass < NP; ++pass) {
                 const uint32_t ch0 = pass * CH_PER_PASS;
@@ -1191,8 +1264,8 @@ void kernel_main() {
         } else if (codec == CODEC_S2K) {
             cb_reserve_back(cb_ds, NC_FIXED);
             for (uint32_t pass = 0; pass < NP; ++pass) {
-                const uint32_t q0 = pass * 4u;
-                const uint32_t q1 = (q0 + 4u < N_FULL16) ? (q0 + 4u) : N_FULL16;
+                const uint32_t q0 = pass * Q_PER_PASS;
+                const uint32_t q1 = (q0 + Q_PER_PASS < N_FULL16) ? (q0 + Q_PER_PASS) : N_FULL16;
                 cb_reserve_back(cb_d, NC_FIXED);
                 for (uint32_t c = 0; c < cols; ++c) {
                     for (uint32_t q = q0; q < q1; ++q) {
@@ -1224,8 +1297,8 @@ void kernel_main() {
         } else if (codec == CODEC_S3K) {
             cb_reserve_back(cb_ds, NC_FIXED);
             for (uint32_t pass = 0; pass < NP; ++pass) {
-                const uint32_t q0 = pass * 4u;
-                const uint32_t q1 = (q0 + 4u < N_FULL16) ? (q0 + 4u) : N_FULL16;
+                const uint32_t q0 = pass * Q_PER_PASS;
+                const uint32_t q1 = (q0 + Q_PER_PASS < N_FULL16) ? (q0 + Q_PER_PASS) : N_FULL16;
                 const uint32_t h0 = q0 / 2u;
                 const uint32_t h1 = q1 / 2u;
                 const bool pass_has_half = (q1 & 1u) != 0u;

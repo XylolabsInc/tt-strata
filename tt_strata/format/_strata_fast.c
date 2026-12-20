@@ -178,3 +178,104 @@ void mxfp4_fwht128_quant_strata(
         }
     }
 }
+
+static inline uint16_t f32_to_bf16_rne(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+static inline float bf16_to_f32_bits(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline void quant_group128_ternary(const float *w, int8_t *q_out, uint16_t *sc_bf16_out) {
+    float mean_abs = 0.0f;
+    for (int i = 0; i < 128; ++i) mean_abs += fabsf(w[i]);
+    float s = mean_abs * (1.45f / 128.0f);
+    if (s < 1e-8f) s = 1e-8f;
+    for (int it = 0; it < 5; ++it) {
+        float thr = 0.5f * s;
+        float num = 0.0f, den = 0.0f;
+        for (int i = 0; i < 128; ++i) {
+            float aw = fabsf(w[i]);
+            if (aw > thr) { num += aw; den += 1.0f; }
+        }
+        if (den > 0.5f) {
+            float sn = num / den;
+            s = (sn > 1e-8f) ? sn : 1e-8f;
+        }
+    }
+    uint16_t sb = f32_to_bf16_rne(s);
+    float thr = 0.5f * bf16_to_f32_bits(sb);
+    for (int i = 0; i < 128; ++i) {
+        float wi = w[i];
+        q_out[i] = (wi > thr) ? (int8_t)1 : ((wi < -thr) ? (int8_t)-1 : (int8_t)0);
+    }
+    *sc_bf16_out = sb;
+}
+
+void mxfp4_fwht128_quant_s15_g128(
+    const uint8_t *w_u8,
+    const uint8_t *sc_u8,
+    int rows,
+    int cols,
+    int8_t *q_out,
+    uint16_t *sc_bf16_out
+) {
+    const int n128 = cols >> 7;
+    const int row_w = cols >> 1;
+    const int row_s = cols >> 5;
+    float buf[128];
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t *rw = w_u8 + (size_t)r * (size_t)row_w;
+        const uint8_t *rs = sc_u8 + (size_t)r * (size_t)row_s;
+        int8_t *rq = q_out + (size_t)r * (size_t)cols;
+        uint16_t *rsc = sc_bf16_out + (size_t)r * (size_t)n128;
+        for (int blk = 0; blk < n128; ++blk) {
+            unpack_mxfp4_block128(rw + (blk << 6), rs + (blk << 2), buf);
+            fwht128_inplace(buf);
+            quant_group128_ternary(buf, rq + (blk << 7), rsc + blk);
+        }
+    }
+}
+
+void pack_s15_5trit_tiles_kn(
+    const int8_t *trits_kn,
+    int K,
+    int N,
+    uint8_t *out_tiles
+) {
+    const int kt = K >> 5;
+    const int nt = N >> 5;
+    uint8_t flat[1025];
+    flat[1024] = 1;
+    for (int ki = 0; ki < kt; ++ki) {
+        for (int ni = 0; ni < nt; ++ni) {
+            const int r0 = ki << 5;
+            const int c0 = ni << 5;
+            int idx = 0;
+            for (int fr = 0; fr < 2; ++fr) {
+                for (int fc = 0; fc < 2; ++fc) {
+                    const int rb = r0 + (fr << 4);
+                    const int cb = c0 + (fc << 4);
+                    for (int r = 0; r < 16; ++r) {
+                        const int8_t *src = trits_kn + (size_t)(rb + r) * (size_t)N + cb;
+                        for (int c = 0; c < 16; ++c) flat[idx++] = (uint8_t)(src[c] + 1);
+                    }
+                }
+            }
+            uint8_t *dst = out_tiles + ((size_t)ki * (size_t)nt + (size_t)ni) * 208u;
+            for (int g = 0; g < 205; ++g) {
+                const uint8_t *p = flat + g * 5;
+                dst[g] = (uint8_t)(p[0] + 3u * p[1] + 9u * p[2] + 27u * p[3] + 81u * p[4]);
+            }
+            dst[205] = 0; dst[206] = 0; dst[207] = 0;
+        }
+    }
+}

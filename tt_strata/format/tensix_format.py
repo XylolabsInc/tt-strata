@@ -122,12 +122,14 @@ CODEC_BFP4_R = 0
 CODEC_S15 = 1
 CODEC_S2K = 2
 CODEC_S3K = 3
+CODEC_S15_5TRIT = 4
 
 CODEC_NAME = {
     CODEC_BFP4_R: "BFP4_R",
     CODEC_S15: "S1.5",
     CODEC_S2K: "S2_K",
     CODEC_S3K: "S3_K",
+    CODEC_S15_5TRIT: "S1.5_5TRIT",
 }
 
 NPU_TILE_BYTES = {
@@ -135,6 +137,7 @@ NPU_TILE_BYTES = {
     CODEC_S15: 256,
     CODEC_S2K: 256,
     CODEC_S3K: 384,
+    CODEC_S15_5TRIT: 208,
 }
 
 _H128_CACHE: Dict[Tuple[str, torch.dtype], torch.Tensor] = {}
@@ -162,9 +165,9 @@ def fwht128(x: torch.Tensor) -> torch.Tensor:
     return torch.matmul(x.reshape(*lead, k // FWHT_BLOCK, FWHT_BLOCK), h).reshape(*lead, k)
 
 
-def dequantize_strata_codes(q: torch.Tensor, scales_g64: torch.Tensor, code: int) -> torch.Tensor:
-    s = scales_g64.float().repeat_interleave(GROUP_G, dim=1)
-    if code == CODEC_S15:
+def dequantize_strata_codes(q: torch.Tensor, scales: torch.Tensor, code: int, group_size: int = GROUP_G) -> torch.Tensor:
+    s = scales.float().repeat_interleave(group_size, dim=1)
+    if code in (CODEC_S15, CODEC_S15_5TRIT):
         return q.float() * s
     if code == CODEC_S2K:
         return (2.0 * q.float() - 3.0) * s
@@ -173,20 +176,23 @@ def dequantize_strata_codes(q: torch.Tensor, scales_g64: torch.Tensor, code: int
     raise ValueError(f"Unsupported code: {code}")
 
 
-def quantize_to_strata_codes(W_rot: torch.Tensor, code: int) -> Tuple[torch.Tensor, torch.Tensor]:
+def quantize_to_strata_codes(W_rot: torch.Tensor, code: int, group_size: int = GROUP_G) -> Tuple[torch.Tensor, torch.Tensor]:
     rows, cols = W_rot.shape
-    assert cols % GROUP_G == 0, W_rot.shape
-    w = W_rot.float().reshape(rows, cols // GROUP_G, GROUP_G)
+    g = group_size
+    assert cols % g == 0, (W_rot.shape, g)
+    w = W_rot.float().reshape(rows, cols // g, g)
 
-    if code == CODEC_S15:
-        s = w.abs().mean(dim=-1, keepdim=True).clamp_min(1e-8) * 1.4
-        for _ in range(4):
-            q = torch.clamp(torch.round(w / s), -1.0, 1.0)
+    if code in (CODEC_S15, CODEC_S15_5TRIT):
+        s = w.abs().mean(dim=-1, keepdim=True).clamp_min(1e-8) * 1.45
+        for _ in range(5):
+            q = torch.where(w.abs() > 0.5 * s, torch.sign(w), torch.zeros_like(w))
             num = (w * q).sum(dim=-1, keepdim=True)
             den = (q * q).sum(dim=-1, keepdim=True).clamp_min(1e-8)
-            s = (num / den).clamp_min(1e-8)
-        q = torch.clamp(torch.round(w / s), -1.0, 1.0).to(torch.int8)
-        return q.reshape(rows, cols), s.squeeze(-1).contiguous()
+            s = torch.where(den > 0.5, (num / den).clamp_min(1e-8), s)
+        s_bf16 = s.squeeze(-1).to(torch.bfloat16)
+        s_eff = s_bf16.float().unsqueeze(-1)
+        q = torch.where(w.abs() > 0.5 * s_eff, torch.sign(w), torch.zeros_like(w)).to(torch.int8)
+        return q.reshape(rows, cols), s_bf16.contiguous()
 
     if code in (CODEC_S2K, CODEC_S3K):
         bits = 2 if code == CODEC_S2K else 3
@@ -222,6 +228,19 @@ def pack_bfp2c_tiles(trits_kn: torch.Tensor) -> torch.Tensor:
     v = _to_faces(trits_kn.to(torch.int16))
     c = ((v < 0).to(torch.int16) * 2 + (v != 0).to(torch.int16)).to(torch.uint8)
     return c[..., 0::4] | (c[..., 1::4] << 2) | (c[..., 2::4] << 4) | (c[..., 3::4] << 6)
+
+
+def pack_s15_5trit_tiles(trits_kn: torch.Tensor) -> torch.Tensor:
+    """Pack ternary matrix trits_kn [K, N] in {-1,0,+1} into 16B-aligned 5-trit face-order tiles [K//32, N//32, 208] uint8."""
+    v = _to_faces(trits_kn.to(torch.int64)) + 1  # [kt, nt, 1024] in {0, 1, 2}
+    kt, nt, _ = v.shape
+    pad1 = torch.ones((kt, nt, 1), dtype=torch.int64, device=v.device)
+    g5 = torch.cat([v, pad1], dim=-1).reshape(kt, nt, 205, 5)
+    pow3 = torch.tensor([1, 3, 9, 27, 81], dtype=torch.int64, device=v.device)
+    p205 = (g5 * pow3).sum(dim=-1).to(torch.uint8)
+    out = torch.zeros((kt, nt, 208), dtype=torch.uint8, device=v.device)
+    out[:, :, :205] = p205
+    return out.contiguous()
 
 
 def pack_scales_compact_bank(scales_n_g: torch.Tensor) -> torch.Tensor:
