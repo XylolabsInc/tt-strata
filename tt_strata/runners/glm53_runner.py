@@ -640,6 +640,8 @@ def _stage_worker(sid: int, spec: dict, store_dir: str, max_seq: int, use_trace:
                 _, tok, pos, payload, dset, rlog = msg
                 res, dumps = stage.step(tok, pos, payload, dump_layers=dset, ret_logits=rlog)
                 out_q.put(("STEP_RES", res, dumps))
+            elif msg[0] == "TRACE_LIVE":
+                out_q.put(("TRACE_LIVE_RES", tp4.trace_live(stage)))
     except Exception as exc:
         import traceback
         traceback.print_exc()
@@ -696,6 +698,12 @@ def _resolve_model_name(store: Path, override: str = "") -> str:
         except Exception:
             pass
     return "zai-org/GLM-5.3-Flash"
+
+
+def _tp4_mod():
+    from . import bh_tp4_ops
+
+    return bh_tp4_ops
 
 
 def main():
@@ -838,7 +846,7 @@ def main():
             print(f"| pp512 | depth=0 | {pp512_tps:.2f} tok/s ({t1-t0:.2f}s) | {pp512_pwr['total_w']:.1f} W | {pp512_pwr['energy_j_per_tok']:.2f} J/tok |", flush=True)
             Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_json).write_text(json.dumps({
-                "model": model_name, "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+                "model": model_name, "mode": args.mode, "trace": _tp4_mod().trace_live(direct_stage) if direct_stage is not None else _tp4_mod().trace_live_workers(in_qs, out_qs), "trace_requested": args.trace, "load_s": round(load_s, 2),
                 "stage_dram": stage_dram,
                 "pp32_tok_s": pp32_tps, "pp32_power": pp32_pwr,
                 "pp512_tok_s": pp512_tps, "pp512_s": round(t1 - t0, 3), "pp512_power": pp512_pwr,
@@ -923,7 +931,7 @@ def main():
 
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps({
-            "model": model_name, "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+            "model": model_name, "mode": args.mode, "trace": _tp4_mod().trace_live(direct_stage) if direct_stage is not None else _tp4_mod().trace_live_workers(in_qs, out_qs), "trace_requested": args.trace, "load_s": round(load_s, 2),
             "stage_dram": stage_dram, "prompt_tokens": len(prompt_ids), "generated_ids": gen, "generated_text": text,
             "prefill_ms": round(dt_pf * 1000.0, 2), "decode_median_ms": round(statistics.median(steady), 2),
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,

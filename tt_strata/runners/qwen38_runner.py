@@ -1765,6 +1765,8 @@ def _stage_worker(stage_id: int, spec: dict, store_dir: str, max_seq: int, use_t
                 _, tok, pos, payload = msg
                 res = stage.decode_stage(tok, pos, payload)
                 out_q.put(("DECODE_RES", res))
+            elif kind == "TRACE_LIVE":
+                out_q.put(("TRACE_LIVE_RES", tp4.trace_live(stage)))
     finally:
         if stage is not None:
             stage.release_trace()
@@ -1970,7 +1972,7 @@ def run_4chip(args):
             Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_json).write_text(json.dumps({
                 "model": "Qwen/Qwen3.8-Flash-Next", "mode": args.mode, "split_stage0_layers": args.split,
-                "trace": args.trace, "fast_kernels": args.fast_kernels, "max_seq": args.max_seq, "load_s": round(load_s, 2),
+                "trace": (_tp4_mod().trace_live(direct_stage) if direct_stage is not None else _tp4_mod().trace_live_workers(in_qs, out_qs)), "trace_requested": args.trace, "fast_kernels": args.fast_kernels, "max_seq": args.max_seq, "load_s": round(load_s, 2),
                 "stage_dram": stage_dram, "prompt": args.prompt, "prompt_tokens": len(prompt_ids),
                 "generated_ids": gen, "generated_text": text, "prefill_ms": round(dt_prefill * 1000.0, 2),
                 "prefill_tok_s": round(pp_tps, 2), "decode_tokens": n_dec,
@@ -2049,7 +2051,8 @@ def run_4chip(args):
                 "mode": args.mode,
                 "fabric": args.fabric,
                 "split_stage0_layers": args.split,
-                "trace": args.trace,
+                "trace": (_tp4_mod().trace_live(direct_stage) if direct_stage is not None else _tp4_mod().trace_live_workers(in_qs, out_qs)),
+                "trace_requested": args.trace,
                 "fast_kernels": args.fast_kernels,
                 "max_seq": args.max_seq,
                 "load_s": round(load_s, 2),
@@ -2080,6 +2083,12 @@ def run_4chip(args):
             q.put(None)
         for p in procs:
             p.join(timeout=30)
+
+
+def _tp4_mod():
+    from . import bh_tp4_ops
+
+    return bh_tp4_ops
 
 
 def main():

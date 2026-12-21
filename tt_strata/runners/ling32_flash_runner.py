@@ -868,7 +868,8 @@ def main():
             Path(args.out_json).write_text(json.dumps({
                 "model": "inclusionAI/Ling-3.2-flash",
                 "layers": len(host.layer_ids),
-                "trace": args.trace,
+                "trace": tp4.trace_live(host),
+                "trace_requested": args.trace,
                 "load_s": round(load_s, 2),
                 "dram": dram_info,
                 "prompt_tokens": len(prompt_ids),

@@ -846,6 +846,25 @@ def lm_head_fast_top1(h, w, chips: int, fidelity: str = "hifi2"):
     return None, 0
 
 
+def trace_live(stage) -> bool:
+    """True only when the stage replays a captured decode trace (not when capture fell back to eager)."""
+    if stage is None or not getattr(stage, "use_trace", False) or getattr(stage, "_trace_failed", False):
+        return False
+    return getattr(stage, "_trace", None) is not None or bool(getattr(stage, "_traces", None))
+
+
+def trace_live_workers(in_qs, out_qs, timeout: float = 60.0) -> bool:
+    """Ask every stage worker for trace_live(); True only if all of them replay a trace."""
+    live = []
+    for q_in, q_out in zip(in_qs, out_qs):
+        q_in.put(("TRACE_LIVE",))
+        tag, ok = q_out.get(timeout=timeout)
+        if tag != "TRACE_LIVE_RES":
+            raise RuntimeError(f"unexpected reply {tag!r} to TRACE_LIVE")
+        live.append(bool(ok))
+    return bool(live) and all(live)
+
+
 def decode_local_max16_host(max16_dev, v_loc: int, chips: int) -> int:
     """Read tiny 128 B/chip local_max16 output and return exact global argmax token ID."""
     import ttnn

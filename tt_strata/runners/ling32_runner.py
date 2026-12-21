@@ -698,6 +698,8 @@ def _stage_worker(sid: int, spec: dict, store_dir: str, max_seq: int, use_trace:
             elif msg[0] == "DECODE":
                 _, tok, pos, payload = msg
                 out_q.put(("DECODE_RES", stage.decode_stage(tok, pos, payload)))
+            elif msg[0] == "TRACE_LIVE":
+                out_q.put(("TRACE_LIVE_RES", tp4.trace_live(stage)))
     except Exception as exc:
         import traceback
         traceback.print_exc()
@@ -895,9 +897,11 @@ def main():
                 bench["pp512_power"] = ps512.stop_and_summarize(t0, t1, 512)
                 print(f"| pp512 | depth=0 | {bench['pp512_tok_s']:.2f} tok/s ({dt512:.2f}s) | {bench['pp512_power']['total_w']:.1f} W | {bench['pp512_power']['energy_j_per_tok']:.2f} J/tok |", flush=True)
 
+        from . import bh_tp4_ops as tp4
+        trace_ok = (tp4.trace_live(direct_stage) if direct_stage is not None else tp4.trace_live_workers(in_qs, out_qs))
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps({
-            "model": "inclusionAI/Ling-3.2-air", "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+            "model": "inclusionAI/Ling-3.2-air", "mode": args.mode, "trace": trace_ok, "trace_requested": args.trace, "load_s": round(load_s, 2),
             "stage_dram": stage_dram, "prompt_tokens": len(prompt_ids), "generated_ids": gen, "generated_text": text,
             "prefill_ms": round(dt_pf * 1000.0, 2), "decode_median_ms": round(statistics.median(steady), 2),
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,
