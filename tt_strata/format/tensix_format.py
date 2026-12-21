@@ -210,6 +210,18 @@ def quantize_to_strata_codes(W_rot: torch.Tensor, code: int, group_size: int = G
     rows, cols = W_rot.shape
     g = group_size
     assert cols % g == 0, (W_rot.shape, g)
+    # Each scale depends on one group within a row. In single-threaded
+    # packing workers, keep the four fitting passes on a small set of rows.
+    if (code in (CODEC_S2K, CODEC_S3K) and W_rot.device.type == "cpu"
+            and W_rot.numel() > 65536 and torch.get_num_threads() == 1):
+        parts = [_quantize_groups(block, code, g) for block in W_rot.split(max(1, 65536 // cols))]
+        codes, scales = zip(*parts)
+        return torch.cat(codes), torch.cat(scales)
+    return _quantize_groups(W_rot, code, g)
+
+
+def _quantize_groups(W_rot: torch.Tensor, code: int, g: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    rows, cols = W_rot.shape
     w = W_rot.float().reshape(rows, cols // g, g)
 
     if code in (CODEC_S15, CODEC_S15_5TRIT):

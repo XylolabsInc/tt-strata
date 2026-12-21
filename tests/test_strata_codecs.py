@@ -10,6 +10,20 @@ import pytest
 import torch
 
 from tt_strata.format import strata_core as sc
+from tt_strata.format import tensix_format as sf
+
+
+@pytest.mark.parametrize("codec", [sf.CODEC_S2K, sf.CODEC_S3K])
+def test_cpu_quantization_batches_preserve_codes_and_scales(monkeypatch, codec):
+    rng = torch.Generator().manual_seed(247)
+    x = torch.randn(35, 4096, generator=rng)
+    x[15:17].zero_()
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 2)
+    full = sf.quantize_to_strata_codes(x, codec)
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+    batched = sf.quantize_to_strata_codes(x, codec)
+    for a, b in zip(full, batched):
+        assert torch.equal(a, b)
 
 
 def test_e8p_codebook_shape_and_uniqueness():
