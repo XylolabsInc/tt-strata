@@ -780,6 +780,28 @@ class TestStreaming(unittest.TestCase):
 
 
 class TestHarness(unittest.TestCase):
+    def test_prefill_embedding_leaves_l1_for_the_residual(self):
+        from tt_strata import kernels
+        from tt_strata.wave2.device_runtime import DeviceModel
+
+        host = SimpleNamespace(spec=SimpleNamespace(hidden=12288), embedding=object())
+        tt = MagicMock()
+        sm = MagicMock()
+        with patch.dict(sys.modules, {"ttnn": tt}), patch.object(
+            kernels, "strata_moe", sm, create=True
+        ):
+            for rows in (1, 32, 512, 4096):
+                with self.subTest(rows=rows):
+                    ids = SimpleNamespace(shape=(1, rows))
+                    DeviceModel.embed(host, ids)
+                    tt.reshape.assert_called_with(
+                        tt.embedding.return_value, (1, 1, rows, 3072)
+                    )
+                    sm.all_gather_mesh.assert_called_with(
+                        tt.reshape.return_value, 4,
+                        memory_config=None if rows == 1 else tt.DRAM_MEMORY_CONFIG,
+                    )
+
     def test_nemotron_relu2_dispatches_all_22_picks_in_expert_buckets(self):
         from tt_strata import kernels
         from tt_strata.runners import bh_tp4_ops

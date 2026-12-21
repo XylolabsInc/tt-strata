@@ -1121,8 +1121,14 @@ class DeviceModel:
         from tt_strata.kernels import strata_moe as sm
 
         local = ttnn.embedding(ids, self.embedding, layout=ttnn.TILE_LAYOUT)
+        # A 4096 x 12288 BF16 embedding takes 96 MiB. Keeping it in L1
+        # also places the first residual add there, exhausting the banks.
+        # Only single-token decode should inherit the L1 collective setting.
+        rows = ids.shape[-1]
         return sm.all_gather_mesh(
-            ttnn.reshape(local, (1, 1, ids.shape[-1], self.spec.hidden // 4)), 4
+            ttnn.reshape(local, (1, 1, rows, self.spec.hidden // 4)),
+            4,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG if rows > 1 else None,
         )
 
     def top1(self, x):
