@@ -105,6 +105,13 @@ tt-strata-mckp --dram-budget-gib 10.12 --layers 8 --experts 16 --out plan.json >
 # 0edfb3191a52101818055cf9f5edd907d119324944d0c5019e6a1ee22f6debe1  plan.json
 ```
 
+Host tests (the `*_device.py` files skip unless `TENSIX_RUN_SILICON=1`):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 pytest -q
+# 74 passed, 30 skipped, 4 subtests passed in ...
+```
+
 Needs the device: the QuietBox 2 host, with SFPI 7.96.0 in `ttnn`'s `runtime/` directory. Install the `tensix` extra, point `TENSIX_KERNELS` at a [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) checkout, then pack NemoChonk-Nano-95B (Mistral 5) from the upstream weights and benchmark it on the four chips:
 
 ```bash
