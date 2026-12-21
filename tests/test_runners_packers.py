@@ -126,3 +126,24 @@ def test_repo_python_ast_and_hygiene():
         ast.parse(txt, filename=str(py))
         for bad in ('"/tmp/', "'/tmp/", "STRATA_ROOT", "STRATA_VENDOR_DIR", "TENSIX_ROOT"):
             assert bad not in txt, (py.relative_to(ROOT), bad)
+
+
+def test_host_bfp4_tile_packing_needs_no_ttnn(monkeypatch):
+    import torch
+    from tt_strata.format.tensix_format import bfp4_tiles_bytes
+
+    monkeypatch.setitem(sys.modules, "ttnn", None)
+    monkeypatch.setitem(sys.modules, "tt_strata.kernels.strata_moe", None)
+    # Exactly representable +/-1 use exponent 127 and magnitudes 4.
+    mat = torch.tensor([1., -1.]).repeat(32, 16)
+    tile = bfp4_tiles_bytes(mat)
+    assert tile.shape == (1, 1, 576)
+    assert torch.all(tile[..., :64] == 127)
+    assert torch.all(tile[..., 64:] == 0xC4)
+    assert not bfp4_tiles_bytes(torch.zeros_like(mat)).any()
+    monkeypatch.setattr(pack_qwen38_full, "KT", 4)
+    monkeypatch.setattr(pack_qwen38_full, "PAIRS", 4)
+    x = torch.ones((128, 128))
+    data = pack_qwen38_full.pack_one_expert_bfp4(x, -x, x)
+    assert len(data) == 3 * 4 * 4 * 576
+    assert data[:576] != data[576:1152]

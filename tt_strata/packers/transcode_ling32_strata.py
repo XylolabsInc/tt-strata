@@ -24,7 +24,6 @@ Key verified invariants (live-verified against HuggingFace binary bytes):
 from __future__ import annotations
 
 import argparse
-from tt_strata.runners import paths as _paths
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -43,6 +42,9 @@ import urllib.request
 import numpy as np
 import torch
 from safetensors.torch import save_file
+
+from tt_strata.format.tensix_format import bfp4_tiles_bytes
+from tt_strata.runners import paths as _paths
 
 BASE_URL = "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"
 PART_NAMES = [
@@ -166,34 +168,6 @@ def decode_superblocks_np(code: int, raw: np.ndarray) -> np.ndarray:
     else:
         raise ValueError(f"Unknown Strata codec {code}")
     return (q.reshape(N, 4, 64) * eff[:, :, None]).reshape(N, 256)
-
-
-def bfp4_tiles_bytes(w_kn: torch.Tensor) -> torch.Tensor:
-    """Pack [K, N] float32 into Blackhole BFP4_B tile bytes [K//32, N//32, 576] uint8."""
-    k, n = w_kn.shape
-    kt, nt = k // TILE, n // TILE
-    x = (
-        w_kn.float()
-        .reshape(kt, 32, nt, 32)
-        .permute(0, 2, 1, 3)
-        .reshape(kt, nt, 2, 16, 2, 16)
-        .permute(0, 1, 2, 4, 3, 5)
-        .reshape(kt, nt, 64, 16)
-    )
-    amax = x.abs().amax(dim=-1, keepdim=True)
-    nz = amax > 0
-    e_raw = torch.where(nz, torch.floor(torch.log2(amax.clamp_min(1e-38))) + 127.0, torch.zeros_like(amax)).clamp(0.0, 255.0)
-    e_step = torch.pow(2.0, e_raw - 129.0)
-    bump = nz & (torch.round(amax / e_step.clamp_min(1e-38)) >= 8.0) & (e_raw < 255.0)
-    exp = torch.where(bump, e_raw + 1.0, e_raw)
-    step = torch.pow(2.0, exp - 129.0)
-    mag = torch.where(nz, torch.round(x.abs() / step.clamp_min(1e-38)).clamp(0.0, 7.0), torch.zeros_like(x))
-    sgn = (x < 0) & (mag > 0)
-    nib = (sgn.to(torch.uint8) << 3) | mag.to(torch.uint8)
-    nib_flat = nib.reshape(kt, nt, 1024)
-    body = nib_flat[..., 0::2] | (nib_flat[..., 1::2] << 4)
-    head = exp.squeeze(-1).to(torch.uint8)
-    return torch.cat([head, body], dim=-1).contiguous()
 
 
 def transcode_one_expert_slab(slab_u8: np.ndarray, gc: int, dc: int, dn_off: int) -> bytes:

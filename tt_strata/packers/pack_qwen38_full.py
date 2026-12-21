@@ -14,9 +14,6 @@
 from __future__ import annotations
 
 import argparse
-from tt_strata.runners import paths as _paths
-
-_paths.ensure_kernels_on_path()
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -35,14 +32,8 @@ from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from tt_strata.format.tensix_format import bfp4_tiles_bytes, fwht128
 from tt_strata.runners import paths as _paths
-
-def _strata_mods():
-    _paths.ensure_kernels_on_path()
-    from tt_strata.format.tensix_format import fwht128
-    from tt_strata.kernels import strata_moe as sm
-
-    return fwht128, sm
 
 REPO = "Qwen/Qwen3.8-Flash-Next-FP8"
 REV = "7fb48d708ca6cd8eeed8f4db0433be18af96984f"
@@ -71,14 +62,13 @@ def deq_fp8_block128(w_fp8: torch.Tensor, s_inv: torch.Tensor) -> torch.Tensor:
 
 def pack_one_expert_bfp4(wg_f: torch.Tensor, wu_f: torch.Tensor, wd_f: torch.Tensor) -> bytes:
     """FWHT-128 rotate + pack (gate, up, down) into exact Blackhole BFP4_R bytes (2,764,800 B)."""
-    fwht128, sm = _strata_mods()
     wg_r = fwht128(wg_f)
     wu_r = fwht128(wu_f)
     wd_r = fwht128(wd_f)
-    tg = sm._bfp4_tiles_bytes(wg_r.T.contiguous())   # [80, 20, 576]
-    tu = sm._bfp4_tiles_bytes(wu_r.T.contiguous())   # [80, 20, 576]
+    tg = bfp4_tiles_bytes(wg_r.T.contiguous())   # [80, 20, 576]
+    tu = bfp4_tiles_bytes(wu_r.T.contiguous())   # [80, 20, 576]
     t_gu = torch.stack([tg, tu], dim=2).reshape(KT, 2 * PAIRS, 576).contiguous()
-    t_dn = sm._bfp4_tiles_bytes(wd_r.T.contiguous()).contiguous()
+    t_dn = bfp4_tiles_bytes(wd_r.T.contiguous()).contiguous()
     return t_gu.numpy().tobytes() + t_dn.numpy().tobytes()
 
 

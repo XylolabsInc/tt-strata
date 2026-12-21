@@ -165,6 +165,36 @@ def fwht128(x: torch.Tensor) -> torch.Tensor:
     return torch.matmul(x.reshape(*lead, k // FWHT_BLOCK, FWHT_BLOCK), h).reshape(*lead, k)
 
 
+def bfp4_tiles_bytes(w_kn: torch.Tensor) -> torch.Tensor:
+    """Pack a [K, N] matrix into 576-byte Blackhole BFP4_B tiles on the host."""
+    k, n = w_kn.shape
+    assert k % TILE == 0 and n % TILE == 0, w_kn.shape
+    kt, nt = k // TILE, n // TILE
+    x = (
+        w_kn.float()
+        .reshape(kt, 32, nt, 32)
+        .permute(0, 2, 1, 3)
+        .reshape(kt, nt, 2, 16, 2, 16)
+        .permute(0, 1, 2, 4, 3, 5)
+        .reshape(kt, nt, 64, 16)
+    )
+    amax = x.abs().amax(dim=-1, keepdim=True)
+    nz = amax > 0
+    e_raw = torch.where(nz, torch.floor(torch.log2(amax.clamp_min(1e-38))) + 127.0, torch.zeros_like(amax))
+    e_raw = e_raw.clamp(0.0, 255.0)
+    e_step = torch.pow(2.0, e_raw - 129.0)
+    bump = nz & (torch.round(amax / e_step.clamp_min(1e-38)) >= 8.0) & (e_raw < 255.0)
+    exp = torch.where(bump, e_raw + 1.0, e_raw)
+    step = torch.pow(2.0, exp - 129.0)
+    mag = torch.where(nz, torch.round(x.abs() / step.clamp_min(1e-38)).clamp(0.0, 7.0), torch.zeros_like(x))
+    sgn = (x < 0) & (mag > 0)
+    nib = (sgn.to(torch.uint8) << 3) | mag.to(torch.uint8)
+    nib_flat = nib.reshape(kt, nt, 1024)
+    body = nib_flat[..., 0::2] | (nib_flat[..., 1::2] << 4)
+    head = exp.squeeze(-1).to(torch.uint8)
+    return torch.cat([head, body], dim=-1).contiguous()
+
+
 def dequantize_strata_codes(q: torch.Tensor, scales: torch.Tensor, code: int, group_size: int = GROUP_G) -> torch.Tensor:
     s = scales.float().repeat_interleave(group_size, dim=1)
     if code in (CODEC_S15, CODEC_S15_5TRIT):
