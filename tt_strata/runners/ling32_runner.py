@@ -30,6 +30,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths
+from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
@@ -608,6 +609,10 @@ class Ling32StageHost:
 
     def _decode_inputs(self, token: int, pos: int, x_host_bf16: torch.Tensor | None, *, device: bool):
         import ttnn
+        if not device and self.has_embed:
+            host = cached_decode_inputs(self, token, pos)
+            if host is not None:
+                return host
         if self.has_embed:
             primary = self._make_ids([token], device=device)
         else:

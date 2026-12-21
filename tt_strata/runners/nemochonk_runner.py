@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from . import paths as _paths
+from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
@@ -797,8 +798,11 @@ class NemoChonkHost:
                     raise  # A partial eager step may already have updated the cache.
             else:
                 tid, ins, out_t = self._traces[use_sparse]
-                ttnn.copy_host_to_device_tensor(self._make_ids([token], device=False), ins[0])
-                ttnn.copy_host_to_device_tensor(self._make_pos(pos, device=False), ins[1])
+                host = cached_decode_inputs(self, token, pos, index=False)
+                if host is None:
+                    host = (self._make_ids([token], device=False), self._make_pos(pos, device=False))
+                for src, dst in zip(host, ins):
+                    ttnn.copy_host_to_device_tensor(src, dst)
                 ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
                 self._trace_replays += 1
                 return self._read_tok(out_t), {}

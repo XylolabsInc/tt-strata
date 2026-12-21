@@ -32,6 +32,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths
+from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
@@ -1665,6 +1666,10 @@ class Qwen38StageHost:
 
     def _decode_inputs(self, token: int, pos: int, hyper_host_bf16: torch.Tensor | None, *, device: bool):
         import ttnn
+        if not device and self.has_embed:
+            host = cached_decode_inputs(self, token, pos, ple=True)
+            if host is not None:
+                return host
         kw = self._mesh_kw(device)
         if self.has_embed:
             primary = self._make_ids_tensor([token], device=device)

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 from tt_strata.generic.layout import round_up
 from tt_strata.generic.stream_pack_strata_ep4 import RankStore
+from tt_strata.runners.trace_inputs import cached_decode_inputs
 from tt_strata.wave2.bh_store import validate_image
 from tt_strata.wave2.model_specs import ModelSpec
 
@@ -1089,6 +1090,11 @@ class DeviceModel:
     def inputs(self, token, position, *, device=True):
         import torch
         import ttnn
+
+        if not device and not self.windows:
+            host = cached_decode_inputs(self, token, position, ids_width=1)
+            if host is not None:
+                return host
 
         options = {"mesh_mapper": ttnn.ReplicateTensorToMesh(self.device)}
         if device:
