@@ -78,3 +78,44 @@ def test_mxfp4_unpack_and_bfp8_tiles_exact():
     # BFP8_b tiles roundtrip for Nano lossless EP4
     tiles = bfp8_tiles(w.numpy())
     assert tiles.shape == (2, 4, 1088) and tiles.dtype == np.uint8
+
+
+def test_fused_wide_decode_ownership_and_guards(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+
+    from tt_strata.kernels import bh_wide
+    from tt_strata.runners.bh_nemochonk import BlackholeWideResidual
+
+    ttnn = Mock()
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setenv("STRATA_FUSED_WIDE", "1")
+    mix = Mock()
+    monkeypatch.setattr(bh_wide, "wide_mix", mix)
+    op = BlackholeWideResidual(torch.randn(3), torch.randn(3), torch.randn(3))
+
+    def row(n=1, h=3072):
+        return SimpleNamespace(shape=(1, 1, n, h), layout=ttnn.TILE_LAYOUT,
+                               dtype=ttnn.bfloat16, memory_config=lambda: ttnn.DRAM_MEMORY_CONFIG)
+
+    streams, update = [row() for _ in range(3)], row()
+    assert not bh_wide.eligible(streams[:2])
+    assert not bh_wide.eligible(streams, row(h=6144))
+    assert not bh_wide.eligible([row(h=33)] * 3)
+    assert op.read(streams) is mix.return_value
+    mix.assert_called_once_with(streams, op.read_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert op.write(streams, update, dealloc_old=False) is mix.return_value
+    mix.assert_called_with(streams, op.ret_w, update=update, write_weights=op.write_w,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate.assert_not_called()
+    op.write(streams, update)
+    assert ttnn.deallocate.call_args_list == [call(s) for s in streams]
+
+    mix.reset_mock()
+    op.read([row(n=32)] * 3)
+    monkeypatch.delenv("STRATA_FUSED_WIDE")
+    op.write(streams, update)
+    mix.assert_not_called()
+    assert ttnn.multiply.call_count == 9
+    assert ttnn.add.call_count == 5

@@ -82,6 +82,11 @@ class BlackholeWideReadout:
         import ttnn
         assert len(streams) == self.num_streams
         mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
+        if os.environ.get("STRATA_FUSED_WIDE") == "1":
+            from tt_strata.kernels import bh_wide
+
+            if bh_wide.eligible(streams) and mc in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG):
+                return bh_wide.wide_mix(streams, self.read_w, memory_config=mc)
         acc = ttnn.multiply(streams[0], self.read_w[0], memory_config=mc)
         for s in range(1, self.num_streams):
             term = ttnn.multiply(streams[s], self.read_w[s], memory_config=mc)
@@ -122,6 +127,17 @@ class BlackholeWideResidual(BlackholeWideReadout):
         import ttnn
         assert len(streams) == self.num_streams
         mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
+        if os.environ.get("STRATA_FUSED_WIDE") == "1":
+            from tt_strata.kernels import bh_wide
+
+            if bh_wide.eligible(streams, update) and mc in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG):
+                out = bh_wide.wide_mix(
+                    streams, self.ret_w, update=update, write_weights=self.write_w, memory_config=mc,
+                )
+                if dealloc_old:
+                    for stream in streams:
+                        ttnn.deallocate(stream)
+                return out
         out = []
         for s in range(self.num_streams):
             kept = ttnn.multiply(streams[s], self.ret_w[s], memory_config=mc)
