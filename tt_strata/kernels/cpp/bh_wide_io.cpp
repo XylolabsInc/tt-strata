@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #include "api/dataflow/dataflow_api.h"
 
-// Streams in this group have the same interleaved layout and memory type.
+// The three streams live in DRAM. A post-collective update can live in L1.
 void kernel_main() {
     constexpr uint32_t count = get_compile_time_arg_val(0);
     constexpr auto args = TensorAccessorArgs<1>();
@@ -24,9 +24,14 @@ void kernel_main() {
 #ifdef WIDE_READER
         cb_reserve_back(0, count);
         const uint32_t ptr = get_write_ptr(0);
-        for (uint32_t s = 0; s < count; ++s) {
+        for (uint32_t s = 0; s < 3; ++s) {
             const auto in = TensorAccessor(args, get_arg_val<uint32_t>(2 + s), bytes);
             noc_async_read_tile(t, in, ptr + s * bytes);
+        }
+        if constexpr (count == 4) {
+            constexpr auto update_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
+            const auto update = TensorAccessor(update_args, get_arg_val<uint32_t>(5), bytes);
+            noc_async_read_tile(t, update, ptr + 3 * bytes);
         }
         noc_async_read_barrier();
         cb_push_back(0, count);

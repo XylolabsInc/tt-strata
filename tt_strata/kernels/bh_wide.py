@@ -22,11 +22,15 @@ def eligible(streams, update=None):
     shape = tuple(streams[0].shape)
     if shape[:3] != (1, 1, 1) or len(shape) != 4 or shape[3] % TILE or not shape[3]:
         return False
-    tensors = [*streams, update] if update is not None else streams
-    return all(
-        tuple(t.shape) == shape and t.layout == ttnn.TILE_LAYOUT and t.dtype == ttnn.bfloat16
-        and t.memory_config() == ttnn.DRAM_MEMORY_CONFIG for t in tensors
-    )
+
+    def row(t):
+        return tuple(t.shape) == shape and t.layout == ttnn.TILE_LAYOUT and t.dtype == ttnn.bfloat16
+
+    if update is not None and (
+        not row(update) or update.memory_config() not in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG)
+    ):
+        return False
+    return all(row(t) and t.memory_config() == ttnn.DRAM_MEMORY_CONFIG for t in streams)
 
 
 def wide_mix(streams, weights, *, update=None, write_weights=None, memory_config=None):
@@ -46,7 +50,7 @@ def wide_mix(streams, weights, *, update=None, write_weights=None, memory_config
     tiles = int(streams[0].shape[-1]) // TILE
     grid = dev.compute_with_storage_grid_size()
     cores = min(tiles, grid.x * grid.y)
-    key = (_dev_key(dev), tiles, cores, write, str(mc))
+    key = (_dev_key(dev), tiles, cores, write, str(ins[-1].memory_config()), str(mc))
     factors = [_bf16(w) for w in ([*weights, *write_weights] if write else weights)]
     if key not in _PROGRAMS:
         coords = _grid_coords(dev, cores)
@@ -65,9 +69,13 @@ def wide_mix(streams, weights, *, update=None, write_weights=None, memory_config
                 core_ranges=cr, compile_time_args=ct, runtime_args=rt, config=config,
             )
 
+        read_args = [len(ins), *ttnn.TensorAccessorArgs(ins[0]).get_compile_time_args()]
+        # Both reader specializations instantiate the second accessor. On a
+        # read, describe the last stream again and compile out the update load.
+        read_args.extend(ttnn.TensorAccessorArgs(ins[-1]).get_compile_time_args())
         kernels = [
             kernel(load_cpp("bh_wide_io.cpp", "WIDE_READER"), ttnn.ReaderConfigDescriptor(),
-                   [len(ins), *ttnn.TensorAccessorArgs(ins[0]).get_compile_time_args()], rd),
+                   read_args, rd),
             kernel(load_cpp("bh_wide_io.cpp"), ttnn.WriterConfigDescriptor(),
                    [len(outs), *ttnn.TensorAccessorArgs(outs[0]).get_compile_time_args()], wr),
             kernel(load_cpp("bh_wide_compute.cpp"), ttnn.ComputeConfigDescriptor(

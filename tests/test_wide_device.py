@@ -28,10 +28,11 @@ def test_wide_residual_bf16(monkeypatch):
                 )
                 for _ in range(4)
             ]
-            streams, update = tensors[:3], tensors[3]
-            assert bh_wide.eligible(streams, update)
+            streams = tensors[:3]
+            update_l1 = ttnn.to_memory_config(tensors[3], ttnn.L1_MEMORY_CONFIG)
             for mc in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG):
-                for i in range(3):
+                for i, update in enumerate((tensors[3], update_l1, tensors[3], update_l1)):
+                    assert bh_wide.eligible(streams, update)
                     op = BlackholeWideResidual(*(torch.randn(3, generator=rng) for _ in range(3)))
                     if i == 1:
                         # Exactly halfway between two BF16 scalars, even and odd.
@@ -47,7 +48,7 @@ def test_wide_residual_bf16(monkeypatch):
                         for v in values:
                             ttnn.deallocate(v)
                     assert torch.equal(*outputs), (h, mc, i)
-            for t in tensors:
+            for t in [*tensors, update_l1]:
                 ttnn.deallocate(t)
     finally:
         ttnn.close_mesh_device(mesh)

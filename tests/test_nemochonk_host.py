@@ -103,6 +103,13 @@ def test_fused_wide_decode_ownership_and_guards(monkeypatch):
     assert not bh_wide.eligible(streams[:2])
     assert not bh_wide.eligible(streams, row(h=6144))
     assert not bh_wide.eligible([row(h=33)] * 3)
+    l1 = row()
+    l1.memory_config = lambda: ttnn.L1_MEMORY_CONFIG
+    assert bh_wide.eligible(streams, l1)
+    assert not bh_wide.eligible([l1, *streams[1:]], update)
+    invalid = row()
+    invalid.memory_config = lambda: None
+    assert not bh_wide.eligible(streams, invalid)
     assert op.read(streams) is mix.return_value
     mix.assert_called_once_with(streams, op.read_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     assert op.write(streams, update, dealloc_old=False) is mix.return_value
