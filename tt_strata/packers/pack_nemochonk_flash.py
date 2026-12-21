@@ -38,6 +38,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from tt_strata.format.strata_calib import calib_expert_codes, load_calib_store
 from tt_strata.format.tensix_format import (
     CODEC_S2K,
     CODEC_S3K,
@@ -444,8 +445,17 @@ def pack_moe_sublayer_ep4(
     workers: int = 12,
     resume: bool = True,
     prefetched: dict[str, torch.Tensor] | None = None,
+    calib_store: dict[str, Any] | None = None,
+    codecs_dn: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Stream one MoE sublayer (512 MXFP4 experts) -> 4 direct Blackhole EP4 DMA slices."""
+    """Stream one MoE sublayer (512 MXFP4 experts) -> 4 direct Blackhole EP4 DMA slices.
+
+    `codecs` sets the gate/up codec per expert and `codecs_dn` the down codec (default: the same). With
+    `calib_store` (see `tt_strata.format.strata_calib`), the codes and scales come from that offline calibration
+    instead of the RTN fast path; the bank layout and metadata are unchanged.
+    """
+    if codecs_dn is None:
+        codecs_dn = codecs
     exp_dir = out_dir / "experts"
     exp_dir.mkdir(parents=True, exist_ok=True)
     I_sub = I_full // n_slices
@@ -508,20 +518,32 @@ def pack_moe_sublayer_ep4(
         w2_u8 = raw_tensors[p + "w2.weight"]       # [1536, 3584] u8
         s2_u8 = raw_tensors[p + "w2.weight_scale"] # [1536, 224] u8
         cd = int(codecs[e])
+        cd2 = int(codecs_dn[e])
+        if calib_store is not None:
+            q1_full, sc1_full = calib_expert_codes(calib_store, "w1", cd, e)
+            q2_full, sc2_full = calib_expert_codes(calib_store, "w2", cd2, e)
+            assert q1_full.shape == (I_full, H) and q2_full.shape == (H, I_full), (q1_full.shape, q2_full.shape)
         per_slice = []
         for s in range(n_slices):
             r0, r1 = s * I_sub, (s + 1) * I_sub
-            res1 = mxfp4_fwht128_and_quantize_strata(w1_u8[r0:r1], s1_u8[r0:r1], cd)
-            if res1 is not None:
-                q1, sc1 = res1
-                q2, sc2 = mxfp4_fwht128_and_quantize_strata(
-                    w2_u8[:, r0 // 2 : r1 // 2], s2_u8[:, r0 // 32 : r1 // 32], cd
-                )
+            if calib_store is not None:
+                # FWHT-128 blocks and 64-wide scale groups never cross a slice boundary (I_sub % 128 == 0),
+                # so the slice of the full calibrated matrix is exactly what the device reads for that slice.
+                q1, sc1 = q1_full[r0:r1], sc1_full[r0:r1]
+                q2, sc2 = q2_full[:, r0:r1], sc2_full[:, r0 // 64 : r1 // 64]
             else:
-                w1s = unpack_mxfp4(w1_u8[r0:r1], s1_u8[r0:r1])
-                w2s = unpack_mxfp4(w2_u8[:, r0 // 2 : r1 // 2], s2_u8[:, r0 // 32 : r1 // 32])
-                q1, sc1 = fwht128_and_quantize_strata(w1s, cd)
-                q2, sc2 = fwht128_and_quantize_strata(w2s, cd)
+                res1 = mxfp4_fwht128_and_quantize_strata(w1_u8[r0:r1], s1_u8[r0:r1], cd)
+                res2 = mxfp4_fwht128_and_quantize_strata(
+                    w2_u8[:, r0 // 2 : r1 // 2], s2_u8[:, r0 // 32 : r1 // 32], cd2
+                )
+                if res1 is not None and res2 is not None:
+                    q1, sc1 = res1
+                    q2, sc2 = res2
+                else:
+                    w1s = unpack_mxfp4(w1_u8[r0:r1], s1_u8[r0:r1])
+                    w2s = unpack_mxfp4(w2_u8[:, r0 // 2 : r1 // 2], s2_u8[:, r0 // 32 : r1 // 32])
+                    q1, sc1 = fwht128_and_quantize_strata(w1s, cd)
+                    q2, sc2 = fwht128_and_quantize_strata(w2s, cd2)
             q1_kn = q1.T.contiguous()
             q2_kn = q2.T.contiguous()
 
@@ -538,8 +560,8 @@ def pack_moe_sublayer_ep4(
             dn_pb = []
             for b, (gc0, bnc) in enumerate(bank_cols):
                 sb = pack_scales_compact_bank(sc2[gc0 * TILE : (gc0 + bnc) * TILE])
-                wb, hb = pack_strata_bank_codes(q2_kn[:, gc0 * TILE : (gc0 + bnc) * TILE], cd)
-                dn_pb.append((cd, wb, sb, hb))
+                wb, hb = pack_strata_bank_codes(q2_kn[:, gc0 * TILE : (gc0 + bnc) * TILE], cd2)
+                dn_pb.append((cd2, wb, sb, hb))
             per_slice.append((gu_pb, dn_pb))
         return e, per_slice
 
@@ -693,6 +715,8 @@ def pack_moe_sublayer_ep4(
                     "slice": s,
                     "s3_count": sum(1 for c in codecs if c == CODEC_S3K),
                     "codecs": codecs,
+                    "codecs_dn": codecs_dn,
+                    "calibrated": calib_store is not None,
                 }
             )
             + "\n"
@@ -718,6 +742,14 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, required=True, help="Output Strata store directory")
     ap.add_argument("--s3-frac", type=float, default=0.0, help="Fraction of routed experts promoted to S3_K (balanced per rank)")
     ap.add_argument("--imatrix-stats", type=Path, default=None, help="Optional CLEAN imatrix_stats.pt for MCKP S3_K promotion")
+    ap.add_argument(
+        "--calib-codes", type=Path, default=None,
+        help="Directory of calibrated code stores (codes_sNN.pt, strata_calib format); replaces the RTN fast path",
+    )
+    ap.add_argument(
+        "--codec-plan", type=Path, default=None,
+        help='JSON {sublayer: [codec per expert] | {"w1": [...], "w2": [...]}}; overrides --s3-frac/--imatrix-stats',
+    )
     ap.add_argument("--workers", type=int, default=12, help="CPU packing threads (keep <= 16 during silicon runs)")
     ap.add_argument("--layers", type=str, default="", help="Comma-separated MoE sublayer indices to pack (empty = all)")
     ap.add_argument("--chips", type=int, default=4, help="EP ranks (1 = single-chip store, file suffix bh_ep1)")
@@ -759,7 +791,21 @@ def main() -> None:
     I_full = int(params["moe"]["expert_hidden_dim"])
     chips, n_slices = args.chips, args.n_slices
     assert E % chips == 0 and I_full % n_slices == 0, (E, chips, I_full, n_slices)
-    plan = build_balanced_codec_plan(moe_sublayers, E, chips=chips, s3_frac=args.s3_frac, imatrix_stats_path=args.imatrix_stats)
+    plan_dn: dict[int, list[int]] = {}
+    if args.codec_plan is not None:
+        raw_plan = json.loads(args.codec_plan.read_text())
+        plan = {}
+        for k, v in raw_plan.items():
+            if isinstance(v, dict):
+                plan[int(k)], plan_dn[int(k)] = [int(c) for c in v["w1"]], [int(c) for c in v["w2"]]
+            else:
+                plan[int(k)] = [int(c) for c in v]
+        assert set(plan) == set(moe_sublayers), "codec plan must cover every MoE sublayer"
+        for sub_id in moe_sublayers:
+            for cl in (plan[sub_id], plan_dn.get(sub_id, plan[sub_id])):
+                assert len(cl) == E and set(cl) <= {CODEC_S2K, CODEC_S3K}, sub_id
+    else:
+        plan = build_balanced_codec_plan(moe_sublayers, E, chips=chips, s3_frac=args.s3_frac, imatrix_stats_path=args.imatrix_stats)
 
     target_subs = [int(x) for x in args.layers.split(",") if x.strip()] if args.layers else moe_sublayers
     def _layer_keys(sub_id: int) -> list[str]:
@@ -784,6 +830,14 @@ def main() -> None:
         tot_b = sum((exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep{chips}.bin").stat().st_size for s in range(n_slices))
         s3 = json.loads((exp_dir / f"layer_{sub_id:02d}_s0.mckp.json").read_text()).get("s3_count")
         return {"sublayer": sub_id, "skipped": True, "s3_count": s3, "per_chip_bytes": tot_b // chips}
+
+    def _need_store(sub_id: int) -> dict[str, Any] | None:
+        if args.calib_codes is None:
+            return None
+        st = load_calib_store(args.calib_codes, sub_id)
+        if st is None:
+            raise FileNotFoundError(f"--calib-codes {args.calib_codes} has no store for MoE sublayer {sub_id}")
+        return st
 
     pending_subs = [s for s in target_subs if not (resume and _layer_done(s))]
     print(f"[pack] {len(target_subs) - len(pending_subs)} already packed, {len(pending_subs)} to pack", flush=True)
@@ -826,7 +880,11 @@ def main() -> None:
                 workers=args.workers,
                 resume=False,
                 prefetched=raw_cur,
+                calib_store=_need_store(sub),
+                codecs_dn=plan_dn.get(sub),
             )
+            if args.calib_codes is not None and res.get("skipped") is None:
+                res["calibrated"] = True
             res["fetch_wait_s"] = round(t_wait, 1)
             stats.append(res)
             print(
@@ -847,6 +905,8 @@ def main() -> None:
         "dn_cpb": args.dn_cpb,
         "s3_frac": args.s3_frac,
         "imatrix_stats": str(args.imatrix_stats) if args.imatrix_stats else None,
+        "codec_plan": str(args.codec_plan) if args.codec_plan else None,
+        "calib_codes": str(args.calib_codes) if args.calib_codes else None,
         "experts_per_chip_bytes": tot_exp_chip,
         "experts_per_chip_gib": round(tot_exp_chip / (1024**3), 4),
         "layers": stats,
