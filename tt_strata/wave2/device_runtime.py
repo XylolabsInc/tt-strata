@@ -388,12 +388,29 @@ class GQAAttention:
         )
         self.mcs = host.head_configs(self.heads, self.d)
 
-    def _rotate(self, x, cos, sin, *, decode):
+    def _decode_rope(self, idx, rows):
+        # rope_for already separates table geometry, scaling and layout. All
+        # users of a table use the same single-core row shard for its width.
+        if rows is not None and self.rope in rows:
+            return rows[self.rope]
+        mc = self.host.head_configs(self.heads, self.layer.rotary_dim)["rope"]
+        pair = self.rope.decode(idx, mc)
+        if rows is not None:
+            rows[self.rope] = pair
+        return pair
+
+    def _rotate(self, x, cos, sin, *, decode, sharded=False):
         import ttnn
 
         if self.rope is None:
             return x
         r = self.layer.rotary_dim
+        if decode and sharded and r == self.d and not self.layer.rope_interleaved:
+            # Q and K already have the decode head sharding. A full-width
+            # rotation needs neither an interleaved slice nor a tail.
+            return ttnn.experimental.rotary_embedding_hf(
+                x, cos, sin, is_decode_mode=True
+            )
         x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
         leading = list(x.shape)
         leading[-1] = r
@@ -415,7 +432,7 @@ class GQAAttention:
             rot = ttnn.concat([rot, tail], dim=-1)
         return rot
 
-    def __call__(self, x, pos=None, *, n=None, idx=None, window_inputs=None):
+    def __call__(self, x, pos=None, *, n=None, idx=None, window_inputs=None, rope_rows=None):
         import ttnn
         from tensix_runner import ops
         from tt_strata.runners import bh_tp4_ops as tp
@@ -455,13 +472,15 @@ class GQAAttention:
                     ops.rms_norm(k, self.knorm, self.host.spec.eps),
                 )
         if self.rope:
-            rope_mc = self.host.head_configs(self.heads, self.layer.rotary_dim)["rope"]
             cs = (
                 self.rope.prefill(0, x.shape[-2])
                 if prefill
-                else self.rope.decode(idx, rope_mc)
+                else self._decode_rope(idx, rope_rows)
             )
-            q, k = [self._rotate(z, *cs, decode=not prefill) for z in (q, k)]
+            q, k = [
+                self._rotate(z, *cs, decode=not prefill, sharded=rope_rows is not None)
+                for z in (q, k)
+            ]
         if prefill:
             if self.window:
                 self.kv.fill(k, v, n)
@@ -900,7 +919,7 @@ class DecoderLayer:
             ttnn.copy(zero, tensor)
             ttnn.deallocate(zero)
 
-    def __call__(self, x, pos=None, idx=None, *, n=None, window_inputs=None):
+    def __call__(self, x, pos=None, idx=None, *, n=None, window_inputs=None, rope_rows=None):
         import ttnn
         from tensix_runner import ops
 
@@ -908,7 +927,7 @@ class DecoderLayer:
         if self.mixer is None:
             return ttnn.add(x, self.ffn(norm, n=n), dtype=ttnn.bfloat16)
         if self.layer.kind == "attention":
-            y = self.mixer(norm, pos, n=n, idx=idx, window_inputs=window_inputs)
+            y = self.mixer(norm, pos, n=n, idx=idx, window_inputs=window_inputs, rope_rows=rope_rows)
         elif self.layer.kind == "gdn":
             y = (
                 self.mixer.prefill(norm, None, None, n)
@@ -962,6 +981,7 @@ class DeviceModel:
             raise ValueError("max_seq must be whole tiles within the checkpoint limit")
         self.h128 = sm.fwht128_matrix(device)
         self.rope_tables = {}
+        self.reuse_decode_rope = os.environ.get("STRATA_REUSE_DECODE_ROPE") == "1"
         self.windows = {
             window: min(max_seq, round_up(window + 31, 32)) // 32
             for window in sorted({layer.window for layer in s.layers if layer.window})
@@ -1117,9 +1137,12 @@ class DeviceModel:
 
     def _body(self, ids, pos, idx, *sliding):
         window_inputs = dict(zip(self.windows, zip(sliding[::2], sliding[1::2])))
+        # Scope the device rows to one token. Trace replay must gather from
+        # the current index on device, even when its buffer address is stable.
+        rope_rows = {} if self.reuse_decode_rope else None
         x = self.embed(ids)
         for layer in self.layers:
-            x = layer(x, pos, idx, window_inputs=window_inputs)
+            x = layer(x, pos, idx, window_inputs=window_inputs, rope_rows=rope_rows)
         return self.top1(x)
 
     def prefill(self, tokens):

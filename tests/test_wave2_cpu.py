@@ -909,6 +909,56 @@ class TestHarness(unittest.TestCase):
             self.assertIsNot(model.rope_for(0), model.rope_for(1))
             self.assertEqual(upload.call_count, 2)
 
+    def test_decode_rope_shares_rows_only_within_one_step_and_table(self):
+        from tt_strata.wave2.device_runtime import DeviceModel, GQAAttention
+
+        model = object.__new__(DeviceModel)
+        model.windows = {}
+        model.embed = model.top1 = lambda x: x
+        model.head_configs = lambda heads, width: {"rope": width}
+        tables = [MagicMock(), MagicMock()]
+        for table in tables:
+            table.decode.side_effect = lambda idx, width: (idx, width)
+
+        def layer(table, width):
+            attention = object.__new__(GQAAttention)
+            attention.host, attention.rope, attention.heads = model, table, 8
+            attention.layer = SimpleNamespace(rotary_dim=width)
+
+            def run(x, pos, idx, *, window_inputs, rope_rows):
+                return x + [attention._decode_rope(idx, rope_rows)]
+
+            return run
+
+        model.layers = [layer(tables[0], 128), layer(tables[1], 64), layer(tables[0], 128)]
+        model.reuse_decode_rope = True
+        for i in [0, 4096]:
+            self.assertEqual(model._body([], i, i), [(i, 128), (i, 64), (i, 128)])
+        self.assertEqual([t.decode.call_count for t in tables], [2, 2])
+        model.reuse_decode_rope = False
+        model._body([], 0, 0)
+        self.assertEqual([t.decode.call_count for t in tables], [4, 3])
+
+    def test_full_decode_rope_keeps_head_shards(self):
+        from tt_strata.wave2.device_runtime import GQAAttention
+
+        attention = object.__new__(GQAAttention)
+        attention.rope, attention.d = object(), 128
+        attention.layer = SimpleNamespace(rotary_dim=128, rope_interleaved=False)
+        tt = MagicMock()
+        x, cos, sin = object(), object(), object()
+        with patch.dict(sys.modules, {"ttnn": tt}):
+            attention._rotate(x, cos, sin, decode=True, sharded=True)
+            tt.experimental.rotary_embedding_hf.assert_called_once_with(x, cos, sin, is_decode_mode=True)
+            tt.to_memory_config.assert_not_called()
+            tt.slice.assert_not_called()
+            attention.layer.rotary_dim = 64
+            attention.host, attention.heads = MagicMock(), 8
+            tt.to_memory_config.return_value.shape = (1, 8, 1, 128)
+            attention._rotate(x, cos, sin, decode=True, sharded=True)
+            self.assertEqual(tt.slice.call_count, 2)
+            tt.concat.assert_called_once()
+
     def test_qwen35_uses_silu_with_the_strata_gdn_state_and_convolution(self):
         from tt_strata.runners.qwen38_runner import BlackholeQwen38GDN
 
