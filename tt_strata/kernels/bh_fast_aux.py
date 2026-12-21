@@ -1520,6 +1520,46 @@ def local_max16(y_loc, v_loc: int, *, cores: int = 32):
     return out
 
 
+
+def global_pick16(m16_all, v_loc: int, nc: int, chips: int):
+    """One-core greedy pick over gathered local_max16 records [1, 1, nc, 16 * chips] uint32 RM -> [1, 1, 1, 16]
+    uint32 RM (word 0 = global token id = chip * v_loc + local column, word 1 = FP32 bits of its logit)."""
+    import ttnn
+    dev = m16_all.device()
+    if int(m16_all.shape[-2]) != int(nc) or int(m16_all.shape[-1]) != 16 * int(chips):
+        raise ValueError(f"global_pick16: records {tuple(m16_all.shape)} != [.., {nc}, {16 * chips}]")
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 1, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    key = ("bh_gpick16", _dev_key(dev), int(v_loc), int(nc), int(chips), str(m16_all.memory_config()))
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        coords = _grid_coords(dev, 1)
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[0])])
+        cbs = [_cb(cr, 0, ttnn.uint8, int(nc) * 64 * int(chips) + 64, 1)]
+        ct = [int(v_loc), int(nc), int(chips)]
+        for t in (m16_all, out):
+            ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        rd = ttnn.RuntimeArgs()
+        rd[coords[0].x][coords[0].y] = [m16_all.buffer_address(), out.buffer_address()]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_global_pick16.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr, compile_time_args=ct, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+            ],
+            semaphores=[], cbs=cbs,
+        )
+        _PROGRAMS[key] = (prog, coords[0])
+    else:
+        prog, c0 = prog
+        prog.kernels[0].runtime_args[c0.x][c0.y] = [m16_all.buffer_address(), out.buffer_address()]
+    ttnn.generic_op([m16_all, out], prog)
+    return out
+
 def clamped_swiglu(gu, limit: float, *, memory_config=None):
     """Zero-semaphore multicore fused slice + clamp(g, max=lim) + clamp(u, -lim, lim) + silu(g)*u for [1,1,1,2*I] BF16."""
     import struct, ttnn

@@ -826,8 +826,9 @@ def sharded_row_ranks(dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *,
 
 
 def lm_head_fast_top1(h, w, chips: int, fidelity: str = "hifi2"):
-    """Run local TP4 lm_head + 16-core 0-sem local_max16 (ZERO 248k vocab all_gather!).
-    Returns (max16_dev [1,1,16,16] u32 per chip, v_loc). Use decode_local_max16_host() to pick global token ID!"""
+    """Run the local TP4 lm_head, a per-chip local_max16, an all_gather of those small records and a one-core
+    global pick, so the greedy token is chosen on the device. Returns (token_dev [1, 1, 1, 16] uint32 RM on every
+    chip, word 0 = the global token id; v_loc). Read it with read_picked_token()."""
     import ttnn
     from tt_strata.kernels import bh_fast_aux as fa
     if isinstance(w, (_FLWeight, _DRWeight)):
@@ -840,35 +841,23 @@ def lm_head_fast_top1(h, w, chips: int, fidelity: str = "hifi2"):
         if dealloc_h:
             ttnn.deallocate(h_in)
         v_loc = int(w.n)
-        out = fa.local_max16(y_loc, v_loc, cores=32)
+        m16 = fa.local_max16(y_loc, v_loc, cores=32)
         ttnn.deallocate(y_loc)
+        nc = int(m16.shape[-2])
+        if chips > 1:
+            from tt_strata.kernels import strata_moe as sm
+            m16 = sm.all_gather_mesh(m16, chips, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = fa.global_pick16(m16, v_loc, nc, max(int(chips), 1))
+        ttnn.deallocate(m16)
         return out, v_loc
     return None, 0
 
 
-def decode_local_max16_host(max16_dev, v_loc: int, chips: int) -> int:
-    """Read tiny 128 B/chip local_max16 output and return exact global argmax token ID."""
+def read_picked_token(token_dev, chips: int) -> int:
+    """Read the token id that lm_head_fast_top1 picked on the device (4 bytes from the first chip)."""
     import ttnn
-    import numpy as np
-    if chips <= 1:
-        arr = ttnn.to_torch(max16_dev).numpy().view(np.uint32).reshape(-1, 16)
-        vals = arr[:, 0].view(np.float32)
-        idxs = arr[:, 1]
-        best = int(np.argmax(vals))
-        return int(idxs[best])
-    best_val = -float("inf")
-    best_tok = 0
-    for r, sh in enumerate(ttnn.get_device_tensors(max16_dev)):
-        arr = ttnn.to_torch(sh).numpy().view(np.uint32).reshape(-1, 16)
-        vals = arr[:, 0].view(np.float32)
-        idxs = arr[:, 1]
-        bi = int(np.argmax(vals))
-        v = float(vals[bi])
-        if v > best_val:
-            best_val = v
-            best_tok = r * int(v_loc) + int(idxs[bi])
-    return best_tok
-
+    t = ttnn.get_device_tensors(token_dev)[0] if chips > 1 else token_dev
+    return int(ttnn.to_torch(t).reshape(-1)[0].item()) & 0xFFFFFFFF
 
 def reduce_add_mesh(y_part, x_res, chips: int, *, memory_config=None):
     from tt_strata.kernels import strata_moe as sm

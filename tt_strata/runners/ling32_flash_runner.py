@@ -29,6 +29,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths
+from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
 
@@ -443,6 +444,7 @@ class Ling32FlashHost:
         self.use_trace = bool(use_trace)
         self._trace = self._trace_in = self._trace_out = None
         self._trace_failed = False
+        self._trace_replays = 0
 
         n_tot = int(c["num_hidden_layers"])
         self.layer_ids = list(range(min(n_tot, max_layers) if max_layers else n_tot))
@@ -604,7 +606,7 @@ class Ling32FlashHost:
         import ttnn
         if getattr(self, "_fast_head_vloc", 0) > 0:
             from . import bh_tp4_ops as tp4
-            return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
+            return tp4.read_picked_token(out_dev, self.chips)
         t = ttnn.get_device_tensors(out_dev)[0] if self.chips > 1 else out_dev
         return int(ttnn.to_torch(t).reshape(-1)[0].item())
 
@@ -618,11 +620,11 @@ class Ling32FlashHost:
                     res = self._read_out(oe)
                     ttnn.deallocate(oe)
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._trace = tid
                     try:
                         self._trace_out = self._decode_body(*self._trace_in)
                     finally:
                         ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                    self._trace = tid
                     return res
                 except Exception as e:
                     print(f"  [LING32-FLASH TRACE FALLBACK -> EAGER] {e}", flush=True)
@@ -630,11 +632,13 @@ class Ling32FlashHost:
                     self._trace_failed = True
                     if "res" in locals():
                         return res
+                    raise  # A partial eager step may already have updated the cache.
             else:
                 h_in = [self._make_ids([token], device=False), *self._position(pos, device=False)]
                 for h, d in zip(h_in, self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)
                 ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+                self._trace_replays += 1
                 return self._read_out(self._trace_out)
         ins = [self._make_ids([token], device=True), *self._position(pos, device=True)]
         od = self._decode_body(*ins)
@@ -867,7 +871,7 @@ def main():
             Path(args.out_json).write_text(json.dumps({
                 "model": "inclusionAI/Ling-3.2-flash",
                 "layers": len(host.layer_ids),
-                "trace": args.trace,
+                **trace_stats(host, args.trace),
                 "load_s": round(load_s, 2),
                 "dram": dram_info,
                 "prompt_tokens": len(prompt_ids),

@@ -538,13 +538,14 @@ class BlackholeSigmoidGroupRouter:
             # Threshold at the topk_group-th largest group score: mask groups < threshold!
             g_row = ttnn.reshape(g_sum, (1, 1, 1, self.n_group))
             g_topv, _ = ttnn.topk(g_row, k=self.topk_group, dim=-1, largest=True, sorted=True, stable=True)
-            ttnn.deallocate(g_sum)
             g_topv_rm = ttnn.to_layout(g_topv, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(g_topv)
             thr_rm = ttnn.slice(g_topv_rm, [0, 0, 0, self.topk_group - 1], [1, 1, 1, self.topk_group])
             ttnn.deallocate(g_topv_rm)
             thr = ttnn.to_layout(thr_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(thr_rm)
             g_col = ttnn.reshape(g_row, (1, 1, self.n_group, 1))
-            keep_g = ttnn.ge(g_col, thr); ttnn.deallocate(thr); ttnn.deallocate(g_col)
+            keep_g = ttnn.ge(g_col, thr); ttnn.deallocate(thr)
+            # g_row and g_col may be views of g_sum: free the buffer only after their last use.
+            ttnn.deallocate(g_col); ttnn.deallocate(g_sum)
             # Broadcast [1, 1, n_group, 1] -> [1, 1, n_group, g_sz], mask rejected groups to -1e9
             c_g2 = ttnn.to_layout(c_g_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(c_g_rm)
             neg_inf = ttnn.full_like(c_g2, -1e9)
