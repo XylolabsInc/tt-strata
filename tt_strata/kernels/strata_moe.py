@@ -1834,9 +1834,12 @@ def pack_layer_from_mixed_store(
     pairs = (it // 2) if mode == "clamped_relu2" else it
     bh_ep_json = Path(str(meta_path)[:-5] + f".bh_ep{chips}.json")
     bh_ep_bin = Path(str(meta_path)[:-5] + f".bh_ep{chips}.bin")
-    if chips in (2, 4) and bh_ep_json.exists() and bh_ep_bin.exists():
+    banks = _dram_banks(device, max_banks)
+    bank_cols = _dn_bank_cols(H, banks)
+    dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
+    if chips in (1, 2, 4) and bh_ep_json.exists() and bh_ep_bin.exists():
         epm = _json.loads(bh_ep_json.read_text())
-        banks = _dram_banks(device, max_banks)
+        stored_cpb = int(epm.get("dn_cpb", dn_cpb))
         if (
             int(epm["banks"]) == banks
             and int(epm["H"]) == H
@@ -1844,11 +1847,11 @@ def pack_layer_from_mixed_store(
             and int(epm["E"]) == E
             and int(epm.get("chips", chips)) == chips
             and str(epm.get("act_mode", "swiglu")) == mode
+            and (gu_ps is None or int(epm.get("gu_ps", gu_ps)) == gu_ps)
+            and _dn_layout_width(stored_cpb, bank_cols) == _dn_layout_width(dn_cpb, bank_cols)
         ):
             if gu_ps is None:
                 gu_ps = int(epm.get("gu_ps", default_gu_ps(pairs * TILE, banks)))
-            bank_cols = _dn_bank_cols(H, banks)
-            dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
             core_slices = _dn_core_slices(bank_cols, dn_cpb)
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
@@ -1884,22 +1887,31 @@ def pack_layer_from_mixed_store(
                     extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
                 )
             grid = _bank_grid(banks)
-            smap = ttnn.ShardTensorToMesh(device, dim=0)
-            rmap = ttnn.ReplicateTensorToMesh(device)
+            # The file always has a rank axis. A single device needs the
+            # same 2-D bank and metadata tensors as the unpacked EP1 path.
+            shard = {"mesh_mapper": ttnn.ShardTensorToMesh(device, dim=0)} if chips > 1 else {}
+            replicate = {"mesh_mapper": ttnn.ReplicateTensorToMesh(device)} if chips > 1 else {}
+
+            def _upload(tensor, memory_config):
+                return ttnn.from_torch(
+                    tensor[0] if chips == 1 else tensor, dtype=ttnn.uint8,
+                    layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config, **shard,
+                )
+
             gu_t, gu_r_up, gu_w_up = _small_page_sharded(gu_arr, gu_r, gu_wrow)
             gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r_up, gu_w_up), ttnn.ShardOrientation.ROW_MAJOR))
-            gu_dev = ttnn.from_torch(gu_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc, mesh_mapper=smap)
+            gu_dev = _upload(gu_t, gu_mc)
             ttnn.synchronize_device(device)
             del gu_t, gu_arr
-            gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_arr), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+            gu_meta_dev = _upload(torch.from_numpy(gum_arr), ttnn.DRAM_MEMORY_CONFIG)
             dn_t, dn_r_up, dn_w_up = _small_page_sharded(dn_arr, dn_r, dn_wrow)
             dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r_up, dn_w_up), ttnn.ShardOrientation.ROW_MAJOR))
-            dn_dev = ttnn.from_torch(dn_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc, mesh_mapper=smap)
+            dn_dev = _upload(dn_t, dn_mc)
             ttnn.synchronize_device(device)
             del dn_t, dn_arr
-            dn_meta_dev = ttnn.from_torch(torch.from_numpy(dnm_arr), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
+            dn_meta_dev = _upload(torch.from_numpy(dnm_arr), ttnn.DRAM_MEMORY_CONFIG)
             inv_sxd_dev = (
-                ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rmap)
+                ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, **replicate)
                 if alloc_inv_sxd else None
             )
             ttnn.synchronize_device(device)
@@ -1914,13 +1926,10 @@ def pack_layer_from_mixed_store(
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
 
-    banks = _dram_banks(device, max_banks)
     if gu_ps is None:
         gu_ps = default_gu_ps(pairs * TILE, banks)
     kt = H // TILE
     q_p, r_p = divmod(pairs, banks)
-    bank_cols = _dn_bank_cols(H, banks)
-    dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
     core_slices = _dn_core_slices(bank_cols, dn_cpb)
     assert E % chips == 0
     E_loc = E // chips

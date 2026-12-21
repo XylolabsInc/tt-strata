@@ -56,3 +56,50 @@ def test_prepack_checks_effective_worker_count(monkeypatch, tmp_path, stored, re
     monkeypatch.setattr(np, "memmap", MagicMock(side_effect=RuntimeError("raw")))
     with pytest.raises(RuntimeError, match="prepacked" if fast else "raw"):
         sm.pack_layer_from_bfp4_store(None, tmp_path / "x", H=2560, I=768, E=4, chips=4, gu_ps=1)
+
+
+@pytest.mark.parametrize("chips", [1, 2, 4])
+def test_mixed_prepack_rank_axis(monkeypatch, tmp_path, chips):
+    import json
+
+    runtime = MagicMock()
+    monkeypatch.setitem(sys.modules, "ttnn", runtime)
+    sm = importlib.import_module("tt_strata.kernels.strata_moe")
+    monkeypatch.setattr(sm, "ttnn", runtime)
+    monkeypatch.setattr(sm, "_dram_banks", lambda *args: 8)
+    monkeypatch.setattr(sm, "_bank_grid", lambda banks: None)
+    monkeypatch.delenv("STRATA_DN_CPB", raising=False)
+    runtime.from_torch.side_effect = lambda t, **kw: t
+    runtime.ShardTensorToMesh.return_value = "shard"
+    prefix = tmp_path / "layer.mckp"
+    manifest = dict(H=768, I=1024, E=4, act_mode="clamped_relu2")
+    (tmp_path / "layer.mckp.json").write_text(json.dumps(manifest))
+    header = dict(**manifest, banks=8, chips=chips, gu_ps=1, dn_cpb=3, gu_r=1, dn_r=1,
+                  gu_wrow=1024, dn_wrow=1024, tensors={})
+    arrays = {}
+    with (tmp_path / f"layer.mckp.bh_ep{chips}.bin").open("wb") as f:
+        for i, name in enumerate(("gu", "gu_meta", "dn", "dn_meta")):
+            shape = (chips, 32, 64) if i % 2 else (chips, 1, 8192)
+            data = np.random.default_rng(i).integers(0, 256, shape, dtype=np.uint8)
+            header["tensors"][name] = dict(off=f.tell(), shape=shape, nbytes=data.nbytes)
+            data.tofile(f)
+            arrays[name] = data
+    (tmp_path / f"layer.mckp.bh_ep{chips}.json").write_text(json.dumps(header))
+
+    weights = sm.pack_layer_from_mixed_store(None, prefix, **manifest, chips=chips, dn_cpb=6)
+    for name, expected in arrays.items():
+        t = weights[name]
+        assert t.ndim == (2 if chips == 1 else 3)
+        if not name.endswith("_meta"):
+            # Reassemble the small pages of each bank.
+            t = t.reshape(chips, -1, 8, t.shape[-1] // 8).transpose(1, 2)
+        np.testing.assert_array_equal(t.reshape(expected.shape).numpy(), expected)
+    if chips == 1:
+        runtime.ShardTensorToMesh.assert_not_called()
+        runtime.ReplicateTensorToMesh.assert_not_called()
+        assert all("mesh_mapper" not in call.kwargs for call in runtime.from_torch.call_args_list)
+    else:
+        assert runtime.from_torch.call_args_list[0].kwargs["mesh_mapper"] == "shard"
+    # A different division of real columns cannot reuse this file.
+    with pytest.raises(FileNotFoundError, match="layer.mckp.bin"):
+        sm.pack_layer_from_mixed_store(None, prefix, **manifest, chips=chips, dn_cpb=2)
