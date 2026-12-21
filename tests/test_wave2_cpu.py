@@ -1124,6 +1124,8 @@ class TestHarness(unittest.TestCase):
             self.assertIsNone(PowerSampler([]).result(10, 10, 11)["power_w"])
 
     def test_quality_uses_the_local_chat_template_and_scores_final_answers(self):
+        if importlib.util.find_spec("tensix_runner") is None:
+            self.skipTest("tensix_runner is not installed (it ships with tensix-runner)")
         from tokenizers import Tokenizer
         from tokenizers.models import WordLevel
         from tokenizers.pre_tokenizers import Whitespace
