@@ -55,11 +55,13 @@ def _cb(cores, index: int, dtype, page_size: int, pages: int):
     )
 
 
-def _fwht128_batched_tile(x_tile, h128, *, rows_pad: int, dim: int):
+def _fwht128_batched_tile(x_tile, h128, *, rows_pad: int, dim: int, deallocate_input: bool = False):
     """Exact ZERO-transpose batched FWHT-128 over [1, 1, rows_pad, dim] TILE tensor -> [1, 1, rows_pad, dim] RM."""
     n_blk = dim // 128
     # Contiguous zero-copy reshape: [rows_pad, dim] == [rows_pad // 32, 32 * n_blk, 128]!
     rm = ttnn.to_layout(x_tile, ttnn.ROW_MAJOR_LAYOUT)
+    if deallocate_input:
+        ttnn.deallocate(x_tile)
     r4 = ttnn.reshape(rm, (1, rows_pad // TILE, TILE * n_blk, 128))
     t_in = ttnn.to_layout(r4, ttnn.TILE_LAYOUT); ttnn.deallocate(rm)
     ck = ttnn.WormholeComputeKernelConfig(
@@ -362,8 +364,7 @@ def moe_prefill_bfp4_ep(
     h_bkt = _gate_up_bfp4_batch(x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit)
     ttnn.deallocate(x_rot_rm)
 
-    h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I)
-    ttnn.deallocate(h_bkt)
+    h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, deallocate_input=True)
     h_rot_bkt = ttnn.to_layout(h_rot_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(h_rot_rm)
 
     y_bkt = _down_bfp4_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
@@ -602,8 +603,7 @@ def moe_prefill_mckp_ep(
     if own_pre:
         ttnn.deallocate(x_rot_rm)
 
-    h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I)
-    ttnn.deallocate(h_bkt)
+    h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, deallocate_input=True)
     h_rot_bkt = ttnn.to_layout(h_rot_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(h_rot_rm)
 
     y_bkt = _down_mckp_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
