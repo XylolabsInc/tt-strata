@@ -70,3 +70,35 @@ def test_trace_stats_count_replays_only(stage):
 
 def test_pipeline_does_not_claim_unobserved_replay():
     assert trace_stats(None, True) == {"trace_requested": True, "trace": None}
+
+
+@pytest.mark.parametrize("traced", [True, False])
+def test_nemochonk_tg128_uses_separate_prompts_and_power_windows(monkeypatch, traced):
+    from tt_strata.runners import ling32_runner, nemochonk_runner
+
+    monkeypatch.setitem(sys.modules, "ttnn", MagicMock())
+    power = MagicMock()
+    power.return_value.stop_and_summarize.return_value = {"total_w": 200.0}
+    monkeypatch.setattr(ling32_runner, "PowerSampler", power)
+    host, tok = MagicMock(), MagicMock()
+    tok.encode_chat.return_value = [1, 2, 3]
+    tok.decode.return_value = "done"
+    host.load_seconds, host.dram_summary = 1.0, {}
+    host.prefill.return_value = 1, {}
+    host.generate.return_value = [2], {}
+    host.use_trace, host._trace_failed, host._trace_replays = traced, False, 0
+
+    def step(token, pos):
+        host._trace_replays += int(traced and pos not in (1, 4093))
+        return token, {}
+
+    host.step.side_effect = step
+    result = nemochonk_runner.run_benchmark(host, tok, None)
+    assert [len(c.args[0]) for c in host.prefill.call_args_list] == [512, 512, 1, 512]
+    assert [c.args[1] for c in host.step.call_args_list] == [*range(1, 132), *range(4093, 4224)]
+    assert [c.args[2] for c in power.return_value.stop_and_summarize.call_args_list] == [512, 128, 128]
+    assert result["trace"] == traced
+    assert result["trace_replays"] == (256 if traced else 0)
+    assert result["decode_windows"]["d0"]["start"] == 4
+    assert result["decode_windows"]["d4096"]["start"] == 4096
+    assert result["decode_windows"]["d4096"]["synthetic_position"] is True

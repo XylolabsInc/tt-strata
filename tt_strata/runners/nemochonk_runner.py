@@ -865,11 +865,15 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
     w_pp512 = pwr_pp512["total_w"]
     print(f"[bench] pp512: {512.0/t_pp512:.2f} tok/s ({t_pp512:.3f}s, {w_pp512:.1f}W)", flush=True)
 
-    # Warmup 3 steps (includes trace capture), then measure 128 decode steps at d0
-    pos = 512
+    # Start a new sequence so pp512 does not become part of the d0 context.
+    host.reset_states()
+    nxt, _ = host.prefill(p512[:1])
+    pos = 1
     for _ in range(3):
         nxt, _ = host.step(nxt, pos)
         pos += 1
+    first_d0 = pos
+    replays_before = host._trace_replays
     ps_d0 = PowerSampler(4.0)
     ps_d0.start()
     t0 = time.perf_counter()
@@ -881,33 +885,41 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
         pos += 1
     t1 = time.perf_counter()
     t_d0 = t1 - t0
-    pwr_d0 = ps_d0.stop_and_summarize(t0, t1, 128)
+    pwr_d0 = ps_d0.stop_and_summarize(t0, t1, len(step_d0))
     w_d0 = pwr_d0["total_w"]
-    d0_sust = 128.0 / t_d0
+    d0_sust = len(step_d0) / t_d0
     d0_med = 1.0 / statistics.median(step_d0)
+    replays_d0 = host._trace_replays - replays_before
 
-    # 2) tg128 d4096 (exercises EXACT Lightning Indexer topk=2048 sparse path!)
-    # Populate KV/indexer caches up to pos=4096 via synthetic advance then measure 120 traced sparse steps at pos=4096..4215
-    host.release_traces()
-    pos4k = 4096
+    # The sparse benchmark advances the position after a 512-token prompt.
+    # Leave room for all 128 timed tokens with max_seq=4224.
+    host.reset_states()
+    nxt, _ = host.prefill(p512)
+    pos4k = 4096 - 3
     for _ in range(3):
         nxt, _ = host.step(nxt, pos4k)
         pos4k += 1
+    first_d4k = pos4k
+    replays_before = host._trace_replays
     ps_d4k = PowerSampler(4.0)
     ps_d4k.start()
     t0 = time.perf_counter()
     step_d4k = []
-    for _ in range(120):
+    for _ in range(128):
         ts = time.perf_counter()
         nxt, _ = host.step(nxt, pos4k)
         step_d4k.append(time.perf_counter() - ts)
         pos4k += 1
     t1 = time.perf_counter()
     t_d4k = t1 - t0
-    pwr_d4k = ps_d4k.stop_and_summarize(t0, t1, 120)
+    pwr_d4k = ps_d4k.stop_and_summarize(t0, t1, len(step_d4k))
     w_d4k = pwr_d4k["total_w"]
-    d4k_sust = 120.0 / t_d4k
+    d4k_sust = len(step_d4k) / t_d4k
     d4k_med = 1.0 / statistics.median(step_d4k)
+    replays_d4k = host._trace_replays - replays_before
+    trace = trace_stats(host, host.use_trace)
+    trace["trace_replays"] = replays_d0 + replays_d4k
+    trace["trace"] = replays_d0 == len(step_d0) and replays_d4k == len(step_d4k)
 
     # 3) Qualitative sanity prompts
     sanity = []
@@ -921,7 +933,12 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
         sanity.append({"prompt": pr, "text": tok.decode(gids, skip_special=True), "stats": stats})
 
     res = {
-        **trace_stats(host, host.use_trace),
+        **trace,
+        "decode_windows": {
+            "d0": {"prefix": 1, "start": first_d0, "tokens": len(step_d0), "replays": replays_d0},
+            "d4096": {"prefix": len(p512), "start": first_d4k, "tokens": len(step_d4k),
+                      "replays": replays_d4k, "synthetic_position": True},
+        },
         "load_s": round(host.load_seconds, 2),
         "dram": host.dram_summary,
         "pp512_s": round(t_pp512, 4),
