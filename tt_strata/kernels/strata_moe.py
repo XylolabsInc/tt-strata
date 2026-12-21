@@ -389,6 +389,17 @@ def _dn_core_slices(bank_cols: List[Tuple[int, int]], cpb: int) -> List[Tuple[in
     return out
 
 
+def _dn_layout_width(cpb: int, bank_cols: List[Tuple[int, int]]) -> int:
+    """Number of nonempty slices in the widest bank of a down projection.
+
+    Extra workers past the last tile receive zero columns. The BFP4 packer
+    skips these slices when writing the bank, so they do not affect layout.
+    """
+    if cpb < 1:
+        raise ValueError("Down projection needs at least one worker per bank")
+    return min(cpb, max(width for _, width in bank_cols))
+
+
 def pack_layer(
     device,
     experts_gu: Sequence[dict],
@@ -1356,13 +1367,21 @@ def pack_layer_from_bfp4_store(
     ps_sfx = "" if gu_ps == 1 else f"_ps{gu_ps}"
     bfp4_ep_json = Path(str(bfp4_bin_path) + f".bh_ep{chips}{ps_sfx}.json")
     bfp4_ep_bin = Path(str(bfp4_bin_path) + f".bh_ep{chips}{ps_sfx}.bin")
+    bank_cols = _dn_bank_cols(H, banks)
+    default_cpb = dn_cpb
+    dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(default_cpb)))
+    requested_width = _dn_layout_width(dn_cpb, bank_cols)
+    core_slices = _dn_core_slices(bank_cols, dn_cpb)
     if chips in (2, 4) and bfp4_ep_json.exists() and bfp4_ep_bin.exists():
         import json as _json
         epm = _json.loads(bfp4_ep_json.read_text())
-        if int(epm["banks"]) == banks and int(epm["H"]) == H and int(epm["I"]) == I and int(epm["E"]) == E and int(epm.get("chips", chips)) == chips and int(epm.get("dn_cpb", dn_cpb)) == dn_cpb and int(epm.get("gu_ps", 1)) == gu_ps:
-            bank_cols = _dn_bank_cols(H, banks)
-            dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
-            core_slices = _dn_core_slices(bank_cols, dn_cpb)
+        stored_cpb = int(epm.get("dn_cpb", default_cpb))
+        if (
+            int(epm["banks"]) == banks and int(epm["H"]) == H
+            and int(epm["I"]) == I and int(epm["E"]) == E
+            and int(epm.get("chips", chips)) == chips and int(epm.get("gu_ps", 1)) == gu_ps
+            and _dn_layout_width(stored_cpb, bank_cols) == requested_width
+        ):
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
             raw_ep = np.fromfile(str(bfp4_ep_bin), dtype=np.uint8)
@@ -1428,9 +1447,6 @@ def pack_layer_from_bfp4_store(
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
     mm = np.memmap(str(bfp4_bin_path), dtype=np.uint8, mode="r", shape=(E, exp_b))
-    bank_cols = _dn_bank_cols(H, banks)
-    dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
-    core_slices = _dn_core_slices(bank_cols, dn_cpb)
     assert E % chips == 0
     E_loc = E // chips
     gu_r = 256
