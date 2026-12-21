@@ -182,6 +182,34 @@ inline uint32_t rank_of(uint32_t bank, uint32_t e) {
     return (bank + BANKS - (e % BANKS)) % BANKS;
 }
 
+// Reader and writer see the same metadata after the NoC barrier. A rank
+// with at most three local experts can spend twice as many workers per
+// expert. Only MCKP pages allow changing the column split after packing.
+template <uint32_t K>
+inline bool split_local_pairs(const uint32_t* ids, uint32_t meta) {
+    uint32_t local = 0;
+    for (uint32_t i = 0; i < K; ++i) {
+        if (ids[i] == 0xFFFFu) continue;
+        const auto codec = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta + i * 64u);
+        if (codec == CODEC_SKIP) continue;
+        if ((codec != CODEC_S2K && codec != CODEC_S3K) || ++local > 3) return false;
+    }
+    return true;
+}
+
+struct Assignment {
+    uint32_t ps, slot, splits, slots;
+};
+
+template <uint32_t K, uint32_t PS, uint32_t SLOTS, bool BALANCE>
+inline Assignment assign(uint32_t ps, uint32_t slot, const uint32_t* ids, uint32_t meta) {
+    if constexpr (BALANCE) {
+        static_assert(PS == 2 && SLOTS == 6);
+        if (split_local_pairs<K>(ids, meta)) return {ps * 2u + slot / 3u, slot % 3u, 4u, 3u};
+    }
+    return {ps, slot, PS, SLOTS};
+}
+
 }  // namespace smoe
 #endif
 
@@ -202,7 +230,8 @@ void kernel_main() {
     constexpr uint32_t W2_PAGES = get_compile_time_arg_val(8);
     constexpr uint32_t GU_PS = get_compile_time_arg_val(9);    // pair splits per bank (1 or 4)
     constexpr uint32_t GT = get_compile_time_arg_val(10);      // 2 (G=64) or 4 (G=128)
-    constexpr auto x_args = TensorAccessorArgs<11>();
+    constexpr bool BALANCE = get_compile_time_arg_val(11) != 0;
+    constexpr auto x_args = TensorAccessorArgs<12>();
     constexpr auto i_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
     constexpr auto m_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
@@ -225,7 +254,7 @@ void kernel_main() {
     const uint32_t ids_addr = get_arg_val<uint32_t>(a++);
     const uint32_t w_addr = get_arg_val<uint32_t>(a++);
     const uint32_t bank = get_arg_val<uint32_t>(a++);
-    const uint32_t ps = get_arg_val<uint32_t>(a++);
+    const uint32_t split = get_arg_val<uint32_t>(a++);
     const uint32_t j_exp = get_arg_val<uint32_t>(a++);
     const uint32_t vc = get_arg_val<uint32_t>(a++);
 
@@ -275,6 +304,8 @@ void kernel_main() {
     uint32_t u_woff[16], u_soff[16], u_hoff[16], u_wbits[16];
     bool need_x = false, need_xs = false, need_s15 = false, need_5trit = false;
     uint32_t n_units = 0;
+    const auto work = smoe::assign<K, GU_PS, EXP_CPB, BALANCE>(split, j_exp, s_eid, meta_l1);
+    const uint32_t ps = work.ps;
     uint32_t act_idx = 0;
     for (uint32_t s = 0; s < K; ++s) {
         const uint32_t e = s_eid[s];
@@ -284,11 +315,11 @@ void kernel_main() {
         const uint32_t c = m[0];
         if (c == CODEC_SKIP) continue;
         const uint32_t cur_act = act_idx++;
-        if ((cur_act % EXP_CPB) != j_exp) continue;
+        if ((cur_act % work.slots) != work.slot) continue;
         const uint32_t rank = smoe::rank_of<BANKS>(bank, e);
         const uint32_t b_pairs = Q + (rank < R ? 1u : 0u);
-        const uint32_t sub_q = b_pairs / GU_PS;
-        const uint32_t sub_r = b_pairs % GU_PS;
+        const uint32_t sub_q = b_pairs / work.splits;
+        const uint32_t sub_r = b_pairs % work.splits;
         const uint32_t pc = sub_q + (ps < sub_r ? 1u : 0u);
         const uint32_t local_p0 = ps * sub_q + (ps < sub_r ? ps : sub_r);
         if (pc == 0u) continue;
@@ -543,7 +574,8 @@ void kernel_main() {
     constexpr uint32_t W2_PAGES = get_compile_time_arg_val(8);
     constexpr uint32_t GU_PS = get_compile_time_arg_val(9);
     constexpr uint32_t ACT_MODE = get_compile_time_arg_val(10);  // 0=SwiGLU, 1=ClampedReLU2Pair
-    constexpr auto h_args = TensorAccessorArgs<11>();
+    constexpr bool BALANCE = get_compile_time_arg_val(11) != 0;
+    constexpr auto h_args = TensorAccessorArgs<12>();
     constexpr auto i_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto m_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
 
@@ -558,7 +590,7 @@ void kernel_main() {
     const uint32_t meta_addr = get_arg_val<uint32_t>(a++);
     const uint32_t ids_addr = get_arg_val<uint32_t>(a++);
     const uint32_t bank = get_arg_val<uint32_t>(a++);
-    const uint32_t ps = get_arg_val<uint32_t>(a++);
+    const uint32_t split = get_arg_val<uint32_t>(a++);
     const uint32_t j_exp = get_arg_val<uint32_t>(a++);
     const uint32_t vc = get_arg_val<uint32_t>(a++);
 
@@ -592,6 +624,8 @@ void kernel_main() {
     uint32_t u_slot[16], u_pc[16], u_p0[16], u_coloff[16], u_codec[16], u_woff[16];
     bool need_s15 = false, need_5trit = false;
     uint32_t n_units = 0;
+    const auto work = smoe::assign<K, GU_PS, EXP_CPB, BALANCE>(split, j_exp, s_eid, meta_l1);
+    const uint32_t ps = work.ps;
     uint32_t act_idx = 0;
     for (uint32_t s = 0; s < K; ++s) {
         const uint32_t e = s_eid[s];
@@ -601,12 +635,12 @@ void kernel_main() {
         const uint32_t c = m[0];
         if (c == CODEC_SKIP) continue;
         const uint32_t cur_act = act_idx++;
-        if ((cur_act % EXP_CPB) != j_exp) continue;
+        if ((cur_act % work.slots) != work.slot) continue;
         const uint32_t rank = smoe::rank_of<BANKS>(bank, e);
         const uint32_t b_pairs = Q + (rank < R ? 1u : 0u);
         const uint32_t b_p0 = rank * Q + (rank < R ? rank : R);
-        const uint32_t sub_q = b_pairs / GU_PS;
-        const uint32_t sub_r = b_pairs % GU_PS;
+        const uint32_t sub_q = b_pairs / work.splits;
+        const uint32_t sub_r = b_pairs % work.splits;
         const uint32_t pc = sub_q + (ps < sub_r ? 1u : 0u);
         const uint32_t local_p0 = ps * sub_q + (ps < sub_r ? ps : sub_r);
         if (pc == 0u) continue;

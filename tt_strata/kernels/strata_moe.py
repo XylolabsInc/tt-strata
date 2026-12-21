@@ -809,7 +809,14 @@ def gate_up(
     np_cnt = ((kt // gt) + 31) // 32
     g_sz = dev.compute_with_storage_grid_size()
     max_exp_cpb = max(1, (int(g_sz.x) * int(g_sz.y)) // (banks * gu_ps))
-    exp_cpb = min(exp_cpb, max_exp_cpb)
+    # On Flash a rank often routes to at most three experts. Let a bank's
+    # twelve workers cover four column pairs each for three local experts.
+    balance = (
+        os.environ.get("STRATA_BALANCE_MCKP_GU") == "1" and act_mode_id == 1
+        and (H, I, banks, gu_ps) == (1536, 1792, 8, 2)
+        and exp_cpb == 5 and max_exp_cpb >= 6
+    )
+    exp_cpb = 6 if balance else min(exp_cpb, max_exp_cpb)
     lim_bits = 0 if (swiglu_limit is None or float(swiglu_limit) <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
     two_inv_lim_bits = 0 if lim_bits == 0 else struct.unpack("<I", struct.pack("<f", 2.0 / float(swiglu_limit)))[0]
     total_cpb = gu_ps * exp_cpb
@@ -827,6 +834,7 @@ def gate_up(
         gu_ps,
         k,
         exp_cpb,
+        balance,
         gt,
         bool(ids32),
         lim_bits,
@@ -859,10 +867,10 @@ def gate_up(
             _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w2_pages),
             _cb(cores, 16, ttnn.bfloat16, BF_TILE, 12),
         ]
-        ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, gt]
+        ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, gt, int(balance)]
         for t in (x_rot, ids, w, P["gu_meta"]):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_w = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id]
+        ct_w = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id, int(balance)]
         for t in (h, ids, P["gu_meta"]):
             ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits, gt]
