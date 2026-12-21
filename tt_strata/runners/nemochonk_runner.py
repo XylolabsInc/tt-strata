@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from . import paths as _paths
+from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
 
@@ -518,6 +519,7 @@ class NemoChonkHost:
 
         self._traces: dict[bool, tuple[Any, list, Any]] = {}
         self._trace_failed = False
+        self._trace_replays = 0
         self._fast_head_vloc = 0
 
         t0 = time.time()
@@ -572,10 +574,11 @@ class NemoChonkHost:
                     ttnn.deallocate(t)
                 except Exception:
                     pass
-            try:
-                ttnn.deallocate(out)
-            except Exception:
-                pass
+            if out is not None:
+                try:
+                    ttnn.deallocate(out)
+                except Exception:
+                    pass
         self._traces.clear()
 
     def reset_states(self):
@@ -746,7 +749,7 @@ class NemoChonkHost:
     def _read_tok(self, out_dev) -> int:
         if self._fast_head_vloc > 0:
             from . import bh_tp4_ops as tp4
-            return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
+            return tp4.read_picked_token(out_dev, self.chips)
         return int(self._to_host_f32(out_dev).reshape(-1)[0].item())
 
     def step(
@@ -778,6 +781,7 @@ class NemoChonkHost:
                     oe = self._decode_body(ins[0], ins[1], use_sparse_dsa=use_sparse)
                     res = self._read_tok(oe); ttnn.deallocate(oe)
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._traces[use_sparse] = (tid, ins, None)
                     try:
                         out_t = self._decode_body(ins[0], ins[1], use_sparse_dsa=use_sparse)
                     finally:
@@ -790,11 +794,13 @@ class NemoChonkHost:
                     self._trace_failed = True
                     if "res" in locals():
                         return res, {}
+                    raise  # A partial eager step may already have updated the cache.
             else:
                 tid, ins, out_t = self._traces[use_sparse]
                 ttnn.copy_host_to_device_tensor(self._make_ids([token], device=False), ins[0])
                 ttnn.copy_host_to_device_tensor(self._make_pos(pos, device=False), ins[1])
                 ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
+                self._trace_replays += 1
                 return self._read_tok(out_t), {}
 
         tok_t = self._make_ids([token], device=True)
@@ -915,6 +921,7 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
         sanity.append({"prompt": pr, "text": tok.decode(gids, skip_special=True), "stats": stats})
 
     res = {
+        **trace_stats(host, host.use_trace),
         "load_s": round(host.load_seconds, 2),
         "dram": host.dram_summary,
         "pp512_s": round(t_pp512, 4),

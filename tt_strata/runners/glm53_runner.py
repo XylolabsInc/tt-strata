@@ -29,6 +29,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths
+from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
 
@@ -351,6 +352,7 @@ class Glm53StageHost:
         self.use_trace = bool(use_trace)
         self._trace = self._trace_in = self._trace_out = None
         self._trace_failed = False
+        self._trace_replays = 0
 
         self.h128 = sm.fwht128_matrix(dev)
         self.mask_tab = _make_causal_mask_tile(dev, chips, max_seq)
@@ -560,7 +562,7 @@ class Glm53StageHost:
         if self.has_head:
             if getattr(self, "_fast_head_vloc", 0) > 0:
                 from . import bh_tp4_ops as tp4
-                return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
+                return tp4.read_picked_token(out_dev, self.chips)
             return int(ttnn.to_torch(out_dev).reshape(-1)[0].item())
         return ttnn.to_torch(out_dev).reshape(self.hc_mult, self.dim).to(torch.bfloat16).contiguous()
 
@@ -581,18 +583,20 @@ class Glm53StageHost:
                     oe = self._decode_body(*self._trace_in)
                     res = self._read_out(oe); ttnn.deallocate(oe)
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._trace = tid
                     try: self._trace_out = self._decode_body(*self._trace_in)
                     finally: ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                    self._trace = tid
                     return res, {}
                 except Exception as e:
                     print(f"  [GLM53 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
                     self.release_trace(); self._trace_failed = True
                     if "res" in locals(): return res, {}
+                    raise  # A partial eager step may already have updated the cache.
             else:
                 for h, d in zip(self._decode_inputs(token, pos, hyper_host_bf16, device=False), self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)
                 ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+                self._trace_replays += 1
                 return self._read_out(self._trace_out), {}
 
         ins = self._decode_inputs(token, pos, hyper_host_bf16, device=True)
@@ -836,7 +840,7 @@ def main():
             print(f"| pp512 | depth=0 | {pp512_tps:.2f} tok/s ({t1-t0:.2f}s) | {pp512_pwr['total_w']:.1f} W | {pp512_pwr['energy_j_per_tok']:.2f} J/tok |", flush=True)
             Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_json).write_text(json.dumps({
-                "model": model_name, "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+                "model": model_name, "mode": args.mode, **trace_stats(direct_stage, args.trace), "load_s": round(load_s, 2),
                 "stage_dram": stage_dram,
                 "pp32_tok_s": pp32_tps, "pp32_power": pp32_pwr,
                 "pp512_tok_s": pp512_tps, "pp512_s": round(t1 - t0, 3), "pp512_power": pp512_pwr,
@@ -921,7 +925,7 @@ def main():
 
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps({
-            "model": model_name, "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+            "model": model_name, "mode": args.mode, **trace_stats(direct_stage, args.trace), "load_s": round(load_s, 2),
             "stage_dram": stage_dram, "prompt_tokens": len(prompt_ids), "generated_ids": gen, "generated_text": text,
             "prefill_ms": round(dt_pf * 1000.0, 2), "decode_median_ms": round(statistics.median(steady), 2),
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,

@@ -32,6 +32,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths
+from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
 TILE = 32
@@ -1383,6 +1384,7 @@ class Qwen38StageHost:
         self._trace_in = None
         self._trace_out = None
         self._trace_failed = False
+        self._trace_replays = 0
 
         if self.fast_kernels:
             kernels.enable(_paths.kernels_root())
@@ -1657,7 +1659,7 @@ class Qwen38StageHost:
         if self.has_head:
             if getattr(self, "_fast_head_vloc", 0) > 0:
                 from . import bh_tp4_ops as tp4
-                return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
+                return tp4.read_picked_token(out_dev, self.chips)
             return int(ttnn.to_torch(out_dev).reshape(-1)[0].item())
         return ttnn.to_torch(out_dev).reshape(self.cfg.hc_count, self.cfg.dim).to(torch.bfloat16).contiguous()
 
@@ -1692,11 +1694,11 @@ class Qwen38StageHost:
                     ttnn.deallocate(out_eager)
                     # Capture trace (records commands without advancing device state)
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._trace = tid
                     try:
                         self._trace_out = self._decode_body(*self._trace_in)
                     finally:
                         ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                    self._trace = tid
                     print(f"  [TRACE CAPTURED] L{self.layer_ids[0]}..{self.layer_ids[-1]} chips={self.chips}", flush=True)
                     return res
                 except Exception as e:
@@ -1706,11 +1708,13 @@ class Qwen38StageHost:
                     # Note: if out_eager already executed above, caller shouldn't re-run; only capture failed!
                     if "res" in locals():
                         return res
+                    raise  # A partial eager step may already have updated the cache.
             else:
                 host_in = self._decode_inputs(token, pos, hyper_host_bf16, device=False)
                 for h, d in zip(host_in, self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)
                 ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+                self._trace_replays += 1
                 return self._decode_read_out(self._trace_out)
 
         ins = self._decode_inputs(token, pos, hyper_host_bf16, device=True)
@@ -1970,7 +1974,7 @@ def run_4chip(args):
             Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_json).write_text(json.dumps({
                 "model": "Qwen/Qwen3.8-Flash-Next", "mode": args.mode, "split_stage0_layers": args.split,
-                "trace": args.trace, "fast_kernels": args.fast_kernels, "max_seq": args.max_seq, "load_s": round(load_s, 2),
+                **trace_stats(direct_stage, args.trace), "fast_kernels": args.fast_kernels, "max_seq": args.max_seq, "load_s": round(load_s, 2),
                 "stage_dram": stage_dram, "prompt": args.prompt, "prompt_tokens": len(prompt_ids),
                 "generated_ids": gen, "generated_text": text, "prefill_ms": round(dt_prefill * 1000.0, 2),
                 "prefill_tok_s": round(pp_tps, 2), "decode_tokens": n_dec,
@@ -2049,7 +2053,7 @@ def run_4chip(args):
                 "mode": args.mode,
                 "fabric": args.fabric,
                 "split_stage0_layers": args.split,
-                "trace": args.trace,
+                **trace_stats(direct_stage, args.trace),
                 "fast_kernels": args.fast_kernels,
                 "max_seq": args.max_seq,
                 "load_s": round(load_s, 2),
