@@ -16,14 +16,12 @@ from __future__ import annotations
 
 import math
 import os
-from pathlib import Path
 import struct
 import sys
 import ttnn
 
 from tt_strata.kernels import strata_moe as sm
 
-KERNELS = Path(__file__).parent / "cpp"
 TILE = 32
 BF_TILE = 2048
 FP32_TILE = 4096
@@ -38,10 +36,7 @@ _PROGRAMS: dict = {}
 def _source(filename: str, role_define: str | None = None) -> str:
     key = (filename, role_define or "")
     if key not in _SOURCES:
-        txt = (KERNELS / filename).read_text()
-        if '#include "strata_compat.h"' in txt:
-            compat = (KERNELS / "strata_compat.h").read_text()
-            txt = txt.replace('#include "strata_compat.h"', compat)
+        txt = sm._kernel_text(filename)
         _SOURCES[key] = f"#define {role_define} 1\n{txt}" if role_define else txt
     return _SOURCES[key]
 
@@ -433,7 +428,7 @@ def _gate_up_mckp_batch(
     act_code = 1 if act_mode == "clamped_relu2" else 0
     pairs = (I // TILE) // 2 if act_code == 1 else (I // TILE)
     nc = 6
-    assert kt % 16 == 0, f"MCKP batched gate_up expects KT % 16 == 0, got {kt}"
+    sm._check_gu_width(P, act_mode)
     assert kt % gt == 0 and (16 % gt == 0), f"MCKP batched gate_up expects KT%gt==0 and 16%gt==0, got kt={kt}, gt={gt}"
     np_cnt = ((kt // gt) + 31) // 32
     lim_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]

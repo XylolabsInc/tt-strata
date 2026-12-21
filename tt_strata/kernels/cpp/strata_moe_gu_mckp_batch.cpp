@@ -150,6 +150,7 @@ inline void unpack_s15_5trit_tile_to_bfp8(uint32_t src_addr, uint32_t dst_addr, 
 // 1. Reader
 // ============================================================================
 #if defined(STRATA_BMGU_READER)
+#include "strata_gu_tail.h"
 
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);       // 128
@@ -159,6 +160,7 @@ void kernel_main() {
     constexpr uint32_t PAIRS = get_compile_time_arg_val(4);    // 64
     constexpr uint32_t GU_PS = get_compile_time_arg_val(5);    // 4
     constexpr uint32_t GT = get_compile_time_arg_val(6);       // 2 (G=64) or 4 (G=128)
+    static_assert(KT % 16u == 0 || (KT == 24u && GU_PS == 1u && PAIRS == 2u * BANKS));
     constexpr auto x_args = TensorAccessorArgs<7>();
     constexpr auto meta_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto hdr_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
@@ -370,6 +372,9 @@ void kernel_main() {
                         cb_push_back(cb_code, 3);
                     }
                 }
+            }
+            if constexpr (KT == 24u) {
+                read_gu_tail_pairs(bank, vc, codec, wbase, hbase);
             }
         }
     }
@@ -635,7 +640,9 @@ ALWI void unpack_s3k_to_wu(uint32_t lo_slot) {
     tile_regs_release(); cb_push_back(cb_wu, 4);
 }
 
-template <uint32_t KT, uint32_t NC, uint32_t GT = 2u, uint32_t CB_WU = cb_wu>
+#include "strata_gu_tail.h"
+
+template <uint32_t KT, uint32_t NC, uint32_t GT = 2u, uint32_t CB_WU = cb_wu, bool PAIR_TAIL = false>
 ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
     const uint32_t g0 = (q * 16u) / GT;
     const uint32_t pass = g0 >> 5;
@@ -650,7 +657,9 @@ ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
     for (uint32_t k0 = 0; k0 < 16u; k0 += 8u) {
         tile_regs_acquire();
         for (uint32_t j = 0; j < 8u; ++j) {
-            mul_tiles_bcast_rows(CB_WU, cb_s, k0 + j, s_idx, j, g_base + ((k0 + j) / GT));
+            const uint32_t sc = s_idx + (PAIR_TAIL ? k0 / 8u : 0u);
+            const uint32_t group = g_base + ((PAIR_TAIL ? j : k0 + j) / GT);
+            mul_tiles_bcast_rows(CB_WU, cb_s, k0 + j, sc, j, group);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -660,6 +669,10 @@ ALWI void scale_and_mm_16(uint32_t q, uint32_t col_c, bool acc_l1) {
     cb_push_back(cb_wdeq, 16);
     sm_ops::pop(CB_WU, 16);
 
+    if constexpr (PAIR_TAIL) {
+        accumulate_gu_tail_pair<cb_x, cb_wdeq, cb_acc>(col_c);
+        return;
+    }
     reconfig_data_format(cb_wdeq, cb_x);
     pack_reconfig_data_format(cb_acc);
     sm_ops::lofi_mm_init(cb_x, cb_wdeq, 1, KT);
@@ -749,6 +762,12 @@ void kernel_main() {
                 }
             }
 
+            if constexpr (KT == 24u) {
+                for (uint32_t pair = 0; pair < 2u; ++pair) {
+                    smoe_mc::unpack_gu_tail_pair(codec, pair);
+                    smoe_mc::scale_and_mm_16<KT, NC_FIXED, GT, cb_wu, true>(1, 2u * pair, true);
+                }
+            }
             sm_ops::pop(cb_s, NP * NC_FIXED);
             cb_push_back(cb_acc, NC_FIXED);
 

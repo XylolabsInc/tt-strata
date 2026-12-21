@@ -49,12 +49,19 @@ _PROGRAMS: Dict[tuple, ttnn.ProgramDescriptor] = {}
 _H128_DEV: Dict[int, object] = {}
 
 
+def _kernel_text(filename: str) -> str:
+    txt = (KERNELS / filename).read_text()
+    for header in ("strata_compat.h", "strata_gu_tail.h"):
+        include = f'#include "{header}"'
+        if include in txt:
+            txt = txt.replace(include, (KERNELS / header).read_text())
+    return txt
+
+
 def _source(filename: str, role_define: str) -> str:
     key = (filename, role_define)
     if key not in _SOURCES:
-        txt = (KERNELS / filename).read_text()
-        if '#include "strata_compat.h"' in txt:
-            txt = txt.replace('#include "strata_compat.h"', (KERNELS / "strata_compat.h").read_text())
+        txt = _kernel_text(filename)
         _SOURCES[key] = f"#define {role_define} 1\n{txt}"
     return _SOURCES[key]
 
@@ -783,6 +790,16 @@ def pack_layer(
     }
 
 
+def _check_gu_width(P: dict, act_mode: str) -> None:
+    # A 24-tile reduction has one shared eight-tile tail per column pair.
+    # Only mixed S2_K/S3_K banks have that layout.
+    if P["H"] % (16 * TILE) and not (
+        (P["H"], P["I"], P["banks"], P["gu_ps"]) == (768, 1024, 8, 1)
+        and act_mode == "clamped_relu2" and P.get("gu_pair_tail", False)
+    ):
+        raise ValueError(f"Unsupported gate/up tile layout for H={P['H']}, I={P['I']}")
+
+
 def gate_up(
     x_rot,
     P: dict,
@@ -800,6 +817,7 @@ def gate_up(
     H, I, banks, gu_ps = P["H"], P["I"], P["banks"], P["gu_ps"]
     mode = act_mode or P.get("act_mode", "swiglu")
     assert mode in ("swiglu", "clamped_relu2"), f"Unsupported act_mode={mode!r}"
+    _check_gu_width(P, mode)
     act_mode_id = 1 if mode == "clamped_relu2" else 0
     kt, it = H // TILE, I // TILE
     pairs = (it // 2) if act_mode_id == 1 else it
@@ -1886,6 +1904,9 @@ def pack_layer_from_mixed_store(
                     gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, gu_wrow, dn_r, dn_wrow,
                     extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
                 )
+            pair_tail = H == 768 and np.isin(
+                gum_arr.view(np.uint32)[..., 0], (CODEC_S2K, CODEC_S3K, CODEC_SKIP)
+            ).all()
             grid = _bank_grid(banks)
             # The file always has a rank axis. A single device needs the
             # same 2-D bank and metadata tensors as the unpacked EP1 path.
@@ -1922,6 +1943,7 @@ def pack_layer_from_mixed_store(
                 "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
                 "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
                 "inv_sxd": inv_sxd_dev, "inv_sxd_unit": True, "act_mode": mode,
+                "gu_pair_tail": bool(pair_tail),
                 "group_size": int(epm.get("group_size", 64)), "gt": int(epm.get("group_size", 64)) // TILE,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
@@ -2180,6 +2202,9 @@ def pack_layer_from_mixed_store(
         "dn_meta": dn_meta_dev,
         "inv_sxd": inv_sxd_dev,
         "inv_sxd_unit": True,
+        "gu_pair_tail": H == 768 and not extra_bfp4_experts and all(
+            int(r["codec"]) in (CODEC_S2K, CODEC_S3K) for r in recs_by_e.values()
+        ),
         "act_mode": mode,
         "per_chip_bytes": per_chip_bytes,
         "total_bytes": per_chip_bytes * chips,

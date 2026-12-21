@@ -217,6 +217,7 @@ inline Assignment assign(uint32_t ps, uint32_t slot, const uint32_t* ids, uint32
 // 1. Reader
 // ============================================================================
 #if defined(STRATA_GU_READER)
+#include "strata_gu_tail.h"
 
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);       // 64, 80, 128
@@ -245,7 +246,8 @@ void kernel_main() {
     constexpr uint32_t N_FULL16 = KT / 16u;
     constexpr uint32_t N_FULL32 = KT / 32u;
     constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
-    static_assert(KT % 16u == 0 && KT % KW == 0 && (NCH % 2u == 0) && NP <= 4u && K <= 16u && (GT == 2u || GT == 4u), "strata_gu dims");
+    static_assert((KT % 16u == 0 || (KT == 24u && GU_PS == 1u && PAIRS == 2u * BANKS)) &&
+                  KT % KW == 0 && NP <= 4u && K <= 16u && (GT == 2u || GT == 4u), "strata_gu dims");
 
     uint32_t a = 0;
     const uint32_t x_addr = get_arg_val<uint32_t>(a++);
@@ -553,6 +555,9 @@ void kernel_main() {
                 }
             }
             (void)HAS_HALF16;
+        }
+        if constexpr (KT == 24u) {
+            read_gu_tail_pairs(bank, vc, codec, wbase, gu_addr + u_hoff[u]);
         }
     }
 }
@@ -1178,6 +1183,18 @@ ALWI void finalize_ds_act(uint32_t pc, uint32_t w_bits) {
     sm_ops::pop(cb_ds, NC_FIXED);
 }
 
+#include "strata_gu_tail.h"
+
+template <uint32_t KT>
+ALWI void accumulate_tails(uint32_t codec) {
+    if constexpr (KT == 24u) {
+        for (uint32_t pair = 0; pair < 2u; ++pair) {
+            unpack_gu_tail_pair(codec, pair);
+            accumulate_gu_tail_pair<cb_xs, cb_wu, cb_d>(2u * pair);
+        }
+    }
+}
+
 }  // namespace smoe_c
 
 void kernel_main() {
@@ -1324,6 +1341,7 @@ void kernel_main() {
                         sm_ops::pop(cb_wu, 16);
                     }
                 }
+                smoe_c::accumulate_tails<KT>(codec);
                 cb_push_back(cb_d, NC_FIXED);
                 smoe_c::accum_pass_ds(cols, pass > 0u);
             }
@@ -1406,6 +1424,7 @@ void kernel_main() {
                         sm_ops::pop(cb_wu, 16);
                     }
                 }
+                smoe_c::accumulate_tails<KT>(codec);
                 cb_push_back(cb_d, NC_FIXED);
                 smoe_c::accum_pass_ds(cols, pass > 0u);
             }
