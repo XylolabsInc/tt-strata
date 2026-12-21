@@ -33,7 +33,7 @@ The other models below have no baseline measured: their first runs already used 
 
 ## Results
 
-TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens from an empty context (d0) or after 4,096 tokens (d4096). Energy comes from the chips' `hwmon` power sensors, read at 4 Hz and summed over all four. The NemoChonk rows ran with a 180 W per-chip power limit, the others at the stock 125 W.
+TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the first six rows prefill a short prompt and move the position forward; the last ten prefill all 4,096 tokens. Energy comes from the chips' `hwmon` power sensors, read at 4 Hz and summed over all four, at the stock 125 W per-chip limit.
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|
@@ -41,8 +41,8 @@ TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), 
 | Qwen3.8-Flash-Next | 185B | BFP4_R, INT4 PLE | 25.39 | 444.76 | 61.34 | 60.07 | 3.20 |
 | GLM-5.3-Flash | 320B | MCKP 2.60 | 28.19 | 220.23 | 27.18 | 26.64 | 7.22 |
 | hydra-1-flash | 321B | MCKP 2.87 | 30.25 | 216.26 | 25.65 | 25.51 | 7.78 |
-| NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8, lossless from MXFP4 | 24.96 | 550.48 | 26.12 | 21.34 | 6.50 |
-| NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K | 31.40 | 150.47 | 11.74 | 10.24 | 15.04 |
+| NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8, lossless from MXFP4 | 24.96 | 552.17 | 33.33 | 28.06 | 5.06 |
+| NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K | 31.40 | 168.37 | 14.12 | 12.68 | 12.50 |
 | Qwen3.5-122B-A10B | 122B | BFP4_R | 17.12 | 457.86 | 34.89 | 34.66 | 4.95 |
 | Solar-Open-100B | 100B | BFP4_R | 14.68 | 419.29 | 32.35 | 31.12 | 5.47 |
 | GLM-4.5-Air | 106B | BFP4_R | 15.29 | 464.80 | 31.84 | 30.36 | 5.49 |
@@ -55,6 +55,26 @@ TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), 
 | K-EXAONE-236B-A23B | 236B | MCKP 3.25 | 23.99 | 197.73 | 7.01 | 7.05 | 24.33 |
 
 In MCKP rows each expert gets its own codec (S3_K, S2_K or BFP4_R), chosen to fit a DRAM budget; the number is the average expert bit width. The last ten rows use the generic runner with `max_seq` 8192.
+
+### Decode options
+
+These options shorten a decode step without changing its output. We ran each model with them off, on, on and off again in one process at 125 W per chip. All four runs produced the same 128 tokens at each depth, and layer outputs and logits for a short fixed prompt matched bit for bit.
+
+| Model | Decode d0, off → on (tok/s) | Decode d4096, off → on (tok/s) | J/token d0, off → on |
+|---|---:|---:|---:|
+| NemoChonk-Nano-95B-A7B-Preview | 26.36 → 33.33 (+26.5%) | 21.57 → 28.06 (+30.1%) | 6.32 → 5.06 |
+| NemoChonk-Flash-422B-A24B-Preview | 11.78 → 14.12 (+19.9%) | 10.31 → 12.68 (+23.0%) | 14.87 → 12.50 |
+| Devstral-2-123B-Instruct-2512 | 11.74 → 13.34 (+13.6%) | 11.34 → 12.81 (+12.9%) | 20.72 → 18.90 |
+
+| Variable | What it does | On by default for |
+|---|---|---|
+| `STRATA_PACK_DECODE_CCL` | sends only the valid row of each tile in the all-gather | the runners for Ling-3.2-air, Qwen3.8-Flash-Next (with `--fast-kernels`), GLM-5.3-Flash, hydra-1-flash and NemoChonk; Devstral-2 |
+| `STRATA_REUSE_TRACE_INPUTS` | reuses the host input buffers between traced steps | the same runners, without Devstral-2 |
+| `STRATA_TILE_GDP`, `STRATA_DSA_ROW_IO`, `STRATA_FUSED_WIDE` | keep GDP heads in tiles, read only the score rows for the sparse mask, and fuse the three-stream residual | NemoChonk |
+| `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash |
+| `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |
+
+Defaults apply on four chips; set a variable to `0` to turn it off. The packed gather runs only with `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`. The NemoChonk runner sets both. The Devstral-2 runs above also set `STRATA_CCL_LINKS=2` and `TENSIX_DECODE_PROGRAM=fast`, which the generic runner leaves unset. Its row in the results table is an earlier run from 2026-12-14.
 
 ## Models
 
@@ -109,7 +129,7 @@ Host tests (the `*_device.py` files skip unless `TENSIX_RUN_SILICON=1`):
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 pytest -q
-# 74 passed, 30 skipped, 4 subtests passed in ...
+# 127 passed, 35 skipped, 8 subtests passed in ...
 ```
 
 Needs the device: the QuietBox 2 host, with SFPI 7.96.0 in `ttnn`'s `runtime/` directory. Install the `tensix` extra, point `TENSIX_KERNELS` at a [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) checkout, then pack NemoChonk-Nano-95B (Mistral 5) from the upstream weights and benchmark it on the four chips:
