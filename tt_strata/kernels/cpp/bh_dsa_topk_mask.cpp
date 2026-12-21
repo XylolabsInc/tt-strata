@@ -69,7 +69,8 @@ void kernel_main() {
     constexpr uint32_t MAX_SEQ = get_compile_time_arg_val(0);
     constexpr uint32_t TOPK = get_compile_time_arg_val(1);
     constexpr uint32_t NEG_MASK_BITS = get_compile_time_arg_val(2);  // e.g. -1e4f
-    constexpr auto s_args = TensorAccessorArgs<3>();
+    constexpr bool row_io = get_compile_time_arg_val(3) != 0;
+    constexpr auto s_args = TensorAccessorArgs<4>();
     constexpr auto p_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto o_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
 
@@ -77,7 +78,7 @@ void kernel_main() {
     const uint32_t p_addr = get_arg_val<uint32_t>(1);
     const uint32_t o_addr = get_arg_val<uint32_t>(2);
 
-    const auto s_acc = TensorAccessor(s_args, s_addr);
+    const auto s_acc = TensorAccessor(s_args, s_addr, 4096u);
     const auto p_acc = TensorAccessor(p_args, p_addr);
     const auto o_acc = TensorAccessor(o_args, o_addr);
 
@@ -97,10 +98,17 @@ void kernel_main() {
     uint32_t n = static_cast<uint32_t>(pos) + 1u;
     if (n > MAX_SEQ) n = MAX_SEQ;
 
+    // All output pages reuse the same tile after a write barrier. Only
+    // the two half-rows change. The untouched padding stays zero.
+    if constexpr (row_io) {
+        for (uint32_t i = 0u; i < 1024u; ++i) tile[i] = 0u;
+    }
     if (n <= TOPK) {
         // Exact dense causal mask: 0.0f for s < n, NEG_MASK_BITS for s >= n
         for (uint32_t t = 0u; t < NT; ++t) {
-            for (uint32_t i = 0u; i < 1024u; ++i) tile[i] = 0u;
+            if constexpr (!row_io) {
+                for (uint32_t i = 0u; i < 1024u; ++i) tile[i] = 0u;
+            }
             const uint32_t s0 = t * 32u;
             for (uint32_t c = 0u; c < 16u; ++c) {
                 tile[c] = ((s0 + c) < n) ? 0u : NEG_MASK_BITS;
@@ -114,20 +122,38 @@ void kernel_main() {
 
     // 2) Read row 0 of iscore tiles for 0..n-1
     const uint32_t active_tiles = (n + 31u) / 32u;
-    for (uint32_t t = 0u; t < active_tiles; ++t) {
-        noc_async_read_page(t, s_acc, reinterpret_cast<uint32_t>(tile));
+    if constexpr (row_io) {
+        // FP32 face rows are 64 bytes. The second face starts at word 256.
+        // MAX_SEQ is tile-aligned, including room for the last partial row.
+        for (uint32_t t = 0u; t < active_tiles; ++t) {
+            const uint64_t src = s_acc.get_noc_addr(t);
+            const uint32_t dst = base + t * 128u;
+            noc_async_read(src, dst, 64u);
+            noc_async_read(src + 1024u, dst + 64u, 64u);
+        }
         noc_async_read_barrier();
-        const uint32_t s0 = t * 32u;
-        for (uint32_t c = 0u; c < 16u; ++c) {
-            if (s0 + c < n) {
-                const uint32_t k = float_to_ordered_u32(tile[c]);
-                keys[s0 + c] = k;
-                work[s0 + c] = k;
-            }
-            if (s0 + 16u + c < n) {
-                const uint32_t k = float_to_ordered_u32(tile[256u + c]);
-                keys[s0 + 16u + c] = k;
-                work[s0 + 16u + c] = k;
+        invalidate_l1_cache();
+        for (uint32_t s = 0u; s < n; ++s) {
+            const uint32_t k = float_to_ordered_u32(keys[s]);
+            keys[s] = k;
+            work[s] = k;
+        }
+    } else {
+        for (uint32_t t = 0u; t < active_tiles; ++t) {
+            noc_async_read_page(t, s_acc, reinterpret_cast<uint32_t>(tile));
+            noc_async_read_barrier();
+            const uint32_t s0 = t * 32u;
+            for (uint32_t c = 0u; c < 16u; ++c) {
+                if (s0 + c < n) {
+                    const uint32_t k = float_to_ordered_u32(tile[c]);
+                    keys[s0 + c] = k;
+                    work[s0 + c] = k;
+                }
+                if (s0 + 16u + c < n) {
+                    const uint32_t k = float_to_ordered_u32(tile[256u + c]);
+                    keys[s0 + 16u + c] = k;
+                    work[s0 + 16u + c] = k;
+                }
             }
         }
     }
@@ -142,7 +168,9 @@ void kernel_main() {
 
     // 4) Emit exact sparse mask [1, 1, 1, MAX_SEQ] FP32 TILE
     for (uint32_t t = 0u; t < NT; ++t) {
-        for (uint32_t i = 0u; i < 1024u; ++i) tile[i] = 0u;
+        if constexpr (!row_io) {
+            for (uint32_t i = 0u; i < 1024u; ++i) tile[i] = 0u;
+        }
         const uint32_t s0 = t * 32u;
         for (uint32_t c = 0u; c < 32u; ++c) {
             const uint32_t s = s0 + c;

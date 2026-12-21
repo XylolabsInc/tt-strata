@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import struct
 import ttnn
@@ -38,12 +39,14 @@ def dsa_topk_mask(iscore_f32_tile, cur_pos_i32_rm, *, max_seq: int, topk: int, n
         ttnn.DRAM_MEMORY_CONFIG,
     )
     neg_bits = struct.unpack("<I", struct.pack("<f", float(neg_mask)))[0]
+    row_io = os.environ.get("STRATA_DSA_ROW_IO") == "1"
     key = (
         "bh_dsa_topk_mask_v1",
         id(dev),
         int(max_seq),
         int(topk),
         neg_bits,
+        row_io,
         str(iscore_f32_tile.memory_config()),
         str(cur_pos_i32_rm.memory_config()),
     )
@@ -63,7 +66,7 @@ def dsa_topk_mask(iscore_f32_tile, cur_pos_i32_rm, *, max_seq: int, topk: int, n
                 ],
             )
         ]
-        ct = [int(max_seq), int(topk), neg_bits]
+        ct = [int(max_seq), int(topk), neg_bits, int(row_io)]
         for t in (iscore_f32_tile, cur_pos_i32_rm, sp_mask):
             ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ra = ttnn.RuntimeArgs()
