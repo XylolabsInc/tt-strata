@@ -95,7 +95,7 @@ inline void unpack_write_l1(uint32_t rd, uint32_t lscr, uint32_t out_addr, uint3
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t NP = get_compile_time_arg_val(1);
-    constexpr auto w_args = TensorAccessorArgs<2>();
+    constexpr auto w_args = TensorAccessorArgs<3>();
 
     constexpr uint32_t cb_y2 = 3, cb_y3 = 4, cb_w = 5, cb_one = 6;
     constexpr uint32_t cb_out_x = 16, cb_out_h = 17, cb_wscr = 18;
@@ -119,8 +119,19 @@ void kernel_main() {
     const uint32_t lscr_h = lscr_x + n_own * rar2_w::BF_TILE;
     const uint32_t lwscr  = lscr_h + n_own * rar2_w::BF_TILE;
 
-    rar2_w::read_vec_direct<KT, NP, 2u * KT>(y_addr, get_write_ptr(cb_y2), z);
-    rar2_w::read_vec_direct<KT, NP, 3u * KT>(y_addr, get_write_ptr(cb_y3), z);
+    if constexpr (get_compile_time_arg_val(2) != 0) {
+        uint32_t bank = (2u * NP) % NUM_L1_BANKS;
+        uint32_t offset = (2u * NP / NUM_L1_BANKS) * rar2_w::BF_TILE;
+        for (uint32_t cb = cb_y2; cb <= cb_y3; ++cb) {
+            for (uint32_t t = 0; t < NP; ++t) {
+                noc_async_read(rar2_w::next_l1_addr(y_addr, bank, offset),
+                               get_write_ptr(cb) + t * rar2_w::BF_TILE, rar2_w::BF_TILE);
+            }
+        }
+    } else {
+        rar2_w::read_vec_direct<KT, NP, 2u * KT>(y_addr, get_write_ptr(cb_y2), z);
+        rar2_w::read_vec_direct<KT, NP, 3u * KT>(y_addr, get_write_ptr(cb_y3), z);
+    }
     for (uint32_t i = 0; i < n_own; ++i) {
         noc_async_read(w_acc.get_noc_addr(t0 + i), lwscr + i * 64u, 64u);
     }

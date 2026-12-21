@@ -48,7 +48,8 @@ void kernel_main() {
     constexpr uint32_t N_CHIPS = get_compile_time_arg_val(2);  // 1 or 4
     constexpr bool DO_NORM = get_compile_time_arg_val(3) != 0;
     constexpr bool HAS_RES = get_compile_time_arg_val(4) != 0;
-    constexpr auto y_args = TensorAccessorArgs<5>();
+    constexpr bool PACKED = get_compile_time_arg_val(5) != 0;
+    constexpr auto y_args = TensorAccessorArgs<6>();
     constexpr auto x_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
@@ -82,7 +83,10 @@ void kernel_main() {
         for (uint32_t c = 0; c < N_CHIPS; ++c) {
             const uint32_t base_c = lyscr + c * n_own * 128u;
             for (uint32_t i = 0; i < n_own; ++i) {
-                const uint64_t ya = y_acc.get_noc_addr(c * KT + t0 + i);
+                const uint32_t t = t0 + i;
+                const uint32_t page = PACKED ? c * ((KT + 31u) >> 5) + (t >> 5) : c * KT + t;
+                const uint32_t off = PACKED ? ((t & 16u) * 64u + (t & 15u) * 32u) : 0u;
+                const uint64_t ya = y_acc.get_noc_addr(page) + off;
                 noc_async_read(ya, base_c + i * 128u, 32);
                 noc_async_read(ya + 512u, base_c + i * 128u + 64u, 32);
             }

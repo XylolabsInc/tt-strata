@@ -840,6 +840,41 @@ def _grid_coords(dev, n: int, *, skip_zero: bool = False):
     raise RuntimeError(f"Need {n} cores on grid {g.x}x{g.y}")
 
 
+def pack_decode_row(y):
+    """Pack [1,1,1,H] into ceil(H/1024) dense BF16 tiles, zeroing the tail."""
+    import ttnn
+
+    dev = y.device()
+    kt = int(y.shape[-1]) // TILE
+    nt = (kt + TILE - 1) // TILE
+    packed = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, TILE, nt * TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+        dev, ttnn.L1_MEMORY_CONFIG,
+    )
+    coords = _grid_coords(dev, nt)
+    key = ("pack_decode_row", _dev_key(dev), kt, str(y.memory_config()))
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        ct = [kt]
+        for tensor in (y, packed):
+            ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[ttnn.KernelDescriptor(
+                kernel_source=_src("bh_pack_decode_row.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=cr, compile_time_args=ct, runtime_args=ttnn.RuntimeArgs(),
+                config=ttnn.ReaderConfigDescriptor(),
+            )],
+            semaphores=[], cbs=[_cb(cr, 0, ttnn.bfloat16, BF_TILE, 1)],
+        )
+        _PROGRAMS[key] = prog
+    for i, c in enumerate(coords):
+        prog.kernels[0].runtime_args[c.x][c.y] = [y.buffer_address(), packed.buffer_address(), i]
+    ttnn.generic_op([y, packed], prog)
+    return packed
+
+
 def reduce_add_rmsnorm(
     y_in,
     x_res,
@@ -900,7 +935,7 @@ def reduce_add_rmsnorm(
             _cb(cr, 17, ttnn.bfloat16, BF_TILE, max_nd),             # cb_out_h
             _cb(cr, 18, ttnn.bfloat16, BF_TILE, 2 * max_own),        # cb_wscr
         ]
-        ct_r = [kt, np_cnt, n_chips, 1, 1]
+        ct_r = [kt, np_cnt, n_chips, 1, 1, 0]
         for t in (y_in, x_res, w_norm):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_w = [1]
@@ -952,13 +987,14 @@ def reduce_add_rmsnorm(
     return x_new, h_norm
 
 
-def reduce4(y_all, *, x_res=None, cores: int = 16, memory_config=None):
+def reduce4(y_all, *, x_res=None, cores: int = 16, memory_config=None, packed_width=None):
     """0-sem multicore ultra-fast L1 reduce4: y0 + y1 + y2 + y3 (+ optional x_res) -> [1,1,1,H] L1!"""
     import ttnn
     dev = y_all.device()
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
-    H = int(y_all.shape[-1]) // 4
-    assert int(y_all.shape[-1]) == 4 * H and H % TILE == 0
+    H = int(y_all.shape[-1]) // 4 if packed_width is None else packed_width
+    expected = H if packed_width is None else ((H + 1023) // 1024) * TILE
+    assert int(y_all.shape[-1]) == 4 * expected and H % TILE == 0
     kt = H // TILE
     nc = min(int(cores), kt)
     has_res = 1 if x_res is not None else 0
@@ -966,7 +1002,7 @@ def reduce4(y_all, *, x_res=None, cores: int = 16, memory_config=None):
 
     y_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
 
-    key = ("bh_r4", _dev_key(dev), H, nc, has_res, str(y_all.memory_config()), str(x_ref.memory_config()), str(mc))
+    key = ("bh_r4", _dev_key(dev), H, nc, has_res, packed_width, str(y_all.memory_config()), str(x_ref.memory_config()), str(mc))
     prog = _PROGRAMS.get(key)
     coords = _grid_coords(dev, nc)
     q, rem = divmod(kt, nc)
@@ -989,7 +1025,7 @@ def reduce4(y_all, *, x_res=None, cores: int = 16, memory_config=None):
             _cb(cr, 16, ttnn.bfloat16, BF_TILE, max_nd),
             _cb(cr, 18, ttnn.bfloat16, BF_TILE, max_own),
         ]
-        ct_r = [kt, 1, 4, 0, has_res]
+        ct_r = [kt, 1, 4, 0, has_res, int(packed_width is not None)]
         for t in (y_all, x_ref, y_all):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_w = [0]
@@ -1565,18 +1601,22 @@ def reduce_add_rmsnorm_v2(
     *,
     cores: int | None = None,
     memory_config=None,
+    packed=False,
 ):
     """Dual-NOC zero-copy direct-to-dense 0-sem Fused Reduce4 + Residual Add + RMSNorm -> (x_new, h_norm) in L1!"""
     import ttnn
     dev = y_all.device()
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     H = int(x_res.shape[-1])
-    assert int(y_all.shape[-1]) == 4 * H and H % TILE == 0
+    expected = ((H + 1023) // 1024) * TILE if packed else H
+    assert int(y_all.shape[-1]) == 4 * expected and H % TILE == 0
     if (
         y_all.memory_config().buffer_type != ttnn.BufferType.L1
         or x_res.memory_config().buffer_type != ttnn.BufferType.L1
         or mc.buffer_type != ttnn.BufferType.L1
     ):
+        if packed:
+            raise ValueError("Packed RMSNorm requires interleaved L1 tensors")
         return reduce_add_rmsnorm(y_all, x_res, w_norm, eps, n_chips=4, cores=(cores or 16), memory_config=mc)
 
     kt = H // TILE
@@ -1615,7 +1655,7 @@ def reduce_add_rmsnorm_v2(
     h_norm = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
 
     key = (
-        "bh_rar_v2", _dev_key(dev), H, nc, tuple(slices),
+        "bh_rar_v2", _dev_key(dev), H, nc, tuple(slices), packed,
         str(y_all.memory_config()), str(x_res.memory_config()), str(w_norm.memory_config()), str(mc),
     )
     prog = _PROGRAMS.get(key)
@@ -1643,8 +1683,8 @@ def reduce_add_rmsnorm_v2(
             _cb(cr, 17, ttnn.bfloat16, BF_TILE, 1),             # cb_out_h
             _cb(cr, 18, ttnn.bfloat16, BF_TILE, 2 * max_own + 1), # cb_wscr
         ]
-        ct_r = [kt, np_cnt]
-        ct_w = [kt, np_cnt] + list(ttnn.TensorAccessorArgs(w_norm).get_compile_time_args())
+        ct_r = [kt, np_cnt, int(packed)]
+        ct_w = [kt, np_cnt, int(packed)] + list(ttnn.TensorAccessorArgs(w_norm).get_compile_time_args())
         ct_c = [np_cnt]
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, (t0, cnt) in zip(coords, slices):

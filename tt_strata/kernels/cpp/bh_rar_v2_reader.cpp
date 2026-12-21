@@ -75,8 +75,18 @@ void kernel_main() {
     cb_reserve_back(cb_y1, NP);
     cb_reserve_back(cb_x, NP);
 
-    rar2_r::read_vec_direct<KT, NP, 0u>(y_addr, get_write_ptr(cb_y0), z);
-    rar2_r::read_vec_direct<KT, NP, KT>(y_addr, get_write_ptr(cb_y1), z);
+    if constexpr (get_compile_time_arg_val(2) != 0) {
+        uint32_t bank = 0, offset = 0;
+        for (uint32_t cb = cb_y0; cb <= cb_y1; ++cb) {
+            for (uint32_t t = 0; t < NP; ++t) {
+                noc_async_read(rar2_r::next_l1_addr(y_addr, bank, offset),
+                               get_write_ptr(cb) + t * rar2_r::BF_TILE, rar2_r::BF_TILE);
+            }
+        }
+    } else {
+        rar2_r::read_vec_direct<KT, NP, 0u>(y_addr, get_write_ptr(cb_y0), z);
+        rar2_r::read_vec_direct<KT, NP, KT>(y_addr, get_write_ptr(cb_y1), z);
+    }
     rar2_r::read_vec_direct<KT, NP, 0u>(x_addr, get_write_ptr(cb_x), z);
 
     noc_async_read_barrier();

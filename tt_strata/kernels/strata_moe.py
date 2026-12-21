@@ -1601,6 +1601,33 @@ def _ccl_kw(default_mc):
     return kw
 
 
+def _packable_row(y):
+    return (
+        os.environ.get("STRATA_PACK_DECODE_CCL") == "1"
+        and tuple(y.shape[:-1]) == (1, 1, 1)
+        and 0 < int(y.shape[-1]) <= 16384
+        and int(y.shape[-1]) % TILE == 0
+        and y.layout == ttnn.TILE_LAYOUT
+        and y.dtype == ttnn.bfloat16
+        and not y.is_sharded()
+    )
+
+
+def _gather_partials(y, mc, *, can_pack=True):
+    """Gather rank-local partials for a reduction, consuming the input."""
+    packed_width = None
+    if can_pack and mc == ttnn.L1_MEMORY_CONFIG and _packable_row(y):
+        from tt_strata.kernels import bh_fast_aux as fa
+
+        packed_width = int(y.shape[-1])
+        packed = fa.pack_decode_row(y)
+        ttnn.deallocate(y)
+        y = packed
+    gathered = ttnn.all_gather(y, dim=3, **_ccl_kw(mc))
+    ttnn.deallocate(y)
+    return gathered, packed_width
+
+
 def reduce_sum_mesh(y_part, chips: int, *, memory_config=None):
     """Exact sum-reduce across a 1 x chips mesh (chips in (1, 2, 4)) for [1, 1, R, H] TILE tensor."""
     import os
@@ -1613,11 +1640,10 @@ def reduce_sum_mesh(y_part, chips: int, *, memory_config=None):
     if ccl_mode == "ag_r4" and chips == 4 and R == 1:
         from tt_strata.kernels import bh_fast_aux as fa
         ag_mc = ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG
-        y_all = ttnn.all_gather(y_part, dim=3, **_ccl_kw(ag_mc))
-        ttnn.deallocate(y_part)
-        H = int(y_all.shape[-1]) // 4
+        H = int(y_part.shape[-1])
+        y_all, packed_width = _gather_partials(y_part, ag_mc)
         nc = 24 if H >= 3840 else 16
-        y_sum = fa.reduce4(y_all, cores=nc, memory_config=mc)
+        y_sum = fa.reduce4(y_all, cores=nc, memory_config=mc, packed_width=packed_width)
         ttnn.deallocate(y_all)
         return y_sum
     if ccl_mode in ("native", "native_ring") or os.environ.get("STRATA_NATIVE_ALL_REDUCE", "0") == "1":
@@ -1669,11 +1695,10 @@ def reduce_add_mesh(y_part, x_res, chips: int, *, memory_config=None):
     if ccl_mode == "ag_r4" and chips == 4 and R == 1:
         from tt_strata.kernels import bh_fast_aux as fa
         ag_mc = ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG
-        y_all = ttnn.all_gather(y_part, dim=3, **_ccl_kw(ag_mc))
-        ttnn.deallocate(y_part)
-        H = int(y_all.shape[-1]) // 4
+        H = int(y_part.shape[-1])
+        y_all, packed_width = _gather_partials(y_part, ag_mc)
         nc = 24 if H >= 3840 else 16
-        out = fa.reduce4(y_all, x_res=x_res, cores=nc, memory_config=mc)
+        out = fa.reduce4(y_all, x_res=x_res, cores=nc, memory_config=mc, packed_width=packed_width)
         ttnn.deallocate(y_all)
         return out
     y_sum = reduce_sum_mesh(y_part, chips, memory_config=mc)
@@ -1699,13 +1724,16 @@ def reduce_add_rmsnorm_mesh(y_part, x_res, w_norm, eps: float, chips: int, *, co
     import os
     ccl_l1 = (os.environ.get("STRATA_CCL_L1", "0") == "1")
     mc = memory_config or (ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG)
-    y_all = all_gather_mesh(y_part, chips, memory_config=mc)
     from tt_strata.kernels import bh_fast_aux as fa
     if chips == 4 and os.environ.get("STRATA_RAR_V2", "0") == "1":
+        y_all, packed_width = _gather_partials(y_part, mc, can_pack=x_res.memory_config() == ttnn.L1_MEMORY_CONFIG)
         nc_env = os.environ.get("STRATA_RAR_CORES", "").strip()
         nc_arg = int(cores) if cores is not None else (int(nc_env) if nc_env else None)
-        x_new, h_norm = fa.reduce_add_rmsnorm_v2(y_all, x_res, w_norm, eps, cores=nc_arg, memory_config=mc)
+        x_new, h_norm = fa.reduce_add_rmsnorm_v2(
+            y_all, x_res, w_norm, eps, cores=nc_arg, memory_config=mc, packed=packed_width is not None
+        )
     else:
+        y_all = all_gather_mesh(y_part, chips, memory_config=mc)
         nc = int(cores if cores is not None else os.environ.get("STRATA_RAR_CORES", "32"))
         x_new, h_norm = fa.reduce_add_rmsnorm(y_all, x_res, w_norm, eps, n_chips=chips, cores=nc, memory_config=mc)
     ttnn.deallocate(y_all)

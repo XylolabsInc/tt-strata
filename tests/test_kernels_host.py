@@ -125,6 +125,7 @@ def test_all_device_kernel_sources_inline_self_contained(monkeypatch):
         "bh_clamped_swiglu_writer.cpp",
         "bh_gated_add.cpp",
         "bh_local_max16.cpp",
+        "bh_pack_decode_row.cpp",
         "bh_reduce_add_rmsnorm_reader.cpp",
         "bh_reduce_add_rmsnorm_writer.cpp",
         "bh_rar_v2_reader.cpp",
@@ -153,3 +154,33 @@ def test_all_device_kernel_sources_inline_self_contained(monkeypatch):
     # Ensure no kernel module uses .resolve().parent / (breaks symlinked installs/caches)
     for py in (ROOT / "tt_strata/kernels").glob("*.py"):
         assert ".resolve().parent" not in py.read_text(), py.name
+
+
+def test_decode_row_gather_guards_and_ownership(monkeypatch):
+    from types import SimpleNamespace
+
+    tt = MagicMock()
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.delitem(sys.modules, "tt_strata.kernels.strata_moe", raising=False)
+    sm = importlib.import_module("tt_strata.kernels.strata_moe")
+    from tt_strata.kernels import bh_fast_aux
+
+    pack = MagicMock()
+    monkeypatch.setattr(bh_fast_aux, "pack_decode_row", pack)
+    row = SimpleNamespace(shape=(1, 1, 1, 2560), layout=tt.TILE_LAYOUT, dtype=tt.bfloat16, is_sharded=lambda: False)
+    monkeypatch.delenv("STRATA_PACK_DECODE_CCL", raising=False)
+    assert not sm._packable_row(row)
+    monkeypatch.setenv("STRATA_PACK_DECODE_CCL", "1")
+    for change in (dict(shape=(1, 1, 32, 2560)), dict(shape=(1, 1, 1, 2570)),
+                   dict(dtype=tt.float32), dict(layout=tt.ROW_MAJOR_LAYOUT), dict(is_sharded=lambda: True)):
+        assert not sm._packable_row(SimpleNamespace(**(vars(row) | change)))
+    for mc, enabled in ((tt.DRAM_MEMORY_CONFIG, True), (tt.L1_MEMORY_CONFIG, False)):
+        _, width = sm._gather_partials(row, mc, can_pack=enabled)
+        assert width is None and tt.all_gather.call_args.args == (row,)
+    pack.assert_not_called()
+    tt.deallocate.reset_mock()
+    out, width = sm._gather_partials(row, tt.L1_MEMORY_CONFIG)
+    assert out is tt.all_gather.return_value and width == 2560
+    pack.assert_called_once_with(row)
+    assert tt.all_gather.call_args.args == (pack.return_value,)
+    assert [c.args[0] for c in tt.deallocate.call_args_list] == [row, pack.return_value]
