@@ -1860,12 +1860,21 @@ class BlackholeSinkhornMHC:
         ttnn.deallocate(hyper_4xh); ttnn.deallocate(branch_1xh); ttnn.deallocate(post_4x1); ttnn.deallocate(comb_t_4x4)
         return out
 
-    def inject_reduce4(self, hyper_4xh, y_all_1x4h, post_4x1, comb_t_4x4):
+    def gather_inject_reduce4(self, hyper_4xh, y_local, post_4x1, comb_t_4x4):
+        """Consume one partial row per rank and fold the reduction into mHC."""
+        from tt_strata.kernels import strata_moe as sm
+
+        gathered, width = sm._gather_partials(y_local, sm.ccl_mem_cfg())
+        return self.inject_reduce4(hyper_4xh, gathered, post_4x1, comb_t_4x4, packed=width is not None)
+
+    def inject_reduce4(self, hyper_4xh, y_all_1x4h, post_4x1, comb_t_4x4, *, packed=False):
         import os as _os, ttnn
         from tt_strata.kernels import bh_fast_aux
         imc = ttnn.L1_MEMORY_CONFIG if _os.environ.get("STRATA_MHC_L1", "0") == "1" else None
         nc = int(_os.environ.get("STRATA_MHC_MIX_CORES", "64"))
-        out = bh_fast_aux.mhc_inject_reduce4(hyper_4xh, y_all_1x4h, post_4x1, comb_t_4x4, cores=nc, memory_config=imc)
+        out = bh_fast_aux.mhc_inject_reduce4(
+            hyper_4xh, y_all_1x4h, post_4x1, comb_t_4x4, cores=nc, memory_config=imc, packed=packed,
+        )
         ttnn.deallocate(hyper_4xh); ttnn.deallocate(y_all_1x4h); ttnn.deallocate(post_4x1); ttnn.deallocate(comb_t_4x4)
         return out
 

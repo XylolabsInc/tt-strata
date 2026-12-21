@@ -301,7 +301,6 @@ class Glm53DecoderLayer:
 
     def decode_step(self, hyper_4xh, cur_pos, idx_pos, mask_row):
         import ttnn
-        from tensix_runner import ops
         from . import bh_tp4_ops as tp4
         from tt_strata.kernels import strata_moe as sm
         fuse_r4 = (self.chips == 4 and os.environ.get("STRATA_FUSED_MHC_R4", "0") == "1" and os.environ.get("STRATA_CCL_MODE", "").strip().lower() == "ag_r4")
@@ -310,8 +309,7 @@ class Glm53DecoderLayer:
         if fuse_r4:
             ya_loc = self.attn.decode(ha, cur_pos, idx_pos, mask_row, reduce=False) if self.is_mla else self.attn.decode(ha, reduce=False)
             ttnn.deallocate(ha)
-            y_all = tp4.all_gather_mesh(ya_loc, self.chips)
-            hyper_4xh = self.attn_hc.inject_reduce4(hyper_4xh, y_all, post_a, comb_a)
+            hyper_4xh = self.attn_hc.gather_inject_reduce4(hyper_4xh, ya_loc, post_a, comb_a)
         else:
             ya = self.attn.decode(ha, cur_pos, idx_pos, mask_row) if self.is_mla else self.attn.decode(ha)
             ttnn.deallocate(ha)
@@ -325,8 +323,7 @@ class Glm53DecoderLayer:
             else:
                 ym_loc = self.mlp.forward_partial(hm, rows=1, out_mc=sm.ccl_mem_cfg())
             ttnn.deallocate(hm)
-            y_all = tp4.all_gather_mesh(ym_loc, self.chips)
-            hyper_4xh = self.ffn_hc.inject_reduce4(hyper_4xh, y_all, post_m, comb_m)
+            hyper_4xh = self.ffn_hc.gather_inject_reduce4(hyper_4xh, ym_loc, post_m, comb_m)
         else:
             ym = self.mlp.decode(hm) if self.is_moe else self.mlp(hm, rows=1)
             ttnn.deallocate(hm)

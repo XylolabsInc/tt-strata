@@ -8,7 +8,8 @@
 void kernel_main() {
     constexpr uint32_t N_BRANCH = get_compile_time_arg_val(0);  // 0, 1, or 4
     constexpr uint32_t KT = get_compile_time_arg_val(1);        // H / 32 (used when N_BRANCH > 1)
-    constexpr auto a_args = TensorAccessorArgs<2>();
+    constexpr bool PACKED = get_compile_time_arg_val(2) != 0;
+    constexpr auto a_args = TensorAccessorArgs<3>();
     constexpr auto h_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto p_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto b_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
@@ -47,7 +48,30 @@ void kernel_main() {
             const uint32_t ti = t0 + i;
             noc_async_read_page(ti, h_acc, lh);
             for (uint32_t r = 0; r < N_BRANCH; ++r) {
-                noc_async_read_page(r * KT + ti, b_acc, lh + (1u + r) * BF_TILE);
+                const uint32_t dst = lh + (1u + r) * BF_TILE;
+                if constexpr (PACKED) {
+                    // matmul_tiles consumes the entire tile. Zero the unused rows
+                    // once for each slot in the double-buffered input CB.
+                    if (i < 2) {
+                        const uint64_t zero = get_noc_addr(MEM_ZEROS_BASE);
+                        for (uint32_t off = 0; off < BF_TILE; off += MEM_ZEROS_SIZE) {
+                            const uint32_t size = BF_TILE - off < MEM_ZEROS_SIZE ? BF_TILE - off : MEM_ZEROS_SIZE;
+                            noc_async_read(zero, dst + off, size);
+                        }
+                    }
+                } else {
+                    noc_async_read_page(r * KT + ti, b_acc, dst);
+                }
+            }
+            if constexpr (PACKED) {
+                if (i < 2) noc_async_read_barrier();
+                const uint32_t offset = (ti & 16u) * 64u + (ti & 15u) * 32u;
+                for (uint32_t r = 0; r < N_BRANCH; ++r) {
+                    const uint64_t src = b_acc.get_noc_addr(r * ((KT + 31u) >> 5) + (ti >> 5)) + offset;
+                    const uint32_t dst = lh + (1u + r) * BF_TILE;
+                    noc_async_read(src, dst, 32u);
+                    noc_async_read(src + 512u, dst + 512u, 32u);
+                }
             }
             noc_async_read_barrier();
             cb_push_back(cb_h, NH);

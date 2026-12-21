@@ -365,7 +365,7 @@ def mhc_rms_flat(hyper_4xh, eps: float, *, hc: int = 4, cores: int = 32, memory_
     return y
 
 
-def _mhc_mix_op(a_tile, hyper_4xh, *, post_tile=None, branch_1xh=None, n_branch: int | None = None, out_rows: int = 1, cores: int = 32, memory_config=None):
+def _mhc_mix_op(a_tile, hyper_4xh, *, post_tile=None, branch_1xh=None, n_branch: int | None = None, out_rows: int = 1, cores: int = 32, memory_config=None, packed=False):
     import ttnn
 
     dev = hyper_4xh.device()
@@ -373,6 +373,9 @@ def _mhc_mix_op(a_tile, hyper_4xh, *, post_tile=None, branch_1xh=None, n_branch:
     nb = (int(n_branch) if n_branch is not None else (1 if has_branch else 0)) if has_branch else 0
     h_dim = int(hyper_4xh.shape[-1])
     kt = h_dim // TILE
+    if packed:
+        if nb != 4 or tuple(branch_1xh.shape) != (1, 1, TILE, 4 * ((kt + 31) // 32) * TILE):
+            raise ValueError("Expected four packed decode rows for mHC injection")
     mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, out_rows, h_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
 
@@ -391,6 +394,7 @@ def _mhc_mix_op(a_tile, hyper_4xh, *, post_tile=None, branch_1xh=None, n_branch:
     key = (
         "bh_mhc_mix_v2",
         _dev_key(dev),
+        packed,
         int(nb),
         int(kt),
         int(nc),
@@ -410,7 +414,7 @@ def _mhc_mix_op(a_tile, hyper_4xh, *, post_tile=None, branch_1xh=None, n_branch:
             _cb(crs, 1, ttnn.bfloat16, BF_TILE, 2 * nh),
             _cb(crs, 16, ttnn.bfloat16, BF_TILE, 2),
         ]
-        ct_r = [int(nb), int(kt)]
+        ct_r = [int(nb), int(kt), int(packed)]
         for t in (a_tile, hyper_4xh, p_t, b_t):
             ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_w = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
@@ -487,10 +491,10 @@ def mhc_inject(hyper_4xh, branch_1xh, post_col, comb_t, *, cores: int = 32, memo
     )
 
 
-def mhc_inject_reduce4(hyper_4xh, y_all_1x4h, post_col, comb_t, *, cores: int = 64, memory_config=None):
+def mhc_inject_reduce4(hyper_4xh, y_all_1x4h, post_col, comb_t, *, cores: int = 64, memory_config=None, packed=False):
     """0-semaphore FPU fused 4-chip reduce4 + inject: comb_t @ hyper + post_col @ sum_r(y_all[r]) -> [1,1,4,H]."""
     return _mhc_mix_op(
-        comb_t, hyper_4xh, post_tile=post_col, branch_1xh=y_all_1x4h, n_branch=4,
+        comb_t, hyper_4xh, post_tile=post_col, branch_1xh=y_all_1x4h, n_branch=4, packed=packed,
         out_rows=int(hyper_4xh.shape[-2]), cores=cores, memory_config=memory_config,
     )
 

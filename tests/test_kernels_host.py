@@ -190,3 +190,22 @@ def test_decode_row_gather_guards_and_ownership(monkeypatch):
     pack.assert_called_once_with(row)
     assert tt.all_gather.call_args.args == (pack.return_value,)
     assert [c.args[0] for c in tt.deallocate.call_args_list] == [row, pack.return_value]
+
+
+def test_mhc_partial_gather_forwards_layout(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ttnn", MagicMock())
+    from tt_strata.kernels import strata_moe as sm
+    from tt_strata.runners.bh_kda_mla import BlackholeSinkhornMHC
+
+    hc = BlackholeSinkhornMHC.__new__(BlackholeSinkhornMHC)
+    inject = MagicMock()
+    monkeypatch.setattr(hc, "inject_reduce4", inject)
+    mc, local, gathered, hyper, post, comb = (object() for _ in range(6))
+    monkeypatch.setattr(sm, "ccl_mem_cfg", lambda: mc)
+    for width in (None, 4096):
+        gather = MagicMock(return_value=(gathered, width))
+        monkeypatch.setattr(sm, "_gather_partials", gather)
+        result = hc.gather_inject_reduce4(hyper, local, post, comb)
+        assert result is inject.return_value
+        gather.assert_called_once_with(local, mc)
+        inject.assert_called_with(hyper, gathered, post, comb, packed=width is not None)
