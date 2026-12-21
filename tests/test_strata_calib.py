@@ -288,3 +288,46 @@ def test_calib_store_subset_lookup():
     assert torch.equal(qq.long(), q[1]) and torch.equal(ss, s[1])
     with pytest.raises(KeyError):
         calib_expert_codes(st, "w1", CODEC_S3K, 4)
+
+
+def test_calibrated_store_end_to_end_beats_rtn_pack(tmp_path):
+    """Hessians -> build_calib_store -> pack_moe_sublayer_ep4: the packed experts carry the calibrated codes, with
+    the same file sizes as the RTN pack and a lower Hessian loss than the RTN fast path for every expert."""
+    from tt_strata.format.strata_calib import calib_expert_codes
+    from tt_strata.format.tensix_format import fwht128_and_quantize_strata
+    from tt_strata.packers.pack_nemochonk_flash import pack_moe_sublayer_ep4, unpack_mxfp4
+    from tt_strata.quant.calib_store import build_calib_store, rotate_hessian
+
+    E, H, I_full, n_slices = 4, 256, 1024, 2
+    gen = torch.Generator().manual_seed(11)
+    raw = {}
+    for e in range(E):
+        raw[f"layers.3.experts.{e}.w1.weight"], raw[f"layers.3.experts.{e}.w1.weight_scale"] = _mxfp4_random(I_full, H, gen)
+        raw[f"layers.3.experts.{e}.w2.weight"], raw[f"layers.3.experts.{e}.w2.weight_scale"] = _mxfp4_random(H, I_full, gen)
+    w1 = torch.stack([unpack_mxfp4(raw[f"layers.3.experts.{e}.w1.weight"], raw[f"layers.3.experts.{e}.w1.weight_scale"]) for e in range(E)])
+    w2 = torch.stack([unpack_mxfp4(raw[f"layers.3.experts.{e}.w2.weight"], raw[f"layers.3.experts.{e}.w2.weight_scale"]) for e in range(E)])
+
+    def hess(k):
+        x = torch.randn((E, 3 * k, k), generator=gen) * torch.exp(torch.randn((E, 1, k), generator=gen))
+        return torch.bmm(x.transpose(1, 2), x) / x.shape[1]
+
+    h1, h2 = hess(H), hess(I_full)
+    codecs = [CODEC_S2K, CODEC_S3K, CODEC_S2K, CODEC_S2K]
+    codecs_dn = [CODEC_S2K, CODEC_S2K, CODEC_S3K, CODEC_S2K]
+    store = build_calib_store(3, w1, w2, h1, h2, {"w1": [1], "w2": [2]}, chunk=2, w2_slice=512, passes=1, cd_sweeps=1)
+    kw = dict(H=H, I_full=I_full, n_slices=n_slices, E=E, chips=1, banks=8, dn_cpb=1, workers=2, resume=False)
+    a, b = tmp_path / "rtn", tmp_path / "cal"
+    pack_moe_sublayer_ep4(None, 3, codecs, a, prefetched=dict(raw), codecs_dn=codecs_dn, **kw)
+    pack_moe_sublayer_ep4(None, 3, codecs, b, prefetched=dict(raw), codecs_dn=codecs_dn, calib_store=store, **kw)
+    for s in range(n_slices):
+        fa = (a / "experts" / f"layer_03_s{s}.mckp.bh_ep1.bin").read_bytes()
+        fb = (b / "experts" / f"layer_03_s{s}.mckp.bh_ep1.bin").read_bytes()
+        assert len(fa) == len(fb) and fa != fb
+    for e in range(E):
+        for proj, w, h, cd in (("w1", w1, h1, codecs[e]), ("w2", w2, h2, codecs_dn[e])):
+            wr, hr = fwht128(w[e]), rotate_hessian(h[e : e + 1])
+            q, sc = calib_expert_codes(store, proj, cd, e)
+            q0, s0 = fwht128_and_quantize_strata(w[e], cd)
+            lc = row_loss((wr - dequant(q, sc, cd)).unsqueeze(0), hr).sum()
+            l0 = row_loss((wr - dequant(q0, bf16_exact(s0), cd)).unsqueeze(0), hr).sum()
+            assert float(lc) < float(l0), (e, proj, float(lc), float(l0))
