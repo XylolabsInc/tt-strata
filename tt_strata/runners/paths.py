@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 
@@ -49,12 +50,14 @@ def mesh_graph_descriptor_dir() -> str:
     env = os.environ.get("TENSIX_MGD_DIR", "").strip()
     if env:
         return env
+    # Runners resolve defaults during import, before a mesh is acquired.
     try:
-        import ttnn
-
-        return str(Path(ttnn.__file__).resolve().parent / "tt_metal" / "fabric" / "mesh_graph_descriptors")
-    except Exception:
+        spec = find_spec("ttnn")
+    except (ImportError, ValueError):
         return ""
+    if spec is None or not spec.origin:
+        return ""
+    return str(Path(spec.origin).resolve().parent / "tt_metal" / "fabric" / "mesh_graph_descriptors")
 
 
 def default_1x4_mgd(override: str | None = None) -> str:

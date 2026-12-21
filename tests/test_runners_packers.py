@@ -4,6 +4,7 @@
 
 import ast
 import inspect
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,17 @@ def test_paths_env_and_overrides(monkeypatch, tmp_path):
     assert paths.default_cache_dir("s0") == str(tmp_path / "cache" / "s0")
     assert paths.default_store_dir("m") == str(tmp_path / "stores" / "m")
     assert paths.default_results_path("out.json") == str(tmp_path / "results" / "out.json")
+
+
+def test_descriptor_lookup_does_not_initialize_ttnn(monkeypatch, tmp_path):
+    monkeypatch.delenv("TENSIX_MGD_DIR", raising=False)
+    monkeypatch.delitem(sys.modules, "ttnn", raising=False)
+    package = tmp_path / "ttnn"
+    package.mkdir()
+    (package / "__init__.py").write_text("raise AssertionError('unexpected device import')")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert paths.mesh_graph_descriptor_dir() == str(package / "tt_metal" / "fabric" / "mesh_graph_descriptors")
+    assert "ttnn" not in sys.modules
 
 
 def test_stage_specs_across_models_and_modes(tmp_path):
