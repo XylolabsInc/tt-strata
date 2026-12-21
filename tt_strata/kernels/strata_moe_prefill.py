@@ -56,7 +56,9 @@ def _cb(cores, index: int, dtype, page_size: int, pages: int):
     )
 
 
-def _fwht128_batched_tile(x_tile, h128, *, rows_pad: int, dim: int, tiled_output: bool = False):
+def _fwht128_batched_tile(
+    x_tile, h128, *, rows_pad: int, dim: int, tiled_output: bool = False, deallocate_input: bool = False,
+):
     """Apply FWHT independently to each 128-column group of a padded batch."""
     n_blk = dim // 128
     mat_shape = (1, rows_pad // TILE, TILE * n_blk, 128)
@@ -75,6 +77,9 @@ def _fwht128_batched_tile(x_tile, h128, *, rows_pad: int, dim: int, tiled_output
         t_in = ttnn.experimental.view(x_tile, mat_shape)
     else:
         rm = ttnn.to_layout(x_tile, ttnn.ROW_MAJOR_LAYOUT)
+        if deallocate_input:
+            # The row-major copy now owns the data. Free the bucket before retiling.
+            ttnn.deallocate(x_tile)
         r4 = ttnn.reshape(rm, mat_shape)
         t_in = ttnn.to_layout(r4, ttnn.TILE_LAYOUT)
         ttnn.deallocate(rm)
@@ -86,7 +91,9 @@ def _fwht128_batched_tile(x_tile, h128, *, rows_pad: int, dim: int, tiled_output
     )
     t_out = ttnn.matmul(t_in, h128, compute_kernel_config=ck)
     if tile_view:
-        # t_in aliases the caller's input. Only release independent buffers.
+        # t_in aliases x_tile until matmul consumes it.
+        if deallocate_input:
+            ttnn.deallocate(x_tile)
         out = ttnn.experimental.view(t_out, out_shape)
         if tiled_output:
             return out
@@ -393,8 +400,9 @@ def moe_prefill_bfp4_ep(
     h_bkt = _gate_up_bfp4_batch(x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit)
     ttnn.deallocate(x_rot_rm)
 
-    h_rot_bkt = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True)
-    ttnn.deallocate(h_bkt)
+    h_rot_bkt = _fwht128_batched_tile(
+        h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True, deallocate_input=True,
+    )
 
     y_bkt = _down_bfp4_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     ttnn.deallocate(h_rot_bkt)
@@ -641,8 +649,9 @@ def moe_prefill_mckp_ep(
     if own_pre:
         ttnn.deallocate(x_rot_rm)
 
-    h_rot_bkt = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True)
-    ttnn.deallocate(h_bkt)
+    h_rot_bkt = _fwht128_batched_tile(
+        h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True, deallocate_input=True,
+    )
 
     y_bkt = _down_mckp_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     ttnn.deallocate(h_rot_bkt)

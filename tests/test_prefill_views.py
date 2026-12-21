@@ -40,3 +40,37 @@ def test_grouped_tile_fwht(monkeypatch, cols, tiled):
     torch.testing.assert_close(out, (x.reshape(-1, 128) @ h).reshape_as(x))
     assert tt.to_layout.call_count == int(not tiled)
     assert all(call.args[0] is not xt for call in tt.deallocate.call_args_list)
+
+
+@pytest.mark.parametrize("use_view", [False, True])
+@pytest.mark.parametrize("own_input", [False, True])
+def test_fwht_input_lifetime(monkeypatch, use_view, own_input):
+    tt = MagicMock()
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    mod = importlib.import_module("tt_strata.kernels.strata_moe_prefill")
+    monkeypatch.setattr(mod, "ttnn", tt)
+    monkeypatch.setenv("STRATA_TILE_FWHT", str(int(use_view)))
+    x = MagicMock()
+    x.layout, x.shape = tt.TILE_LAYOUT, (1, 1, 64, 1792)
+    x.memory_config.return_value.is_sharded.return_value = False
+    events = []
+
+    def layout(value, _layout):
+        events.append("copy" if value is x else "reformat")
+        return MagicMock()
+
+    def release(value):
+        if value is x:
+            events.append("free")
+
+    tt.to_layout.side_effect = layout
+    tt.experimental.view.side_effect = lambda *args: MagicMock()
+    tt.matmul.side_effect = lambda *args, **kwargs: events.append("matmul") or MagicMock()
+    tt.deallocate.side_effect = release
+    mod._fwht128_batched_tile(x, MagicMock(), rows_pad=64, dim=1792, tiled_output=True, deallocate_input=own_input)
+    assert events.count("free") == int(own_input)
+    if own_input:
+        if use_view:
+            assert events == ["matmul", "free"]
+        else:
+            assert events[:3] == ["copy", "free", "reformat"]
