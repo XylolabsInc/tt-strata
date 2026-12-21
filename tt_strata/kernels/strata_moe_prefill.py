@@ -15,6 +15,7 @@ Eliminates the 512x serial token loop during pp512 by:
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import struct
 import sys
@@ -55,22 +56,52 @@ def _cb(cores, index: int, dtype, page_size: int, pages: int):
     )
 
 
-def _fwht128_batched_tile(x_tile, h128, *, rows_pad: int, dim: int):
-    """Exact ZERO-transpose batched FWHT-128 over [1, 1, rows_pad, dim] TILE tensor -> [1, 1, rows_pad, dim] RM."""
+def _fwht128_batched_tile(x_tile, h128, *, rows_pad: int, dim: int, tiled_output: bool = False):
+    """Apply FWHT independently to each 128-column group of a padded batch."""
     n_blk = dim // 128
-    # Contiguous zero-copy reshape: [rows_pad, dim] == [rows_pad // 32, 32 * n_blk, 128]!
-    rm = ttnn.to_layout(x_tile, ttnn.ROW_MAJOR_LAYOUT)
-    r4 = ttnn.reshape(rm, (1, rows_pad // TILE, TILE * n_blk, 128))
-    t_in = ttnn.to_layout(r4, ttnn.TILE_LAYOUT); ttnn.deallocate(rm)
+    mat_shape = (1, rows_pad // TILE, TILE * n_blk, 128)
+    out_shape = (1, 1, rows_pad, dim)
+    tile_view = (
+        os.environ.get("STRATA_TILE_FWHT", "0") == "1"
+        and rows_pad % TILE == dim % 128 == 0
+        and tuple(x_tile.shape) == out_shape
+        and x_tile.layout == ttnn.TILE_LAYOUT
+        and not x_tile.memory_config().is_sharded()
+    )
+    if tile_view:
+        # Four consecutive tiles cover 32 independent 128-element vectors.
+        # The view permutes whole vectors. The inverse view undoes this
+        # permutation because the same matrix acts on every vector.
+        t_in = ttnn.experimental.view(x_tile, mat_shape)
+    else:
+        rm = ttnn.to_layout(x_tile, ttnn.ROW_MAJOR_LAYOUT)
+        r4 = ttnn.reshape(rm, mat_shape)
+        t_in = ttnn.to_layout(r4, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(rm)
     ck = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
     )
-    t_out = ttnn.matmul(t_in, h128, compute_kernel_config=ck); ttnn.deallocate(t_in)
-    rm_o = ttnn.to_layout(t_out, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(t_out)
-    return ttnn.reshape(rm_o, (1, 1, rows_pad, dim))
+    t_out = ttnn.matmul(t_in, h128, compute_kernel_config=ck)
+    if tile_view:
+        # t_in aliases the caller's input. Only release independent buffers.
+        out = ttnn.experimental.view(t_out, out_shape)
+        if tiled_output:
+            return out
+        rm_o = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(t_out)
+        return rm_o
+    ttnn.deallocate(t_in)
+    rm_o = ttnn.to_layout(t_out, ttnn.ROW_MAJOR_LAYOUT)
+    ttnn.deallocate(t_out)
+    out = ttnn.reshape(rm_o, out_shape)
+    if not tiled_output:
+        return out
+    tiled = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(out)
+    return tiled
 
 
 def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: int):
@@ -291,7 +322,7 @@ def _scatter_add_buckets(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int, ma
         spans.append((c, c0, cnt))
         c0 += cnt
 
-    key = ("bh_moe_scatter", id(dev), ht, max_buckets, t_pad)
+    key = ("bh_moe_scatter", id(dev), ht, max_buckets, t_pad, str(y_bkt.memory_config()))
     prog = _PROGRAMS.get(key)
     yb_a, h_a, d_a, bw_a, yo_a = y_bkt.buffer_address(), hdr.buffer_address(), desc.buffer_address(), bw.buffer_address(), y_out.buffer_address()
     if prog is None:
@@ -362,9 +393,8 @@ def moe_prefill_bfp4_ep(
     h_bkt = _gate_up_bfp4_batch(x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit)
     ttnn.deallocate(x_rot_rm)
 
-    h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I)
+    h_rot_bkt = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True)
     ttnn.deallocate(h_bkt)
-    h_rot_bkt = ttnn.to_layout(h_rot_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(h_rot_rm)
 
     y_bkt = _down_bfp4_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     ttnn.deallocate(h_rot_bkt)
@@ -490,11 +520,20 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
     max_nc = max(s[2] for s in core_slices)
     assert max_nc <= 4
 
+    # The scatter reads this temporary exactly once. Limit L1 placement
+    # to the maximum tested 272 x 32 x 4096 BF16 bucket allocation on TP4.
+    use_l1 = (
+        os.environ.get("STRATA_MCKP_L1_BUCKETS", "0") == "1"
+        and int(P.get("chips", 1)) == 4
+        and max_buckets * H <= 272 * 4096
+        and I <= 1280
+    )
+    y_mc = ttnn.L1_MEMORY_CONFIG if use_l1 else ttnn.DRAM_MEMORY_CONFIG
     y_bkt = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+        ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, y_mc
     )
     work = sm._place_cores(dev, banks, cpb)
-    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt)
+    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt, str(y_mc))
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -602,9 +641,8 @@ def moe_prefill_mckp_ep(
     if own_pre:
         ttnn.deallocate(x_rot_rm)
 
-    h_rot_rm = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I)
+    h_rot_bkt = _fwht128_batched_tile(h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True)
     ttnn.deallocate(h_bkt)
-    h_rot_bkt = ttnn.to_layout(h_rot_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(h_rot_rm)
 
     y_bkt = _down_mckp_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     ttnn.deallocate(h_rot_bkt)
