@@ -1620,7 +1620,7 @@ def _ccl_kw(default_mc):
 def _packable_row(y):
     return (
         os.environ.get("STRATA_PACK_DECODE_CCL") == "1"
-        and tuple(y.shape[:-1]) == (1, 1, 1)
+        and tuple(y.shape)[:-1] == (1, 1, 1)
         and 0 < int(y.shape[-1]) <= 16384
         and int(y.shape[-1]) % TILE == 0
         and y.layout == ttnn.TILE_LAYOUT

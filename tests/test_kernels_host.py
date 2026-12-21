@@ -168,7 +168,12 @@ def test_decode_row_gather_guards_and_ownership(monkeypatch):
 
     pack = MagicMock()
     monkeypatch.setattr(bh_fast_aux, "pack_decode_row", pack)
-    row = SimpleNamespace(shape=(1, 1, 1, 2560), layout=tt.TILE_LAYOUT, dtype=tt.bfloat16, is_sharded=lambda: False)
+    class DeviceShape(tuple):
+        def __getitem__(self, index):
+            assert isinstance(index, int), "TTNN Shape only accepts integer indices"
+            return super().__getitem__(index)
+
+    row = SimpleNamespace(shape=DeviceShape((1, 1, 1, 2560)), layout=tt.TILE_LAYOUT, dtype=tt.bfloat16, is_sharded=lambda: False)
     monkeypatch.delenv("STRATA_PACK_DECODE_CCL", raising=False)
     assert not sm._packable_row(row)
     monkeypatch.setenv("STRATA_PACK_DECODE_CCL", "1")
