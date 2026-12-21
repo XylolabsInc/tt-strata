@@ -14,89 +14,97 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-Python-007ec6" alt="Language Python">
   <a href="https://huggingface.co/collections/Xylolabs/strata-quants-6b13c94c33d79537dc9e2c7d"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="#install-and-run"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Strata packs MoE weights in mixed precision and runs them across four Tenstorrent Blackhole chips. [Prepare the model store and mesh descriptor](#quick-start), then benchmark Ling.
+tt-strata runs large language models, most of them mixture-of-experts models above 100B parameters, on the four Blackhole p300c chips of a TT-QuietBox 2. Routed experts are packed with mixed-precision Strata codecs to fit the chips' DRAM; attention is split across the chips and each chip holds a quarter of the experts (TP4+EP4).
 
-```sh
-python -m tt_strata.runners.ling32_runner --store /path/to/ling32_store \
-  --cache-dir /path/to/ttnn-cache --mgd /path/to/p300_x2_1x4_mesh_graph_descriptor.textproto \
-  --mode tp4ep4 --fabric FABRIC_1D_RING --trace --bench
-```
+## Speedup over the first build
 
-Ling-3.2-air decoded [86.45 tokens/s](#measured-results-on-tt-quietbox-2) from an empty context on four Blackhole p300c chips, with BFP4_R experts, batch 1, traced decode and MTP off.
+Our first build (2026-12-12) ran each p300c board as a separate 2-chip mesh, passed activations between the boards through host shared memory and prefilled the MoE layers one token at a time. Since 2026-12-14 the runtime puts all four chips on one `1x4` ring, keeps activations on the device and batches prefill. Both builds use the same expert codecs on the same machine: 125 W per chip, traced decode, batch 1, MTP off.
 
-[Hugging Face collection](https://huggingface.co/collections/Xylolabs/strata-quants-6b13c94c33d79537dc9e2c7d) · [Xylolabs](https://xylolabs.com)
+| Model | Decode, empty context (tok/s) | Decode at 4,096 tokens (tok/s) | Prefill, 512 tokens (tok/s) | Decode energy, empty context (J/token) |
+|---|---:|---:|---:|---:|
+| Ling-3.2-air | 13.63 → 86.45 (6.34×) | 13.63 → 84.52 (6.20×) | 5.27 → 578.46 (110×) | 11.86 → 2.19 |
+| GLM-5.3-Flash | 6.29 → 27.18 (4.32×) | 6.26 → 26.64 (4.26×) | not measured → 220.23 | 26.28 → 7.22 |
+| Qwen3.8-Flash-Next | 30.40 → 61.34 (2.02×) | 30.01 → 60.07 (2.00×) | 6.73 → 444.76 (66×) | 5.64 → 3.20 |
 
-## Measured results on TT-QuietBox 2
+The other models below have no baseline measured: their first runs already used the current runtime.
 
-TT-QuietBox 2 (4 x Blackhole `p300c`, `1x4 FABRIC_1D_RING`, stock clocks, traced plain decode, batch 1, MTP off, `ttnn` 0.83.0, 4 Hz board `hwmon` telemetry), compared layer by layer against full-model PyTorch CPU FP32 references in [`tt_strata/verify/`](tt_strata/verify/). All three Wave 1 models match top-1 greedy CPU FP32 predictions (logits PCC: `0.9935` for `Qwen3.8-Flash-Next` with exact top-5 rank order, `0.9950` for `GLM-5.3-Flash`, `0.9796` for `Ling-3.2-air`).
+## Results
 
-| Model | Params | Expert Codec | Decode d0 (tok/s) | Decode d4096 (tok/s) | Prefill pp512 (tok/s) | Power d0 (W) | Energy d0 (J/tok) | DRAM (GiB/chip) | Final PCC | Top-5 |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `inclusionAI/Ling-3.2-air` | 100B+ (42L) | `BFP4_R` | 86.45 | 84.52 | 578.46 | 189.6 | 2.193 | 17.50 | 0.9908 | 5/5 |
-| `Qwen/Qwen3.8-Flash-Next` | 185B (48L) | `BFP4_R` + INT4 PLE | 61.34 | 60.07 | 444.76 | 196.4 | 3.202 | 25.39 | 0.9990 | 5/5 |
-| `zai-org/GLM-5.3-Flash` | 320B (45L) | MCKP `S3_K`/`S2_K` | 27.18 | 26.64 | 220.23 | 196.4 | 7.224 | 28.19 | 0.9925 | 5/5 |
+TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens from an empty context (d0) or after 4,096 tokens (d4096). Energy comes from the chips' `hwmon` power sensors, read at 4 Hz and summed over all four. The NemoChonk rows ran with a 180 W per-chip power limit, the others at the stock 125 W.
 
-Wave 2 (`max_seq=8192`, same QuietBox 2 setup; every row matches `32/32` eager-vs-traced tokens and passes `8/8` EN/KO/math/Python prompts):
+| Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | J/token d0 |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Ling-3.2-air | 100B+ | BFP4_R | 17.50 | 578.46 | 86.45 | 84.52 | 2.19 |
+| Qwen3.8-Flash-Next | 185B | BFP4_R, INT4 PLE | 25.39 | 444.76 | 61.34 | 60.07 | 3.20 |
+| GLM-5.3-Flash | 320B | MCKP 2.60 | 28.19 | 220.23 | 27.18 | 26.64 | 7.22 |
+| hydra-1-flash | 321B | MCKP 2.87 | 30.25 | 216.26 | 25.65 | 25.51 | 7.78 |
+| NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8, lossless from MXFP4 | 24.96 | 550.48 | 26.12 | 21.34 | 6.50 |
+| NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K | 31.40 | 150.47 | 11.74 | 10.24 | 15.04 |
+| Qwen3.5-122B-A10B | 122B | BFP4_R | 17.12 | 457.86 | 34.89 | 34.66 | 4.95 |
+| Solar-Open-100B | 100B | BFP4_R | 14.68 | 419.29 | 32.35 | 31.12 | 5.47 |
+| GLM-4.5-Air | 106B | BFP4_R | 15.29 | 464.80 | 31.84 | 30.36 | 5.49 |
+| Step-3.7-Flash | 196B | MCKP 3.25 | 20.00 | 280.87 | 18.72 | 18.71 | 9.16 |
+| Solar-Open2-250B | 250B | MCKP 3.10 | 24.50 | 221.35 | 17.00 | 16.94 | 10.17 |
+| NVIDIA-Nemotron-3-Super-120B-A12B | 120B | BFP4_R | 17.70 | 328.51 | 14.65 | 14.57 | 11.98 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B (text) | 120B | BFP4_R | 17.70 | 325.02 | 14.62 | 14.58 | 11.63 |
+| Qwen3-235B-A22B-Instruct-2507 | 235B | MCKP 3.25 | 24.11 | 140.80 | 10.96 | 10.65 | 15.36 |
+| Devstral-2-123B-Instruct-2512 (dense, TP4) | 123B | BFP4 | 17.61 | 288.30 | 8.92 | 8.69 | 24.75 |
+| K-EXAONE-236B-A23B | 236B | MCKP 3.25 | 23.99 | 197.73 | 7.01 | 7.05 | 24.33 |
 
-| Model | Params | Mode | Decode d0 (tok/s) | Decode d4096 (tok/s) | Prefill pp512 (tok/s) | Power d0 (W) | Energy d0 (J/tok) | DRAM (GiB/chip) | Eager/Traced | Quality |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Qwen/Qwen3.5-122B-A10B` | 122B (48L) | `BFP4_R` | 34.89 | 34.66 | 457.86 | 172.7 | 4.95 | 17.12 | 32/32 | 8/8 |
-| `upstage/Solar-Open-100B` | 100B (48L) | `BFP4_R` | 32.35 | 31.12 | 419.29 | 177.0 | 5.47 | 14.68 | 32/32 | 8/8 |
-| `zai-org/GLM-4.5-Air` | 106B (46L) | `BFP4_R` | 31.84 | 30.36 | 464.80 | 174.8 | 5.49 | 15.29 | 32/32 | 8/8 |
-| `stepfun-ai/Step-3.7-Flash` | 196B (45L) | MCKP `3.25` | 18.72 | 18.71 | 280.87 | 171.6 | 9.16 | 20.00 | 32/32 | 8/8 |
-| `upstage/Solar-Open2-250B` | 250B (48L) | MCKP `3.10` | 17.00 | 16.94 | 221.35 | 173.0 | 10.17 | 24.50 | 32/32 | 8/8 |
-| `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | 120B (88L) | `BFP4_R` | 14.65 | 14.57 | 328.51 | 175.4 | 11.98 | 17.70 | 32/32 | 8/8 |
-| `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` | 120B (88L) | `BFP4_R` | 14.62 | 14.58 | 325.02 | 170.1 | 11.63 | 17.70 | 32/32 | 8/8 |
-| `Qwen/Qwen3-235B-A22B-Instruct-2507` | 235B (94L) | MCKP `3.25` | 10.96 | 10.65 | 140.80 | 168.4 | 15.36 | 24.11 | 32/32 | 8/8 |
-| `mistralai/Devstral-2-123B-Instruct-2512` | 123B (88L) | `BFP4` TP4 | 8.92 | 8.69 | 288.30 | 220.9 | 24.75 | 17.61 | 32/32 | 8/8 |
-| `LGAI-EXAONE/K-EXAONE-236B-A23B` | 236B (48L) | MCKP `3.25` | 7.01 | 7.05 | 197.73 | 170.5 | 24.33 | 23.99 | 32/32 | 8/8 |
+In MCKP rows each expert gets its own codec (S3_K, S2_K or BFP4_R), chosen to fit a DRAM budget; the number is the average expert bit width. The last ten rows use the generic runner with `max_seq` 8192.
 
-## Package layout
+## Models
 
-| Subpackage | Contents |
-|---|---|
-| `tt_strata/format/` | `.strata` v1.2 codecs (`S1.5` to `S8_K`, `S2_E8P`), FWHT-128 rotation, 16 KiB-aligned container (`strata_core.py`), Tensix tile packing |
-| `tt_strata/quant/` | DRAM-budget MCKP codec planner (`mckp_plan.py`), single-GPU and sharded `.strata` v1.2 builders, sidecar packer, KL evaluator |
-| `tt_strata/kernels/` | Zero-semaphore Blackhole C++ kernels (Strata MoE decode/prefill, FPU KDA recurrence, Sinkhorn mHC, reduce-add-RMSNorm, routing, PLE gather) |
-| `tt_strata/runners/` | 4-chip `TP4+EP4`, `TP2+PP2`, and `PP4` runners for `Ling-3.2-air`, `Qwen3.8-Flash-Next`, and `GLM-5.3-Flash`, plus Megatron mesh ops |
-| `tt_strata/packers/` | Streaming FP8/BF16-to-Blackhole store packers and offline EP4 bank prepackers |
-| `tt_strata/verify/` | Pure-PyTorch CPU FP32 layer-by-layer parity checks |
-| `tt_strata/generic/` | Architecture adapters, generic Strata codecs, EP4 placement planner, shard-by-shard store builder |
-| `tt_strata/wave2/` | Streaming 100B-250B EP4 packer, unified 4-chip `TP4+EP4` runtime, multicore `SolarKDA`, batched mixed-codec down-projection kernel |
+| Model | Packer (`tt_strata.packers`) | Runner (`tt_strata.runners`) | Hugging Face |
+|---|---|---|---|
+| Ling-3.2-air | `transcode_ling32_strata` | `ling32_runner` | [bundle](https://huggingface.co/Xylolabs/Ling-3.2-air-Strata-tt-model) |
+| Ling-3.2-flash | `pack_ling32_flash` | `ling32_flash_runner` | [bundle](https://huggingface.co/Xylolabs/Ling-3.2-flash-Strata-tt-model), [store](https://huggingface.co/Xylolabs/Ling-3.2-flash-Strata) |
+| Qwen3.8-Flash-Next | `pack_qwen38_full` | `qwen38_runner` | [bundle](https://huggingface.co/Xylolabs/Qwen3.8-Flash-Next-Strata-tt-model) |
+| GLM-5.3-Flash, hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | [GLM bundle](https://huggingface.co/Xylolabs/GLM-5.3-Flash-Strata-tt-model), [hydra bundle](https://huggingface.co/Xylolabs/hydra-1-flash-Strata-tt-model) |
+| NemoChonk-Flash-422B-A24B-Preview | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile gdp_bfp8` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
+| NemoChonk-Nano-95B-A7B-Preview | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Strata-tt-model) |
+| DeepSeek-V4.1-Flash-1214 | `pack_deepseek_v41` | `deepseek_v41_runner` | [bundle](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Strata-tt-model), [store](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Strata) |
+| INTELLECT-4 | `pack_intellect4` | `intellect4_runner` | [bundle](https://huggingface.co/Xylolabs/INTELLECT-4-Strata-tt-model) |
+| Muse-Glimmer-1.5-30B | `pack_muse_glimmer` | `glimmer_runner` | [bundle](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-Strata-tt-model) |
+| The last ten rows of the results table | `tt-strata-wave2-pack --model NAME` | `tt-strata-wave2-run --model NAME` | none |
 
-## Quick start
+Each bundle ships `install.sh` and `run.sh`. For the generic runner, `--help` lists the ten model names.
+
+## Install and run
+
+The runners need the QuietBox 2 host (Linux x86_64, Python 3.12) and a checkout of [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels):
 
 ```bash
-pip install -e ".[dev]"          # host format, MCKP planner, unit tests
-pip install -e ".[quant]"        # .strata v1.2 quantization and container packing
-pip install -e ".[tensix]"       # Blackhole runners (Linux x86_64, Python 3.12, ttnn==0.83.0)
-
-# Plan a DRAM budget with MCKP
-tt-strata-mckp --dram-budget-gib 28.0 --backbone-gib 10.0 \
-  --layers 40 --experts 256 --hidden-dim 2048 --inter-dim 512 --family all_strata --out mckp_plan.json
-
-# Run 4-chip TP4+EP4 (swap ling32_runner for qwen38_runner or glm53_runner; set TENSIX_KERNELS if using tensix-kernels)
-python -m tt_strata.runners.ling32_runner \
-  --store /path/to/ling32_store --cache-dir /path/to/ttnn-cache \
-  --mgd /path/to/p300_x2_1x4_mesh_graph_descriptor.textproto \
-  --mode tp4ep4 --fabric FABRIC_1D_RING --trace --bench
-
-# Stream-pack and run a Wave 2 model (100B-250B)
-tt-strata-wave2-pack --model solar_open2_250b --out /path/to/store --delete-raw-shards
-tt-strata-wave2-run --model solar_open2_250b --store /path/to/store \
-  --mgd /path/to/p300_x2_1x4_mesh_graph_descriptor.textproto \
-  --kernels /path/to/tensix-kernels --max-seq 8192 --trace --check-trace --quality --bench
-
-# Compare silicon checkpoints to CPU FP32, or run host unit tests
-python -m tt_strata.verify.verify_ling32_cpu_ref --store /path/to/ling32_store \
-  --checkpoints /path/to/bh_ling32_checkpoints.pt --out-json ling32_parity.json
-PYTHONDONTWRITEBYTECODE=1 pytest -q
+git clone https://github.com/XylolabsInc/tt-strata
+git clone https://github.com/XylolabsInc/tensix-kernels
+pip install -e "./tt-strata[tensix]"    # installs ttnn 0.83.0
+export TENSIX_KERNELS=$PWD/tensix-kernels
 ```
 
-HF Strata releases: [Qwen4-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen4-35B-A3B-Strata), [Qwen3.6-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen3.6-35B-A3B-Strata). Kernel Hub: [strata-moe-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/strata-moe-Tenstorrent-Tensix), [sinkhorn-mhc-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/sinkhorn-mhc-Tenstorrent-Tensix), [gdn-gates-sfpu-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/gdn-gates-sfpu-Tenstorrent-Tensix).
+SFPI 7.96.0 must sit in `ttnn`'s `runtime/` directory. Packers also run on any CPU host with the `quant` extra.
+
+Pack NemoChonk-Nano-95B (Mistral 5) from the upstream weights and benchmark it on the four chips:
+
+```bash
+python -m tt_strata.packers.pack_nemochonk_nano \
+  --repo mistralai/NemoChonk-Nano-95B-A7B-Preview --out-dir /data/nemochonk-nano
+python -m tt_strata.runners.nemochonk_runner --store /data/nemochonk-nano \
+  --trunk-profile bf16 --lm-head-fmt bf16 --mode bench
+```
+
+`--mode serve` starts an OpenAI-compatible server instead. Host tests and code conventions are in [DEVELOPMENT.md](DEVELOPMENT.md).
+
+The code is split into `format/` (the `.strata` container and codecs), `quant/` (the DRAM-budget planner `tt-strata-mckp` and builders), `kernels/` (Blackhole C++ kernels), `packers/` and `runners/` (one per model), `wave2/` (the generic packer and runner) and `verify/` (layer-by-layer checks against PyTorch FP32), all under `tt_strata/`.
+
+## Links
+
+- [Strata collection](https://huggingface.co/collections/Xylolabs/strata-quants-6b13c94c33d79537dc9e2c7d) on Hugging Face
+- Kernel Hub: [strata-moe-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/strata-moe-Tenstorrent-Tensix), [sinkhorn-mhc-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/sinkhorn-mhc-Tenstorrent-Tensix), [gdn-gates-sfpu-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/gdn-gates-sfpu-Tenstorrent-Tensix)
+- `.strata` checkpoints: [Qwen4-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen4-35B-A3B-Strata), [Qwen3.6-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen3.6-35B-A3B-Strata)
+- [Xylolabs](https://xylolabs.com)
 
 ## License
 
