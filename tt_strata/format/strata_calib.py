@@ -409,6 +409,8 @@ def calibrate_strata_codes(
 #    "w1": {"shape": (N, K), CODEC_S2K: {"q": u8 [E, N*K/4], "s": bf16 [E, N, K/64]}, CODEC_S3K: {"q": u8 [E, N*K/2], ...}},
 #    "w2": {...}}
 # Codes are those of the FWHT-128-rotated matrix in natural (N, K) order; S2_K packs 4 codes per byte, S3_K 2.
+# A codec entry may hold a subset of experts: then it also has "experts" (int64 ids, row i of q/s is expert
+# experts[i]), and asking for an expert outside the subset is an error.
 
 CALIB_STORE_FORMAT = "strata-calib-codes/1"
 
@@ -451,5 +453,11 @@ def calib_expert_codes(store, proj: str, code: int, e: int) -> Tuple[torch.Tenso
     """(codes int8 [N, K], scales float32 [N, K/64]) of expert e, projection proj ('w1' or 'w2')."""
     n, k = store[proj]["shape"]
     st = store[proj][code]
-    q = unpack_codes(st["q"][e], code, (n, k)).to(torch.int8)
-    return q, st["s"][e].float()
+    row = e
+    if "experts" in st:
+        hit = (st["experts"] == e).nonzero()
+        if hit.numel() == 0:
+            raise KeyError(f"calibrated store has no {proj} codec {code} codes for expert {e}")
+        row = int(hit[0, 0])
+    q = unpack_codes(st["q"][row], code, (n, k)).to(torch.int8)
+    return q, st["s"][row].float()

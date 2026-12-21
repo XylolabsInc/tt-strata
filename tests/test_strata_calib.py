@@ -270,3 +270,21 @@ def test_budget_plan_fits_and_is_near_optimal():
             if sum(costs[i, c[i]] for i in range(n)) <= budget
         )
         assert info["err"] <= best + errs.max() + 1e-12
+
+
+def test_calib_store_subset_lookup():
+    from tt_strata.format.strata_calib import CALIB_STORE_FORMAT, calib_expert_codes, pack_codes
+
+    gen = torch.Generator().manual_seed(9)
+    n, k = 32, 128
+    q = torch.randint(0, 8, (3, n, k), generator=gen)
+    s = bf16_exact(torch.rand((3, n, k // 64), generator=gen) + 0.1)
+    st = {
+        "format": CALIB_STORE_FORMAT, "mixer_sub": 0, "w1": {"shape": (n, k),
+        CODEC_S3K: {"q": torch.stack([pack_codes(x, CODEC_S3K) for x in q]), "s": s.to(torch.bfloat16),
+                    "experts": torch.tensor([2, 5, 9])}},
+    }
+    qq, ss = calib_expert_codes(st, "w1", CODEC_S3K, 5)
+    assert torch.equal(qq.long(), q[1]) and torch.equal(ss, s[1])
+    with pytest.raises(KeyError):
+        calib_expert_codes(st, "w1", CODEC_S3K, 4)
