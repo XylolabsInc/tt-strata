@@ -1659,7 +1659,7 @@ class Qwen38StageHost:
         if self.has_head:
             if getattr(self, "_fast_head_vloc", 0) > 0:
                 from . import bh_tp4_ops as tp4
-                return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
+                return tp4.read_picked_token(out_dev, self.chips)
             return int(ttnn.to_torch(out_dev).reshape(-1)[0].item())
         return ttnn.to_torch(out_dev).reshape(self.cfg.hc_count, self.cfg.dim).to(torch.bfloat16).contiguous()
 

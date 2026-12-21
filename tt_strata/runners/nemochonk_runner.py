@@ -749,7 +749,7 @@ class NemoChonkHost:
     def _read_tok(self, out_dev) -> int:
         if self._fast_head_vloc > 0:
             from . import bh_tp4_ops as tp4
-            return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
+            return tp4.read_picked_token(out_dev, self.chips)
         return int(self._to_host_f32(out_dev).reshape(-1)[0].item())
 
     def step(

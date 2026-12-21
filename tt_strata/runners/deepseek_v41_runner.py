@@ -1290,7 +1290,7 @@ class DeepSeekV41StrataHost:
         hn = tp4.fast_rms_norm(h_last, self.final_norm_w, self.eps); ttnn.deallocate(h_last)
         max16, v_loc = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
         if max16 is not None:
-            tok_id = tp4.decode_local_max16_host(max16, v_loc, self.chips); ttnn.deallocate(max16)
+            tok_id = tp4.read_picked_token(max16, self.chips); ttnn.deallocate(max16)
             if 0 <= tok_id < self.vocab:
                 ttnn.deallocate(hn)
                 return int(tok_id)

@@ -53,7 +53,7 @@ def test_stage_specs_across_models_and_modes(tmp_path):
 
 
 def test_runner_packer_verifier_and_eval_helpers():
-    for sym in ("reduce_add_mesh", "all_gather_mesh", "reduce_add_rmsnorm_mesh", "decode_local_max16_host"):
+    for sym in ("reduce_add_mesh", "all_gather_mesh", "reduce_add_rmsnorm_mesh", "read_picked_token"):
         assert callable(getattr(bh_tp4_ops, sym)), sym
     assert hasattr(bh_kda_mla.BlackholeSinkhornMHC, "inject_reduce4")
     sig = inspect.signature(prepack_bfp4_bh_ep4.prepack_one)

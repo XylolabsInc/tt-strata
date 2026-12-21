@@ -125,6 +125,7 @@ def test_all_device_kernel_sources_inline_self_contained(monkeypatch):
         "bh_clamped_swiglu_writer.cpp",
         "bh_gated_add.cpp",
         "bh_local_max16.cpp",
+        "bh_global_pick16.cpp",
         "bh_reduce_add_rmsnorm_reader.cpp",
         "bh_reduce_add_rmsnorm_writer.cpp",
         "bh_rar_v2_reader.cpp",

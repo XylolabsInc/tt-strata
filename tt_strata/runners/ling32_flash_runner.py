@@ -606,7 +606,7 @@ class Ling32FlashHost:
         import ttnn
         if getattr(self, "_fast_head_vloc", 0) > 0:
             from . import bh_tp4_ops as tp4
-            return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
+            return tp4.read_picked_token(out_dev, self.chips)
         t = ttnn.get_device_tensors(out_dev)[0] if self.chips > 1 else out_dev
         return int(ttnn.to_torch(t).reshape(-1)[0].item())
 
