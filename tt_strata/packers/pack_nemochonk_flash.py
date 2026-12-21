@@ -484,7 +484,11 @@ def pack_moe_sublayer_ep4(
         return {"sublayer": sub, "skipped": True, "per_chip_bytes": tot_b // chips}
 
     t0 = time.time()
-    if prefetched is not None:
+    if calib_store is not None:
+        # Codes and scales come from the store: the MXFP4 source is not read at all.
+        raw_tensors = {}
+        t_fetch = 0.0
+    elif prefetched is not None:
         raw_tensors = prefetched
         t_fetch = 0.0
     else:
@@ -513,10 +517,11 @@ def pack_moe_sublayer_ep4(
 
     def _encode_expert(e: int):
         p = f"layers.{sub}.experts.{e}."
-        w1_u8 = raw_tensors[p + "w1.weight"]       # [7168, 768] u8
-        s1_u8 = raw_tensors[p + "w1.weight_scale"] # [7168, 48] u8
-        w2_u8 = raw_tensors[p + "w2.weight"]       # [1536, 3584] u8
-        s2_u8 = raw_tensors[p + "w2.weight_scale"] # [1536, 224] u8
+        if calib_store is None:
+            w1_u8 = raw_tensors[p + "w1.weight"]       # [7168, 768] u8
+            s1_u8 = raw_tensors[p + "w1.weight_scale"] # [7168, 48] u8
+            w2_u8 = raw_tensors[p + "w2.weight"]       # [1536, 3584] u8
+            s2_u8 = raw_tensors[p + "w2.weight_scale"] # [1536, 224] u8
         cd = int(codecs[e])
         cd2 = int(codecs_dn[e])
         if calib_store is not None:
@@ -844,7 +849,7 @@ def main() -> None:
 
     t_all = time.time()
     stats = [_done_stats(s) for s in target_subs if s not in pending_subs]
-    use_prefetch = (args.http_url is not None)
+    use_prefetch = (args.http_url is not None) and args.calib_codes is None
     pf_pool = ThreadPoolExecutor(max_workers=1) if use_prefetch else None
     next_fut = None
     if use_prefetch and pending_subs:
