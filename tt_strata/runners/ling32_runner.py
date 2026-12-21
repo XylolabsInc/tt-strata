@@ -568,7 +568,7 @@ class Ling32StageHost:
         if self._mla_rope_layer is not None:
             cos_row = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self._mla_rope_layer.cos_tab, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG))
             sin_row = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self._mla_rope_layer.sin_tab, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG))
-        mrow = None if os.environ.get("STRATA_FLASH_MLA", "1") == "1" else ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
+        mrow = None if self.mask_tab is None else ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
         fuse_rar = (self.chips == 4 and os.environ.get("STRATA_CCL_MODE", "").strip().lower() == "ag_r4" and os.environ.get("STRATA_FUSED_RAR", "0") == "1")
         h_carry = None
         n_lids = len(self.layer_ids)

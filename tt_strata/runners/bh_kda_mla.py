@@ -354,10 +354,15 @@ def _concat_chunked(tensors: list, dim: int = 2, chunk: int = 16):
 
 
 def _make_causal_mask_tile(dev, chips: int, max_seq: int):
-    """Upper-triangular -1e9 mask [1, 1, max_seq, max_seq] or row-sliceable for decode."""
+    """Build a decode mask only for the legacy MLA path.
+
+    Flash MLA passes the current position to SDPA. Prefill builds its own
+    prompt-sized mask, so neither needs a full max_seq by max_seq table.
+    """
+    if os.environ.get("STRATA_FLASH_MLA", "1") == "1":
+        return None
     import ttnn
-    # For decode at pos, we build [max_seq, max_seq] or index a [max_seq, max_seq] table (64 MB at 4096) —
-    # EVEN SMALLER (only 16 MiB at 4224 in BF16? No, 4224*4224*2 = 35 MiB, replicated across 7..11 layers -> share ONE mask on StageHost!).
+
     idx = torch.arange(max_seq)
     m = torch.where(idx[None, :] > idx[:, None], -1e4, 0.0).to(torch.bfloat16)  # [max_seq, max_seq]
     return ttnn.from_torch(

@@ -575,7 +575,7 @@ class Ling32FlashHost:
         if self._mla_rope_layer is not None:
             cos_row = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self._mla_rope_layer.cos_tab, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG))
             sin_row = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self._mla_rope_layer.sin_tab, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG))
-        mrow = None if os.environ.get("STRATA_FLASH_MLA", "1") == "1" else ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
+        mrow = None if self.mask_tab is None else ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
         for lid in self.layer_ids:
             x = self.layers[lid].decode(x, cur, idx, mrow, cos_row=cos_row, sin_row=sin_row)
         if mrow is not None:

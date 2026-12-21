@@ -147,3 +147,21 @@ def test_host_bfp4_tile_packing_needs_no_ttnn(monkeypatch):
     data = pack_qwen38_full.pack_one_expert_bfp4(x, -x, x)
     assert len(data) == 3 * 4 * 4 * 576
     assert data[:576] != data[576:1152]
+
+
+def test_flash_mla_skips_full_decode_mask(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import torch
+
+    tt = MagicMock()
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.delenv("STRATA_FLASH_MLA", raising=False)
+    dev = object()
+    assert bh_kda_mla._make_causal_mask_tile(dev, 4, 4224) is None
+    tt.from_torch.assert_not_called()
+    monkeypatch.setenv("STRATA_FLASH_MLA", "0")
+    assert bh_kda_mla._make_causal_mask_tile(dev, 4, 32) is tt.from_torch.return_value
+    table = tt.from_torch.call_args.args[0]
+    assert torch.equal(table, torch.full((32, 32), -1e4, dtype=torch.bfloat16).triu(1))
+    tt.ReplicateTensorToMesh.assert_called_once_with(dev)

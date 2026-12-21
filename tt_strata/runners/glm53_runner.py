@@ -512,7 +512,7 @@ class Glm53StageHost:
         import ttnn
         from tensix_runner import ops
         hyper = self._embed_hyper(primary) if self.has_embed else ttnn.clone(primary)
-        mrow = None if os.environ.get("STRATA_FLASH_MLA", "1") == "1" else ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
+        mrow = None if self.mask_tab is None else ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
         for lid in self.layer_ids:
             hyper = self.layers[lid].decode_step(hyper, cur, idx, mrow)
             if dump_layers and lid in dump_layers and dumps_out is not None:
