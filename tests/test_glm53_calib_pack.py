@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""A glm5_next layer packed from a store that holds the RTN codes is byte-identical to the direct RTN pack."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+import torch
+
+from tt_strata.format.strata_calib import CALIB_STORE_FORMAT, pack_codes
+from tt_strata.format.tensix_format import CODEC_S2K, CODEC_S3K, fwht128, quantize_to_strata_codes
+from tt_strata.packers import pack_glm53_mckp as pk
+
+
+def _store(experts, codecs, layer):
+    st = {"format": CALIB_STORE_FORMAT, "mixer_sub": layer}
+    for proj in ("w1", "w2"):
+        ws = [torch.cat(x[:2]) if proj == "w1" else x[2] for x in experts.values()]
+        ent = {"shape": tuple(ws[0].shape)}
+        for c in (CODEC_S2K, CODEC_S3K):
+            ids = [e for e, cc in enumerate(codecs) if cc == c]
+            qs = [quantize_to_strata_codes(fwht128(ws[e].float()), c) for e in ids]
+            ent[c] = {
+                "q": torch.stack([pack_codes(q[None], c).reshape(-1) for q, _ in qs]),
+                "s": torch.stack([s.to(torch.bfloat16) for _, s in qs]),
+                "experts": torch.tensor(ids),
+            }
+        st[proj] = ent
+    return st
+
+
+def test_calib_pack_matches_rtn_pack(tmp_path, monkeypatch):
+    monkeypatch.setattr(pk, "H", 256)
+    monkeypatch.setattr(pk, "I_MOE", 128)
+    monkeypatch.setattr(pk, "E_MOE", 8)
+    torch.manual_seed(0)
+    experts = {e: (torch.randn(128, 256), torch.randn(128, 256), torch.randn(256, 128) * (1 + e)) for e in range(8)}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    with ThreadPoolExecutor(2) as pool:
+        n3, nb = pk.save_layer_mckp_pack(tmp_path / "a", 10, experts, 0.5, pool)
+        meta = json.loads((tmp_path / "a/layer_10.mckp.json").read_text())
+        codecs = [r["codec"] for r in meta["records"]]
+        assert 0 < n3 < 8
+        st = _store(experts, codecs, 10)
+        assert pk.save_layer_calib_pack(tmp_path / "b", 10, st, pool) == (n3, nb)
+        cal = json.loads((tmp_path / "b/layer_10.mckp.json").read_text())
+        assert cal.pop("calibrated") is True and cal == meta
+        assert (tmp_path / "a/layer_10.mckp.bin").read_bytes() == (tmp_path / "b/layer_10.mckp.bin").read_bytes()
+        st["w2"][CODEC_S3K]["experts"] = st["w2"][CODEC_S3K]["experts"][:-1]
+        with pytest.raises(ValueError):
+            pk.save_layer_calib_pack(tmp_path / "b", 10, st, pool)
