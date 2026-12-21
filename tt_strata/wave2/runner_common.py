@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tt_strata.wave2 import ROOT
 from tt_strata.wave2.bh_store import atomic_json
+from tt_strata.runners.decode_options import enable_measured
 from tt_strata.wave2.model_specs import PROFILES, ModelSpec
 
 QUALITY = (
@@ -398,6 +399,7 @@ def main(argv=None, *, allowed=None, default=None):
             os.environ["STRATA_FABRIC"] = "FABRIC_1D_RING"
             os.environ["TENSIX_FABRIC_CONFIG"] = "FABRIC_1D_RING"
             os.environ["STRATA_CCL_TOPO"] = "ring"
+            enable_measured(args.model)
             os.environ["TT_MESH_GRAPH_DESC_PATH"] = str(args.mgd.resolve())
             import ttnn
             from tensix_runner import kernels

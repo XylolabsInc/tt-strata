@@ -32,6 +32,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths
+from .decode_options import enable_measured
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -1877,6 +1878,7 @@ def run_4chip(args):
         os.environ["STRATA_FABRIC"] = args.fabric
         if args.fast_kernels:
             os.environ.setdefault("TENSIX_DECODE_PROGRAM", "fast")
+            enable_measured("qwen38")
         Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
         from . import bh_tp4_ops as tp4
         direct_dev = tp4.open_mesh(chips=4, trace_region_size=(96 * 1024 * 1024 if args.trace else 0), fabric=args.fabric)

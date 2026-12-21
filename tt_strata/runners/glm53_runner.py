@@ -29,6 +29,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths
+from .decode_options import enable_measured
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -742,6 +743,7 @@ def main():
         os.environ["TT_METAL_CACHE"] = sp["cache"]
         os.environ["TENSIX_DECODE_PROGRAM"] = "fast"
         os.environ["STRATA_FABRIC"] = args.fabric
+        enable_measured("glm53")
         Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
         import ttnn
         from . import bh_tp4_ops as tp4

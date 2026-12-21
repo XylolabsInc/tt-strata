@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from . import paths as _paths
+from .decode_options import enable_measured
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -1167,6 +1168,11 @@ def main() -> None:
     os.environ.setdefault("STRATA_FAST_RMSNORM", "1")
     os.environ.setdefault("STRATA_CCL_MODE", "ag_r4")
     os.environ.setdefault("STRATA_CCL_L1", "1")
+    if args.chips == 4:
+        # The collective settings of the published four-chip runs.
+        os.environ.setdefault("STRATA_CCL_LINKS", "2")
+        os.environ.setdefault("STRATA_CCL_TOPO", "linear")
+    enable_measured("nemochonk", chips=args.chips)
 
     import ttnn
     from . import bh_tp4_ops as tp4
