@@ -96,7 +96,7 @@ python -m tt_strata.verify.verify_ling32_cpu_ref --store /path/to/ling32_store \
 PYTHONDONTWRITEBYTECODE=1 pytest -q
 ```
 
-HF Strata releases: [Qwen4-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen4-35B-A3B-Strata), [Qwen3.6-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen3.6-35B-A3B-Strata). Kernel Hub: [strata-moe](https://huggingface.co/kernels/Xylolabs/strata-moe), [sinkhorn-mhc](https://huggingface.co/kernels/Xylolabs/sinkhorn-mhc), [gdn-gates-sfpu](https://huggingface.co/kernels/Xylolabs/gdn-gates-sfpu).
+HF Strata releases: [Qwen4-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen4-35B-A3B-Strata), [Qwen3.6-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen3.6-35B-A3B-Strata). Kernel Hub: [strata-moe-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/strata-moe-Tenstorrent-Tensix), [sinkhorn-mhc-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/sinkhorn-mhc-Tenstorrent-Tensix), [gdn-gates-sfpu-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/gdn-gates-sfpu-Tenstorrent-Tensix).
 
 ## License
 
