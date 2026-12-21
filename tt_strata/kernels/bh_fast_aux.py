@@ -860,7 +860,8 @@ def pack_decode_row(y):
     prog = _PROGRAMS.get(key)
     if prog is None:
         cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
-        ct = [kt]
+        dram = y.memory_config().buffer_type == ttnn.BufferType.DRAM
+        ct = [kt, int(dram)]
         for tensor in (y, packed):
             ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
         prog = ttnn.ProgramDescriptor(
@@ -870,7 +871,7 @@ def pack_decode_row(y):
                 core_ranges=cr, compile_time_args=ct, runtime_args=ttnn.RuntimeArgs(),
                 config=ttnn.ReaderConfigDescriptor(),
             )],
-            semaphores=[], cbs=[_cb(cr, 0, ttnn.bfloat16, BF_TILE, 1)],
+            semaphores=[], cbs=[_cb(cr, 0, ttnn.bfloat16, BF_TILE, 2 if dram else 1)],
         )
         _PROGRAMS[key] = prog
     for i, c in enumerate(coords):
