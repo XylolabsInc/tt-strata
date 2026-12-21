@@ -496,26 +496,55 @@ class BlackholeGDP:
         ttnn.deallocate(inv)
         return out
 
+    def _tiled_qkv(self, qkv):
+        """Batch Q and all Householder keys for one FP32 normalization."""
+        import ttnn
+
+        # The only valid row of each head starts on a tile boundary.
+        # Views alias the sliced buffers until typecast completes.
+        hl, u, dk, dv = self.H_loc, self.U, self.Dk, self.Dv
+        split = self.q_loc + self.k_loc
+        qk = ttnn.slice(qkv, [0, 0, 0, 0], [1, 1, 1, split])
+        qk_f = ttnn.typecast(ttnn.experimental.view(qk, (1, hl * (u + 1), 1, dk)), ttnn.float32)
+        ttnn.deallocate(qk)
+        normalized = self._l2_f32(qk_f)
+        ttnn.deallocate(qk_f)
+        q = ttnn.slice(normalized, [0, 0, 0, 0], [1, hl, 1, dk])
+        q_n = ttnn.multiply(q, self.q_scale)
+        ttnn.deallocate(q)
+        keys = ttnn.slice(normalized, [0, hl, 0, 0], [1, hl * (u + 1), 1, dk])
+        ttnn.deallocate(normalized)
+        keys = ttnn.fill_implicit_tile_padding(keys, 0.0)
+        v = ttnn.slice(qkv, [0, 0, 0, split], [1, 1, 1, self.c_conv])
+        values = ttnn.typecast(ttnn.experimental.view(v, (hl, u, 1, dv)), ttnn.float32)
+        ttnn.deallocate(v)
+        return q_n, ttnn.experimental.view(keys, (hl, u, 1, dk)), values
+
     def _recurrence_one(self, qkv_c_row, gate_row, dec_f32_row, bet_f32_row):
         """Exact 1-token GDP Householder recurrence + RMSNormGated -> [1, 1, 1, g_loc] BF16 TILE."""
         import ttnn
 
         hl = self.H_loc
-        # 1) Split convolved q, k, v in TILE (all exact multiples of 32!)
-        q_flat = ttnn.slice(qkv_c_row, [0, 0, 0, 0], [1, 1, 1, self.q_loc])
-        k_flat = ttnn.slice(qkv_c_row, [0, 0, 0, self.q_loc], [1, 1, 1, self.q_loc + self.k_loc])
-        v_flat = ttnn.slice(qkv_c_row, [0, 0, 0, self.q_loc + self.k_loc], [1, 1, 1, self.c_conv])
+        tiled = (os.environ.get("STRATA_TILE_GDP") == "1" and self.Dk % TILE == self.Dv % TILE == 0
+                 and self.U > 1 and not qkv_c_row.is_sharded() and not gate_row.is_sharded())
+        if tiled:
+            q_n, k_r4, v_r4 = self._tiled_qkv(qkv_c_row)
+        else:
+            # 1) Split convolved q, k, v in TILE (all exact multiples of 32!)
+            q_flat = ttnn.slice(qkv_c_row, [0, 0, 0, 0], [1, 1, 1, self.q_loc])
+            k_flat = ttnn.slice(qkv_c_row, [0, 0, 0, self.q_loc], [1, 1, 1, self.q_loc + self.k_loc])
+            v_flat = ttnn.slice(qkv_c_row, [0, 0, 0, self.q_loc + self.k_loc], [1, 1, 1, self.c_conv])
 
-        q_rm = ttnn.to_layout(q_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(q_flat)
-        q_t = ttnn.to_layout(ttnn.reshape(q_rm, (1, hl, 1, self.Dk)), ttnn.TILE_LAYOUT); ttnn.deallocate(q_rm)
-        q_f = ttnn.typecast(q_t, ttnn.float32); ttnn.deallocate(q_t)
-        q_l2 = self._l2_f32(q_f); ttnn.deallocate(q_f)
-        q_n = ttnn.multiply(q_l2, self.q_scale); ttnn.deallocate(q_l2)
+            q_rm = ttnn.to_layout(q_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(q_flat)
+            q_t = ttnn.to_layout(ttnn.reshape(q_rm, (1, hl, 1, self.Dk)), ttnn.TILE_LAYOUT); ttnn.deallocate(q_rm)
+            q_f = ttnn.typecast(q_t, ttnn.float32); ttnn.deallocate(q_t)
+            q_l2 = self._l2_f32(q_f); ttnn.deallocate(q_f)
+            q_n = ttnn.multiply(q_l2, self.q_scale); ttnn.deallocate(q_l2)
 
-        k_rm = ttnn.to_layout(k_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(k_flat)
-        k_r4 = ttnn.reshape(k_rm, (1, hl, self.U, self.Dk))
-        v_rm = ttnn.to_layout(v_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(v_flat)
-        v_r4 = ttnn.reshape(v_rm, (1, hl, self.U, self.Dv))
+            k_rm = ttnn.to_layout(k_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(k_flat)
+            k_r4 = ttnn.reshape(k_rm, (1, hl, self.U, self.Dk))
+            v_rm = ttnn.to_layout(v_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(v_flat)
+            v_r4 = ttnn.reshape(v_rm, (1, hl, self.U, self.Dv))
 
         # 2) Bounded log-decay in FP32: g = clamp(-exp(A_log) * softplus(dec + dt_bias), min=decay_lb)
         dec_sh = ttnn.add(dec_f32_row, self.dt_bias)
@@ -538,15 +567,21 @@ class BlackholeGDP:
         st = ttnn.multiply(self.state, exp_g)
         ttnn.deallocate(exp_g)
         for u in range(self.U):
-            ku_rm = ttnn.slice(k_r4, [0, 0, u, 0], [1, hl, u + 1, self.Dk])
-            ku_t = ttnn.to_layout(ku_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(ku_rm)
-            ku_f = ttnn.typecast(ku_t, ttnn.float32); ttnn.deallocate(ku_t)
-            ku = self._l2_f32(ku_f); ttnn.deallocate(ku_f)
-            ku = ttnn.fill_implicit_tile_padding(ku, 0.0)
+            if tiled:
+                ku = ttnn.experimental.view(
+                    ttnn.slice(k_r4, [0, u, 0, 0], [hl, u + 1, 1, self.Dk]), (1, hl, 1, self.Dk))
+                vu = ttnn.experimental.view(
+                    ttnn.slice(v_r4, [0, u, 0, 0], [hl, u + 1, 1, self.Dv]), (1, hl, 1, self.Dv))
+            else:
+                ku_rm = ttnn.slice(k_r4, [0, 0, u, 0], [1, hl, u + 1, self.Dk])
+                ku_t = ttnn.to_layout(ku_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(ku_rm)
+                ku_f = ttnn.typecast(ku_t, ttnn.float32); ttnn.deallocate(ku_t)
+                ku = self._l2_f32(ku_f); ttnn.deallocate(ku_f)
+                ku = ttnn.fill_implicit_tile_padding(ku, 0.0)
 
-            vu_rm = ttnn.slice(v_r4, [0, 0, u, 0], [1, hl, u + 1, self.Dv])
-            vu_t = ttnn.to_layout(vu_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(vu_rm)
-            vu = ttnn.typecast(vu_t, ttnn.float32); ttnn.deallocate(vu_t)
+                vu_rm = ttnn.slice(v_r4, [0, 0, u, 0], [1, hl, u + 1, self.Dv])
+                vu_t = ttnn.to_layout(vu_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(vu_rm)
+                vu = ttnn.typecast(vu_t, ttnn.float32); ttnn.deallocate(vu_t)
 
             bu_rm = ttnn.slice(bet_r4, [0, 0, u, 0], [1, hl, u + 1, 1])
             bu = ttnn.to_layout(bu_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(bu_rm)
@@ -561,15 +596,20 @@ class BlackholeGDP:
             st_nxt = ttnn.add(st, upd); ttnn.deallocate(st); ttnn.deallocate(upd)
             st = st_nxt
 
-        ttnn.deallocate(k_rm); ttnn.deallocate(v_rm); ttnn.deallocate(bet_sl)
+        ttnn.deallocate(k_r4 if tiled else k_rm)
+        ttnn.deallocate(v_r4 if tiled else v_rm)
+        ttnn.deallocate(bet_sl)
         ttnn.copy(st, self.state)
         out = ttnn.matmul(q_n, st, compute_kernel_config=self._ck_f32)  # [1, hl, 1, Dv] FP32
         ttnn.deallocate(q_n); ttnn.deallocate(st)
 
         # 5) RMSNormGated(norm_before_gate=False, group_size=Dv, activation="silu")
-        g_rm = ttnn.to_layout(gate_row, ttnn.ROW_MAJOR_LAYOUT)
-        g_t = ttnn.to_layout(ttnn.reshape(g_rm, (1, hl, 1, self.Dv)), ttnn.TILE_LAYOUT); ttnn.deallocate(g_rm)
-        g_f = ttnn.typecast(g_t, ttnn.float32); ttnn.deallocate(g_t)
+        if tiled:
+            g_f = ttnn.typecast(ttnn.experimental.view(gate_row, (1, hl, 1, self.Dv)), ttnn.float32)
+        else:
+            g_rm = ttnn.to_layout(gate_row, ttnn.ROW_MAJOR_LAYOUT)
+            g_t = ttnn.to_layout(ttnn.reshape(g_rm, (1, hl, 1, self.Dv)), ttnn.TILE_LAYOUT); ttnn.deallocate(g_rm)
+            g_f = ttnn.typecast(g_t, ttnn.float32); ttnn.deallocate(g_t)
         g_silu = ttnn.silu(g_f); ttnn.deallocate(g_f)
         gated = ttnn.multiply(out, g_silu); ttnn.deallocate(out); ttnn.deallocate(g_silu)
 
@@ -585,6 +625,8 @@ class BlackholeGDP:
         ttnn.deallocate(gated); ttnn.deallocate(rstd)
 
         norm_bf = ttnn.typecast(normed, ttnn.bfloat16); ttnn.deallocate(normed)
+        if tiled:
+            return ttnn.experimental.view(norm_bf, (1, 1, 1, self.g_loc))
         norm_rm = ttnn.to_layout(norm_bf, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(norm_bf)
         flat = ttnn.to_layout(ttnn.reshape(norm_rm, (1, 1, 1, self.g_loc)), ttnn.TILE_LAYOUT); ttnn.deallocate(norm_rm)
         return flat
