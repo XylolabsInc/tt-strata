@@ -65,9 +65,11 @@ def dequant(b: torch.Tensor, s: torch.Tensor, code: int, group: int = GROUP_G) -
 
 
 def row_loss(e: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
-    """Per-row tr(e H e^T) for e [B, N, K], h [B, K, K] (FP64 accumulate)."""
-    e64 = e.double()
-    return (torch.bmm(e64, h.double()) * e64).sum(dim=-1)
+    """Per-row tr(e H e^T) for e [B, N, K], h [B, K, K]: FP32 products, FP64 row sums, one matrix at a time."""
+    out = torch.empty(e.shape[:2], dtype=torch.float64, device=e.device)
+    for i in range(e.shape[0]):
+        out[i] = ((e[i].float() @ h[i].float()) * e[i].float()).sum(dim=-1, dtype=torch.float64)
+    return out
 
 
 def rtn_packer_codes(w: torch.Tensor, code: int, group: int = GROUP_G) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -110,24 +112,35 @@ def _search_scale(wg: torch.Tensor, dg: torch.Tensor, lv: int, mults: torch.Tens
     return best_s
 
 
-def _prep_hessian(h: torch.Tensor) -> torch.Tensor:
+def _prep_hessian(h: torch.Tensor, inplace: bool = False) -> torch.Tensor:
     """Symmetrize and repair dead diagonals (no samples) so every matrix has a usable objective."""
-    h = 0.5 * (h + h.transpose(-1, -2))
+    if inplace:
+        for i in range(h.shape[0]):
+            h[i] = 0.5 * (h[i] + h[i].T)
+    else:
+        h = 0.5 * (h + h.transpose(-1, -2))
     d = torch.diagonal(h, dim1=-2, dim2=-1)
     live = d > 0
     mean_d = torch.where(live, d, torch.zeros_like(d)).sum(-1) / live.sum(-1).clamp_min(1)
     mean_d = torch.where(mean_d > 0, mean_d, torch.ones_like(mean_d))
     dead = ~live
     if bool(dead.any()):
-        h = h.clone()
         keep = (~dead).to(h.dtype)
-        h = h * keep.unsqueeze(-1) * keep.unsqueeze(-2)
+        h.mul_(keep.unsqueeze(-1)).mul_(keep.unsqueeze(-2))
         idx = torch.arange(h.shape[-1], device=h.device)
         h[:, idx, idx] = torch.where(dead, mean_d.unsqueeze(-1).expand_as(d), torch.diagonal(h, dim1=-2, dim2=-1))
     return h
 
 
-def _inv_chol_upper(h_perm: torch.Tensor, damp: float) -> torch.Tensor:
+def _inv_chol_upper(h_perm: torch.Tensor, damp: float, sub_batch: int = 8) -> torch.Tensor:
+    """Upper Cholesky factor of (H + damp * mean(diag) I)^-1, FP32 result computed in FP64 sub-batches."""
+    out = torch.empty_like(h_perm, dtype=torch.float32)
+    for i in range(0, h_perm.shape[0], sub_batch):
+        out[i : i + sub_batch] = _inv_chol_upper64(h_perm[i : i + sub_batch], damp).float()
+    return out
+
+
+def _inv_chol_upper64(h_perm: torch.Tensor, damp: float) -> torch.Tensor:
     """Upper Cholesky factor of (H + damp * mean(diag) I)^-1 in FP64, re-damping any matrix that fails."""
     b, k, _ = h_perm.shape
     h64 = h_perm.double()
@@ -290,6 +303,7 @@ def calibrate_strata_codes(
     cd_sweeps: int = 2,
     block: int = 128,
     mults: Optional[torch.Tensor] = None,
+    inplace_hessian: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
     """Calibrated S2_K / S3_K codes for a batch of rotated matrices.
 
@@ -297,6 +311,7 @@ def calibrate_strata_codes(
       w_rot: [B, N, K] FWHT-128-rotated weights (rotation along K), or [N, K].
       h_rot: [B, K, K] Hessians of the rotated inputs (E[x_rot x_rot^T]), or [K, K].
       code: CODEC_S2K or CODEC_S3K.
+      inplace_hessian: symmetrize and repair h_rot in place (saves one [B, K, K] copy; h_rot is modified).
 
     Returns (codes int8 [B, N, K] in [0, levels], scales float32 [B, N, K/group] bf16-exact, info), where info
     holds per-row FP64 losses `rtn` (the packer's fast path) and `final`, both under h_rot.
@@ -311,9 +326,9 @@ def calibrate_strata_codes(
     assert k % group == 0 and block % group == 0 and k % block == 0, (k, group, block)
     dev = w_rot.device
     w = w_rot.float().contiguous()
-    h = _prep_hessian(h_rot.float())
+    h = _prep_hessian(h_rot if (inplace_hessian and h_rot.dtype == torch.float32) else h_rot.float(), inplace=inplace_hessian)
     if mults is None:
-        mults = torch.linspace(0.45, 1.25, 17)
+        mults = torch.linspace(0.45, 1.25, 11)
 
     # Baseline: the packer's fast path, scored under the same Hessian.
     q0, s0 = rtn_packer_codes(w, code, group)
@@ -342,29 +357,48 @@ def calibrate_strata_codes(
     def _cols(x: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
         return torch.gather(x, 2, p.unsqueeze(1).expand(-1, x.shape[1], -1))
 
-    h_p = torch.gather(torch.gather(h, 1, perm.unsqueeze(-1).expand(-1, -1, k)), 2, perm.unsqueeze(1).expand(-1, k, -1))
-    u_p = _inv_chol_upper(h_p, damp).float()
-    del h_p
+    u_p = torch.empty_like(h)
+    for i in range(b):
+        hp_i = h[i][perm[i]][:, perm[i]]
+        u_p[i] = _inv_chol_upper64(hp_i.unsqueeze(0), damp)[0].float()
+        del hp_i
     dg_p = torch.gather(hd, 1, perm)
     w_p = _cols(w, perm)
 
+    import time as _time
+
+    tm = {"gptq": 0.0, "refit": 0.0, "polish": 0.0}
+
+    def _tick() -> float:
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        return _time.perf_counter()
+
     fixed_s_p = None
     for _p in range(max(1, passes)):
+        t0 = _tick()
         c_p, s_p = _gptq_pass(w_p, u_p, dg_p, lv, group, mults, fixed_s_p, block)
         codes = _cols(c_p, inv_perm)
         s = torch.gather(s_p, 2, inv_g.unsqueeze(1).expand(-1, n, -1)).contiguous()
+        t1 = _tick()
         s, e, he = _refit_scales(w, h, codes, s, lv, group, refit_sweeps)
-        _keep(codes, s, (e.double() * he.double()).sum(-1))
+        _keep(codes, s, (e * he).sum(-1, dtype=torch.float64))
+        t2 = _tick()
+        tm["gptq"] += t1 - t0
+        tm["refit"] += t2 - t1
         if cd_sweeps > 0:
             _cd_polish(h, codes, s, e, he, lv, group, cd_sweeps, block)
+            t3 = _tick()
             s, e, he = _refit_scales(w, h, codes, s, lv, group, refit_sweeps)
             _keep(codes, s, row_loss(e, h))
+            tm["polish"] += t3 - t2
+            tm["refit"] += _tick() - t3
         fixed_s_p = torch.gather(best_s, 2, gperm.unsqueeze(1).expand(-1, n, -1)).contiguous()
 
     out_q = best_codes.round().to(torch.int8)
-    info = {"rtn": loss_rtn, "final": best_loss}
+    info = {"rtn": loss_rtn, "final": best_loss, "seconds": tm}
     if squeeze:
-        return out_q[0], best_s[0], {kk: vv[0] for kk, vv in info.items()}
+        return out_q[0], best_s[0], {kk: (vv[0] if torch.is_tensor(vv) else vv) for kk, vv in info.items()}
     return out_q, best_s, info
 
 
