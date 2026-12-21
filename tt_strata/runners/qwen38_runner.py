@@ -1703,9 +1703,9 @@ class Qwen38StageHost:
                     print(f"  [TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
                     self.release_trace()
                     self._trace_failed = True
-                    # Note: if out_eager already executed above, caller shouldn't re-run; only capture failed!
-                    if "res" in locals():
-                        return res
+                    if "res" not in locals():
+                        raise  # the eager step failed part-way; a second run would update layer state twice
+                    return res
             else:
                 host_in = self._decode_inputs(token, pos, hyper_host_bf16, device=False)
                 for h, d in zip(host_in, self._trace_in):

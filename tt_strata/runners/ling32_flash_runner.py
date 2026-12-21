@@ -628,8 +628,9 @@ class Ling32FlashHost:
                     print(f"  [LING32-FLASH TRACE FALLBACK -> EAGER] {e}", flush=True)
                     self.release_trace()
                     self._trace_failed = True
-                    if "res" in locals():
-                        return res
+                    if "res" not in locals():
+                        raise  # the eager step failed part-way; a second run would update layer state twice
+                    return res
             else:
                 h_in = [self._make_ids([token], device=False), *self._position(pos, device=False)]
                 for h, d in zip(h_in, self._trace_in):

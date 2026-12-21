@@ -647,8 +647,9 @@ class Ling32StageHost:
                     print(f"  [LING32 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
                     self.release_trace()
                     self._trace_failed = True
-                    if "res" in locals():
-                        return res
+                    if "res" not in locals():
+                        raise  # the eager step failed part-way; a second run would update layer state twice
+                    return res
             else:
                 for h, d in zip(self._decode_inputs(token, pos, x_host_bf16, device=False), self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)

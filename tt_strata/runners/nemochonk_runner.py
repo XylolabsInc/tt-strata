@@ -788,8 +788,9 @@ class NemoChonkHost:
                     print(f"  [NemoChonk TRACE FALLBACK -> EAGER] sparse={use_sparse}: {exc}", flush=True)
                     self.release_traces()
                     self._trace_failed = True
-                    if "res" in locals():
-                        return res, {}
+                    if "res" not in locals():
+                        raise  # the eager step failed part-way; a second run would update layer state twice
+                    return res, {}
             else:
                 tid, ins, out_t = self._traces[use_sparse]
                 ttnn.copy_host_to_device_tensor(self._make_ids([token], device=False), ins[0])
