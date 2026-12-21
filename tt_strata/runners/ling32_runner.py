@@ -30,6 +30,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths
+from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
 
@@ -444,6 +445,7 @@ class Ling32StageHost:
         self.use_trace = bool(use_trace)
         self._trace = self._trace_in = self._trace_out = None
         self._trace_failed = False
+        self._trace_replays = 0
 
         self.h128 = sm.fwht128_matrix(dev)
         self.mask_tab = _make_causal_mask_tile(dev, chips, max_seq)
@@ -637,11 +639,11 @@ class Ling32StageHost:
                     oe = self._decode_body(*self._trace_in)
                     res = self._read_out(oe); ttnn.deallocate(oe)
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._trace = tid
                     try:
                         self._trace_out = self._decode_body(*self._trace_in)
                     finally:
                         ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                    self._trace = tid
                     return res
                 except Exception as e:
                     print(f"  [LING32 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
@@ -649,10 +651,12 @@ class Ling32StageHost:
                     self._trace_failed = True
                     if "res" in locals():
                         return res
+                    raise  # A partial eager step may already have updated the cache.
             else:
                 for h, d in zip(self._decode_inputs(token, pos, x_host_bf16, device=False), self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)
                 ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+                self._trace_replays += 1
                 return self._read_out(self._trace_out)
         ins = self._decode_inputs(token, pos, x_host_bf16, device=True)
         od = self._decode_body(*ins)
@@ -896,7 +900,7 @@ def main():
 
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps({
-            "model": "inclusionAI/Ling-3.2-air", "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+            "model": "inclusionAI/Ling-3.2-air", "mode": args.mode, **trace_stats(direct_stage, args.trace), "load_s": round(load_s, 2),
             "stage_dram": stage_dram, "prompt_tokens": len(prompt_ids), "generated_ids": gen, "generated_text": text,
             "prefill_ms": round(dt_pf * 1000.0, 2), "decode_median_ms": round(statistics.median(steady), 2),
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,
