@@ -292,6 +292,20 @@ def pack_nano_moe_layer_ep4(
     }
 
 
+def _resumed_stats(exp_dir: Path, sub: int, chips: int) -> dict[str, Any] | None:
+    """Reconstruct this layer's contribution to the store's DRAM budget."""
+    stem = exp_dir / f"layer_{sub:02d}_bfp8_ep4"
+    binary, sidecar = stem.with_suffix(".bin"), stem.with_suffix(".json")
+    if not binary.is_file() or not sidecar.is_file():
+        return None
+    meta = json.loads(sidecar.read_text())
+    size = binary.stat().st_size
+    per_chip = int(meta["per_chip_bytes"])
+    if (meta["sublayer"], meta["chips"]) != (sub, chips) or per_chip <= 0 or size != chips * per_chip:
+        raise ValueError(f"Inconsistent packed layer {stem.name}. Repack with --no-resume.")
+    return {"sublayer": sub, "per_chip_bytes": per_chip, "total_bytes": size, "elapsed_s": 0.0}
+
+
 def load_nano_ep4_layer(dev, store_dir: str | Path, sub: int, *, chips: int = 4) -> dict[str, Any]:
     """Load one pre-packed lossless `bfloat8_b` EP4 Nano-95B MoE layer onto a Blackhole MeshDevice."""
     import ttnn
@@ -385,14 +399,16 @@ def main() -> None:
     target_subs = [int(x) for x in args.layers.split(",") if x.strip()] if args.layers else moe_subs
 
     exp_dir = args.out_dir / "experts"
-    pending = [
-        s for s in target_subs
-        if not (resume and (exp_dir / f"layer_{s:02d}_bfp8_ep4.bin").exists() and (exp_dir / f"layer_{s:02d}_bfp8_ep4.json").exists())
-    ]
+    by_layer = {}
+    if resume:
+        for sub in target_subs:
+            entry = _resumed_stats(exp_dir, sub, args.chips)
+            if entry is not None:
+                by_layer[sub] = entry
+    pending = [s for s in target_subs if s not in by_layer]
     print(f"[nano-pack] {len(target_subs) - len(pending)} already packed, {len(pending)} to pack", flush=True)
 
     t_all = time.time()
-    stats = []
     for idx, sub in enumerate(pending):
         free_gib = shutil.disk_usage(args.out_dir).free / (1024**3)
         if free_gib < 200.0:
@@ -410,9 +426,10 @@ def main() -> None:
             cpb=3,
             workers=args.workers,
         )
-        stats.append(res)
+        by_layer[sub] = res
         print(f"  progress {idx + 1}/{len(pending)} | elapsed={time.time() - t_all:.1f}s | free={free_gib:.1f} GiB", flush=True)
 
+    stats = [by_layer[s] for s in target_subs]
     tot_chip = sum(int(r["per_chip_bytes"]) for r in stats)
     meta_out = {
         "source_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
