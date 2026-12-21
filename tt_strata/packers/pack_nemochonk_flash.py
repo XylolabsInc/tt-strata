@@ -454,6 +454,9 @@ def pack_moe_sublayer_ep4(
     gu_ps = default_gu_ps(pairs * TILE, banks)
     q_p, r_p = divmod(pairs, banks)
     bank_cols = _dn_bank_cols(H, banks)
+    assert min(nc for _, nc in bank_cols) >= dn_cpb, (
+        f"dn_cpb={dn_cpb} leaves empty down-projection cores: H={H} gives {[nc for _, nc in bank_cols]} tiles per bank"
+    )
     core_slices = _dn_core_slices(bank_cols, dn_cpb)
     CODEC_SKIP = 255
     gu_r = 256
@@ -716,7 +719,13 @@ def main() -> None:
     ap.add_argument("--s3-frac", type=float, default=0.0, help="Fraction of routed experts promoted to S3_K (balanced per rank)")
     ap.add_argument("--imatrix-stats", type=Path, default=None, help="Optional CLEAN imatrix_stats.pt for MCKP S3_K promotion")
     ap.add_argument("--workers", type=int, default=12, help="CPU packing threads (keep <= 16 during silicon runs)")
-    ap.add_argument("--layers", type=str, default="", help="Comma-separated MoE sublayer indices to pack (empty = all 36)")
+    ap.add_argument("--layers", type=str, default="", help="Comma-separated MoE sublayer indices to pack (empty = all)")
+    ap.add_argument("--chips", type=int, default=4, help="EP ranks (1 = single-chip store, file suffix bh_ep1)")
+    ap.add_argument("--n-slices", type=int, default=4, help="I slices per MoE layer (I_sub = expert_hidden_dim / n_slices)")
+    ap.add_argument("--dn-cpb", type=int, default=6, help="Down-projection cores per DRAM bank (<= H/32/8)")
+    ap.add_argument(
+        "--source-model", type=str, default="mistralai/NemoChonk-Flash-422B-A24B-Preview", help="Recorded in pack_meta.json"
+    )
     ap.add_argument("--only-dense", action="store_true")
     ap.add_argument("--skip-dense", action="store_true")
     ap.add_argument("--no-resume", action="store_true")
@@ -748,7 +757,9 @@ def main() -> None:
     E = int(params["moe"]["num_experts"])
     H = int(params["moe"].get("expert_latent_dim", params["moe"].get("latent_dim")))
     I_full = int(params["moe"]["expert_hidden_dim"])
-    plan = build_balanced_codec_plan(moe_sublayers, E, chips=4, s3_frac=args.s3_frac, imatrix_stats_path=args.imatrix_stats)
+    chips, n_slices = args.chips, args.n_slices
+    assert E % chips == 0 and I_full % n_slices == 0, (E, chips, I_full, n_slices)
+    plan = build_balanced_codec_plan(moe_sublayers, E, chips=chips, s3_frac=args.s3_frac, imatrix_stats_path=args.imatrix_stats)
 
     target_subs = [int(x) for x in args.layers.split(",") if x.strip()] if args.layers else moe_sublayers
     def _layer_keys(sub_id: int) -> list[str]:
@@ -761,17 +772,24 @@ def main() -> None:
     def _layer_done(sub_id: int) -> bool:
         exp_dir = args.out_dir / "experts"
         return all(
-            (exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep4.bin").exists()
-            and (exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep4.json").exists()
+            (exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep{chips}.bin").exists()
+            and (exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep{chips}.json").exists()
             and (exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.json").exists()
-            for s in range(4)
+            for s in range(n_slices)
         )
+
+    def _done_stats(sub_id: int) -> dict[str, Any]:
+        # A resumed run must still count the layers packed earlier, or pack_meta.json undercounts the store.
+        exp_dir = args.out_dir / "experts"
+        tot_b = sum((exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep{chips}.bin").stat().st_size for s in range(n_slices))
+        s3 = json.loads((exp_dir / f"layer_{sub_id:02d}_s0.mckp.json").read_text()).get("s3_count")
+        return {"sublayer": sub_id, "skipped": True, "s3_count": s3, "per_chip_bytes": tot_b // chips}
 
     pending_subs = [s for s in target_subs if not (resume and _layer_done(s))]
     print(f"[pack] {len(target_subs) - len(pending_subs)} already packed, {len(pending_subs)} to pack", flush=True)
 
     t_all = time.time()
-    stats = []
+    stats = [_done_stats(s) for s in target_subs if s not in pending_subs]
     use_prefetch = (args.http_url is not None)
     pf_pool = ThreadPoolExecutor(max_workers=1) if use_prefetch else None
     next_fut = None
@@ -800,11 +818,11 @@ def main() -> None:
                 args.out_dir,
                 H=H,
                 I_full=I_full,
-                n_slices=4,
+                n_slices=n_slices,
                 E=E,
-                chips=4,
+                chips=chips,
                 banks=8,
-                dn_cpb=6,
+                dn_cpb=args.dn_cpb,
                 workers=args.workers,
                 resume=False,
                 prefetched=raw_cur,
@@ -820,11 +838,16 @@ def main() -> None:
         if pf_pool is not None:
             pf_pool.shutdown(wait=False)
 
+    stats.sort(key=lambda r: int(r["sublayer"]))
     tot_exp_chip = sum(int(r["per_chip_bytes"]) for r in stats)
     meta_out = {
-        "source_model": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+        "source_model": args.source_model,
+        "chips": chips,
+        "n_slices": n_slices,
+        "dn_cpb": args.dn_cpb,
         "s3_frac": args.s3_frac,
         "imatrix_stats": str(args.imatrix_stats) if args.imatrix_stats else None,
+        "experts_per_chip_bytes": tot_exp_chip,
         "experts_per_chip_gib": round(tot_exp_chip / (1024**3), 4),
         "layers": stats,
     }
