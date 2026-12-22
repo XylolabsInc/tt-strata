@@ -760,8 +760,9 @@ def main() -> None:
     ap.add_argument("--imatrix-stats", type=Path, default=None, help="Optional CLEAN imatrix_stats.pt for MCKP S3_K promotion")
     ap.add_argument(
         "--calib-codes", type=Path, default=None,
-        help="Directory of calibrated code stores (codes_sNN.pt, strata_calib format); replaces the RTN fast path",
+        help="Directory of calibrated code stores (codes_sNN.pt, strata_calib format); the default way to pack experts",
     )
+    ap.add_argument("--rtn", action="store_true", help="Pack round-to-nearest experts instead (same size, higher KL)")
     ap.add_argument(
         "--codec-plan", type=Path, default=None,
         help='JSON {sublayer: [codec per expert] | {"w1": [...], "w2": [...]}}; overrides --s3-frac/--imatrix-stats',
@@ -778,6 +779,8 @@ def main() -> None:
     ap.add_argument("--skip-dense", action="store_true")
     ap.add_argument("--no-resume", action="store_true")
     args = ap.parse_args()
+    if not args.only_dense and args.rtn == (args.calib_codes is not None):
+        ap.error("pass either --calib-codes DIR (calibrated experts) or --rtn (round to nearest; the same size, higher KL)")
 
     src_dir = args.src_dir
     if src_dir is None and args.repo is not None:

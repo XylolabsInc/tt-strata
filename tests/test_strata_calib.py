@@ -372,7 +372,11 @@ def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
         pk.main()
         return json.loads((out / "experts/layer_03_s0.mckp.json").read_text())
 
-    assert run()["calibrated"] is False  # the same request resumes
+    with pytest.raises(SystemExit):
+        run()  # round to nearest has to be asked for
+    with pytest.raises(SystemExit):
+        run("--rtn", "--calib-codes", str(codes))
+    assert run("--rtn")["calibrated"] is False  # the same request resumes
     with pytest.raises(ValueError, match="other codes"):
         run("--calib-codes", str(codes))
     image = out / "experts/layer_03_s0.mckp.bh_ep1.json"
@@ -380,7 +384,7 @@ def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
     image.write_text(json.dumps({k: v for k, v in json.loads(new).items() if k != "codecs"}))
     with pytest.raises(ValueError, match="does not record"):
         run("--calib-codes", str(codes))
-    assert run()["calibrated"] is False  # an old RTN pack still resumes
+    assert run("--rtn")["calibrated"] is False  # an old RTN pack still resumes
     image.write_text(new)
     first = run("--calib-codes", str(codes), "--no-resume")
     assert first["calibrated"] and first["calib_sha256"]
@@ -392,7 +396,7 @@ def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="other codes"):
         run("--calib-codes", str(codes), "--chips", "2")
     with pytest.raises(ValueError, match="other codes"):
-        run()
+        run("--rtn")
     torch.save({**store, "source": "org/other@1"}, codes / "codes_s03.pt")
     with pytest.raises(ValueError, match="calibrated from"):
         run("--calib-codes", str(codes), "--no-resume")
