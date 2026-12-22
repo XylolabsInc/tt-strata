@@ -183,20 +183,30 @@ def save_layer_mckp_pack(out_dir: Path, layer_id: int, experts_raw: dict[int, tu
     return len(s3_set), cur
 
 
+def check_calib_store(layer_id: int, calib: dict) -> set[int]:
+    """Experts in S3_K; raises unless the store fits this geometry and holds every expert in one codec."""
+    sf = _sf()
+    shapes = tuple(calib["w1"]["shape"]), tuple(calib["w2"]["shape"])
+    if shapes != ((2 * I_MOE, H), (H, I_MOE)):
+        raise ValueError(f"layer {layer_id}: store shapes {shapes} do not fit H={H}, I={I_MOE}")
+    s2, s3 = ({p: set(calib[p][c]["experts"].tolist()) for p in ("w1", "w2")} for c in (sf.CODEC_S2K, sf.CODEC_S3K))
+    if s2["w1"] != s2["w2"] or s3["w1"] != s3["w2"] or s2["w1"] & s3["w1"] or s2["w1"] | s3["w1"] != set(range(E_MOE)):
+        raise ValueError(f"layer {layer_id}: the store must hold every expert in exactly one codec, the same for w1 and w2")
+    return s3["w1"]
+
+
 def save_layer_calib_pack(out_dir: Path, layer_id: int, calib: dict, pool: ThreadPoolExecutor):
     """Write layer_XX.mckp.bin + .json from a calibrated code store; each expert keeps the codec it was calibrated in."""
     from tt_strata.format.strata_calib import calib_expert_codes
 
     sf = _sf()
-    s2, s3 = ({p: set(calib[p][c]["experts"].tolist()) for p in ("w1", "w2")} for c in (sf.CODEC_S2K, sf.CODEC_S3K))
-    if s2["w1"] != s2["w2"] or s3["w1"] != s3["w2"] or s2["w1"] & s3["w1"] or s2["w1"] | s3["w1"] != set(range(E_MOE)):
-        raise ValueError(f"layer {layer_id}: the store must hold every expert in exactly one codec, the same for w1 and w2")
+    s3 = check_calib_store(layer_id, calib)
 
     def _one(e: int):
-        codec = sf.CODEC_S3K if e in s3["w1"] else sf.CODEC_S2K
+        codec = sf.CODEC_S3K if e in s3 else sf.CODEC_S2K
         return e, codec, codes_to_bytes(*calib_expert_codes(calib, "w1", codec, e), *calib_expert_codes(calib, "w2", codec, e), codec)
 
-    return len(s3["w1"]), _write_layer(out_dir, layer_id, pool.map(_one, range(E_MOE)), len(s3["w1"]), calibrated=True)
+    return len(s3), _write_layer(out_dir, layer_id, pool.map(_one, range(E_MOE)), len(s3), calibrated=True, source=calib.get("source"))
 
 
 def _write_layer(out_dir: Path, layer_id: int, packed, s3_count: int, **extra) -> int:
@@ -204,12 +214,18 @@ def _write_layer(out_dir: Path, layer_id: int, packed, s3_count: int, **extra) -
     bin_path = out_dir / f"layer_{layer_id:02d}.mckp.bin"
     meta_path = out_dir / f"layer_{layer_id:02d}.mckp.json"
     cur = 0
-    with open(bin_path, "wb") as fb:
+    # The runner prefers the prepacked image over these files and the prepacker skips a layer that has one: drop it.
+    for old in out_dir.glob(f"layer_{layer_id:02d}.mckp.bh_ep*"):
+        old.unlink()
+    meta_path.unlink(missing_ok=True)
+    tmp = bin_path.with_suffix(".bin.part")
+    with open(tmp, "wb") as fb:
         for e, c_id, (qgu, sgu, qdn, sdn) in packed:
             rec = {"e": e, "codec": c_id, "off": cur, "lens": [len(qgu), len(sgu), len(qdn), len(sdn)]}
             fb.write(qgu); fb.write(sgu); fb.write(qdn); fb.write(sdn)
             cur += sum(rec["lens"])
             records.append(rec)
+    os.replace(tmp, bin_path)
     meta_path.write_text(json.dumps({"layer": layer_id, "H": H, "I": I_MOE, "E": E_MOE, "s3_count": s3_count, "bytes": cur, "records": records, **extra}))
     return cur
 
@@ -285,12 +301,20 @@ def main(argv: list[str] | None = None):
         from tt_strata.format.strata_calib import load_calib_store
 
         exp_dir = Path(args.out_store) / "experts"
+        for lay in range(FIRST_MOE_LAYER, N_LAYERS):  # check every store before the first write
+            calib = load_calib_store(args.calib_codes, lay, repo=args.repo, mmap=True)
+            if calib is None:
+                raise FileNotFoundError(f"{args.calib_codes} has no store for layer {lay}")
+            if not calib.get("source"):  # GLM-5.3-Flash and hydra-1-flash share one geometry
+                raise ValueError(f"{args.calib_codes}: the store for layer {lay} does not name its source model")
+            check_calib_store(lay, calib)
         exp_dir.mkdir(parents=True, exist_ok=True)
+        state_path = Path(args.out_store) / "pack_state.json"
+        state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+        state_path.write_text(json.dumps({**state, "calib_codes": str(args.calib_codes)}, indent=2))
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             for lay in range(FIRST_MOE_LAYER, N_LAYERS):
-                calib = load_calib_store(args.calib_codes, lay)
-                if calib is None:
-                    raise FileNotFoundError(f"{args.calib_codes} has no store for layer {lay}")
+                calib = load_calib_store(args.calib_codes, lay, repo=args.repo)
                 s3_cnt, n_bytes = save_layer_calib_pack(exp_dir, lay, calib, pool)
                 print(f"  [CALIB] L{lay:02d}: {s3_cnt} S3_K + {E_MOE - s3_cnt} S2_K = {n_bytes / 1e9:.2f} GB", flush=True)
         return
@@ -323,6 +347,8 @@ def main(argv: list[str] | None = None):
 
     state_path = store / "pack_state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+    if state.get("calib_codes"):
+        raise ValueError(f"{store} holds calibrated experts; pack RTN codes into another --out-store")
     state["repo"] = args.repo
     state["revision"] = args.revision
     state["s3_frac"] = args.s3_frac

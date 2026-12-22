@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import http.client
 import json
 import os
@@ -483,6 +484,9 @@ def pack_moe_sublayer_ep4(
         print(f"[moe L{sub:02d}] already packed ({tot_b / (1024**3):.3f} GiB total / {tot_b / chips / (1024**3):.3f} GiB/chip), skipping", flush=True)
         return {"sublayer": sub, "skipped": True, "per_chip_bytes": tot_b // chips}
 
+    # Drop the old manifests first: an interrupted repack must not leave a new image under an old description.
+    for s in range(n_slices):
+        (exp_dir / f"layer_{sub:02d}_s{s}.mckp.json").unlink(missing_ok=True)
     t0 = time.time()
     if calib_store is not None:
         # Codes and scales come from the store: the MXFP4 source is not read at all.
@@ -721,7 +725,9 @@ def pack_moe_sublayer_ep4(
                     "s3_count": sum(1 for c in codecs if c == CODEC_S3K),
                     "codecs": codecs,
                     "codecs_dn": codecs_dn,
+                    "s3_count_dn": sum(1 for c in codecs_dn if c == CODEC_S3K),
                     "calibrated": calib_store is not None,
+                    "calib_sha256": calib_store.get("sha256") if calib_store is not None else None,
                 }
             )
             + "\n"
@@ -820,7 +826,37 @@ def main() -> None:
             ks.extend([p + "w1.weight", p + "w1.weight_scale", p + "w2.weight", p + "w2.weight_scale"])
         return ks
 
+    def _calib_sha(sub_id: int) -> str | None:
+        if args.calib_codes is None:
+            return None
+        path = args.calib_codes / f"codes_s{sub_id:02d}.pt"
+        if not path.is_file():
+            raise FileNotFoundError(f"--calib-codes {args.calib_codes} has no store for MoE sublayer {sub_id}")
+        if sub_id not in calib_sha:
+            with open(path, "rb") as fh:
+                calib_sha[sub_id] = hashlib.file_digest(fh, "sha256").hexdigest()
+        return calib_sha[sub_id]
+
+    calib_sha: dict[int, str] = {}
+
     def _layer_done(sub_id: int) -> bool:
+        """True when the layer is packed as asked; raises when it was packed from other codes or another plan."""
+        if not _layer_files(sub_id):
+            return False
+        want = (plan[sub_id], plan_dn.get(sub_id, plan[sub_id]), _calib_sha(sub_id))
+        for s in range(n_slices):
+            m = json.loads((args.out_dir / "experts" / f"layer_{sub_id:02d}_s{s}.mckp.json").read_text())
+            have_sha = m.get("calib_sha256") or ("unknown" if m.get("calibrated") else None)
+            if "codecs" in m and (m["codecs"], m.get("codecs_dn", m["codecs"]), have_sha) != want:
+                raise ValueError(
+                    f"{args.out_dir}: L{sub_id:02d} s{s} was packed from other codes or another codec plan; "
+                    "use a new --out-dir, or --no-resume to repack"
+                )
+            if "codecs" not in m and args.calib_codes is not None:
+                raise ValueError(f"{args.out_dir}: L{sub_id:02d} s{s} does not record its codecs; use a new --out-dir")
+        return True
+
+    def _layer_files(sub_id: int) -> bool:
         exp_dir = args.out_dir / "experts"
         return all(
             (exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep{chips}.bin").exists()
@@ -839,10 +875,8 @@ def main() -> None:
     def _need_store(sub_id: int) -> dict[str, Any] | None:
         if args.calib_codes is None:
             return None
-        st = load_calib_store(args.calib_codes, sub_id)
-        if st is None:
-            raise FileNotFoundError(f"--calib-codes {args.calib_codes} has no store for MoE sublayer {sub_id}")
-        return st
+        sha = _calib_sha(sub_id)
+        return {**load_calib_store(args.calib_codes, sub_id, repo=args.source_model), "sha256": sha}
 
     pending_subs = [s for s in target_subs if not (resume and _layer_done(s))]
     print(f"[pack] {len(target_subs) - len(pending_subs)} already packed, {len(pending_subs)} to pack", flush=True)

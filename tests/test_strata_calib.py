@@ -23,6 +23,7 @@ from tt_strata.format.tensix_format import (
     fwht128,
     pack_scales_compact_bank,
     pack_strata_bank_codes,
+    quantize_to_strata_codes,
 )
 
 
@@ -139,6 +140,10 @@ def test_rtn_packer_codes_matches_fast_path_rounding():
         q, s = rtn_packer_codes(w, code)
         assert torch.equal(s, bf16_exact(s))
         assert int(q.max()) <= CODE_LEVELS[code]
+        for i in range(w.shape[0]):
+            q_ref, s_ref = quantize_to_strata_codes(w[i], code)
+            assert torch.equal(q[i].to(torch.int64), q_ref.to(torch.int64))
+            assert torch.equal(s[i], s_ref.to(torch.bfloat16).float())
 
 
 def test_identity_hessian_never_loses_to_rtn_mse():
@@ -331,3 +336,47 @@ def test_calibrated_store_end_to_end_beats_rtn_pack(tmp_path):
             lc = row_loss((wr - dequant(q, sc, cd)).unsqueeze(0), hr).sum()
             l0 = row_loss((wr - dequant(q0, bf16_exact(s0), cd)).unsqueeze(0), hr).sum()
             assert float(lc) < float(l0), (e, proj, float(lc), float(l0))
+
+
+def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
+    """--calib-codes on a finished RTN pack must not skip its layers and call them calibrated."""
+    import json
+    import sys
+
+    from tt_strata.format.tensix_format import fwht128_and_quantize_strata
+    from tt_strata.packers import pack_nemochonk_flash as pk
+
+    E, H, I_full = 4, 256, 1024
+    gen = torch.Generator().manual_seed(9)
+    raw = {}
+    for e in range(E):
+        raw[f"layers.3.experts.{e}.w1.weight"], raw[f"layers.3.experts.{e}.w1.weight_scale"] = _mxfp4_random(I_full, H, gen)
+        raw[f"layers.3.experts.{e}.w2.weight"], raw[f"layers.3.experts.{e}.w2.weight_scale"] = _mxfp4_random(H, I_full, gen)
+    out, codes = tmp_path / "out", tmp_path / "codes"
+    kw = dict(H=H, I_full=I_full, n_slices=2, E=E, chips=1, banks=8, dn_cpb=1, workers=2, resume=False)
+    pk.pack_moe_sublayer_ep4(None, 3, [CODEC_S2K] * E, out, prefetched=dict(raw), **kw)
+    params = {"hybrid_layer_pattern": "M-MME", "moe": {"num_experts": E, "expert_latent_dim": H, "expert_hidden_dim": I_full}}
+    for name, text in (("params.json", json.dumps(params)), ("tekken.json", "{}"), ("LICENSE.md", "")):
+        (out / name).write_text(text)
+    codes.mkdir()
+    store = _store_from(lambda w, c: fwht128_and_quantize_strata(w, c), raw, E, I_full, H)
+    torch.save(store, codes / "codes_s03.pt")
+    monkeypatch.setattr(pk, "ShardSource", lambda **_: None)
+
+    def run(*extra):
+        argv = ["pack", "--out-dir", str(out), "--skip-dense", "--chips", "1", "--n-slices", "2", "--dn-cpb", "1", "--workers", "2"]
+        monkeypatch.setattr(sys, "argv", [*argv, *extra])
+        pk.main()
+        return json.loads((out / "experts/layer_03_s0.mckp.json").read_text())
+
+    assert run()["calibrated"] is False  # the same request resumes
+    with pytest.raises(ValueError, match="other codes"):
+        run("--calib-codes", str(codes))
+    first = run("--calib-codes", str(codes), "--no-resume")
+    assert first["calibrated"] and first["calib_sha256"]
+    assert run("--calib-codes", str(codes)) == first
+    with pytest.raises(ValueError, match="other codes"):
+        run()
+    torch.save({**store, "source": "org/other@1"}, codes / "codes_s03.pt")
+    with pytest.raises(ValueError, match="calibrated from"):
+        run("--calib-codes", str(codes), "--no-resume")

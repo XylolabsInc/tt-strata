@@ -14,7 +14,7 @@ from tt_strata.packers import pack_glm53_mckp as pk
 
 
 def _store(experts, codecs, layer):
-    st = {"format": CALIB_STORE_FORMAT, "mixer_sub": layer}
+    st = {"format": CALIB_STORE_FORMAT, "mixer_sub": layer, "source": "org/a@1"}
     for proj in ("w1", "w2"):
         ws = [torch.cat(x[:2]) if proj == "w1" else x[2] for x in experts.values()]
         ent = {"shape": tuple(ws[0].shape)}
@@ -46,8 +46,33 @@ def test_calib_pack_matches_rtn_pack(tmp_path, monkeypatch):
         st = _store(experts, codecs, 10)
         assert pk.save_layer_calib_pack(tmp_path / "b", 10, st, pool) == (n3, nb)
         cal = json.loads((tmp_path / "b/layer_10.mckp.json").read_text())
-        assert cal.pop("calibrated") is True and cal == meta
+        assert cal.pop("calibrated") is True and cal.pop("source") == "org/a@1" and cal == meta
         assert (tmp_path / "a/layer_10.mckp.bin").read_bytes() == (tmp_path / "b/layer_10.mckp.bin").read_bytes()
+        # A prepacked image of the old codes must not survive a repack: the runner would load it.
+        stale = tmp_path / "b/layer_10.mckp.bh_ep4.bin"
+        stale.write_bytes(b"old")
+        pk.save_layer_calib_pack(tmp_path / "b", 10, st, pool)
+        assert not stale.exists()
         st["w2"][CODEC_S3K]["experts"] = st["w2"][CODEC_S3K]["experts"][:-1]
         with pytest.raises(ValueError):
             pk.save_layer_calib_pack(tmp_path / "b", 10, st, pool)
+
+
+def test_calib_main_checks_every_store_before_writing(tmp_path, monkeypatch):
+    for k, v in (("H", 256), ("I_MOE", 128), ("E_MOE", 8), ("FIRST_MOE_LAYER", 3), ("N_LAYERS", 5)):
+        monkeypatch.setattr(pk, k, v)
+    experts = {e: (torch.randn(128, 256), torch.randn(128, 256), torch.randn(256, 128)) for e in range(8)}
+    codes, out = tmp_path / "codes", tmp_path / "store"
+    codes.mkdir()
+    codecs = [CODEC_S2K] * 4 + [CODEC_S3K] * 4
+    argv = ["--calib-codes", str(codes), "--out-store", str(out), "--workers", "2", "--repo"]
+    torch.save(_store(experts, codecs, 3), codes / "codes_s03.pt")
+    with pytest.raises(FileNotFoundError):
+        pk.main([*argv, "org/a"])
+    assert not out.exists()
+    torch.save(_store(experts, codecs, 4), codes / "codes_s04.pt")
+    with pytest.raises(ValueError, match="calibrated from"):
+        pk.main([*argv, "org/b"])
+    assert not out.exists()
+    pk.main([*argv, "org/a"])
+    assert len(list((out / "experts").glob("*.mckp.bin"))) == 2

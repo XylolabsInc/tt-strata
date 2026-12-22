@@ -436,16 +436,20 @@ def unpack_codes(p: torch.Tensor, code: int, shape) -> torch.Tensor:
     return out.reshape(shape)
 
 
-def load_calib_store(directory, mixer_sub: int):
-    """Load the calibrated code store of one MoE sublayer, or None when the directory has none for it."""
+def load_calib_store(directory, mixer_sub: int, *, repo=None, mmap: bool = False):
+    """Load the calibrated code store of one MoE sublayer, or None when the directory has none for it.
+
+    A store may name its upstream weights in "source" ("repo@revision"); with `repo`, another repo is an error."""
     from pathlib import Path
 
     p = Path(directory) / f"codes_s{mixer_sub:02d}.pt"
     if not p.is_file():
         return None
-    st = torch.load(str(p), map_location="cpu", weights_only=False)
+    st = torch.load(str(p), map_location="cpu", weights_only=False, mmap=mmap)
     if st.get("format") != CALIB_STORE_FORMAT or int(st.get("mixer_sub", -1)) != mixer_sub:
         raise ValueError(f"{p}: not a {CALIB_STORE_FORMAT} store for sublayer {mixer_sub}")
+    if repo and st.get("source") and st["source"].split("@")[0] != repo:
+        raise ValueError(f"{p}: calibrated from {st['source']}, not {repo}")
     return st
 
 
