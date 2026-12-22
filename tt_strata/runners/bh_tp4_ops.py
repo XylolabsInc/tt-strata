@@ -86,24 +86,11 @@ class _FLWeight:
         self.sharded_col = bool(sharded_col)
 
 
-def _pack_fl_ranks(
-    dev,
-    w_ranks: list[torch.Tensor],
-    fmt: str,
-    chips: int,
-    *,
-    glu_up_ranks: list[torch.Tensor] | None = None,
-    replicated: bool = False,
-    sharded_col: bool = False,
-    force: bool = False,
-):
-    """Pack per-rank [n_loc, k_loc] tensors into Wave-5 fast_linear format preserving (1, chips) mesh topology."""
+def _fl_layout(dev, n_loc: int, k_loc: int, fmt: str, *, glu: bool = False, force: bool = False):
     if ((not force) and (not _use_fl())) or fmt not in ("bfp4", "bfp8", "bf16"):
         return None
-    n_loc, k_loc = int(w_ranks[0].shape[0]), int(w_ranks[0].shape[1])
     if n_loc <= 0 or k_loc <= 0 or (k_loc % TILE != 0):
         return None
-    glu = glu_up_ranks is not None
     if not force:
         fl_mode = os.environ.get("STRATA_FL_MODE", "opt")
         if fl_mode == "opt":
@@ -117,6 +104,40 @@ def _pack_fl_ranks(
             if (not glu) and fl_max_n > 0 and n_loc > fl_max_n:
                 return None
 
+    nt_out = math.ceil(n_loc / TILE)
+    nt_real = 2 * nt_out if glu else nt_out
+    max_b = _get_fl().dev_mod.resolve_banks(dev, None, None)
+    banks = min(max_b, max(1, nt_real)) if nt_real < max_b else max_b
+
+    nt_per_bank = math.ceil(nt_real / banks)
+    if glu:
+        sbw = 2 if nt_per_bank <= 4 else 4
+    else:
+        sbw = 1 if nt_per_bank <= 3 else (2 if nt_per_bank <= 12 else 4)
+
+    bank_nsb = math.ceil(nt_per_bank / sbw)
+    return banks, sbw, bank_nsb
+
+
+def _pack_fl_ranks(
+    dev,
+    w_ranks: list[torch.Tensor],
+    fmt: str,
+    chips: int,
+    *,
+    glu_up_ranks: list[torch.Tensor] | None = None,
+    replicated: bool = False,
+    sharded_col: bool = False,
+    force: bool = False,
+):
+    """Pack per-rank [n_loc, k_loc] tensors into Wave-5 fast_linear format preserving (1, chips) mesh topology."""
+    n_loc, k_loc = int(w_ranks[0].shape[0]), int(w_ranks[0].shape[1])
+    glu = glu_up_ranks is not None
+    layout = _fl_layout(dev, n_loc, k_loc, fmt, glu=glu, force=force)
+    if layout is None:
+        return None
+    banks, sbw, bank_nsb = layout
+
     import ttnn
     from tensix_runner import weights
 
@@ -127,18 +148,6 @@ def _pack_fl_ranks(
     kt = k_loc // TILE
     nt_out = math.ceil(n_loc / TILE)
     nt_real = 2 * nt_out if glu else nt_out
-
-    max_b = dev_mod.resolve_banks(dev, None, None)
-    banks = min(max_b, max(1, nt_real)) if nt_real < max_b else max_b
-
-    nt_per_bank = math.ceil(nt_real / banks)
-    if glu:
-        sbw = 2 if nt_per_bank <= 4 else 4
-    else:
-        sbw = 1 if nt_per_bank <= 3 else (2 if nt_per_bank <= 12 else 4)
-
-    bank_nt_min = math.ceil(nt_real / banks)
-    bank_nsb = max(1, math.ceil(bank_nt_min / sbw))
     bank_nt = bank_nsb * sbw
     shard_bytes = bank_nsb * kt * sbw * tb
     assert shard_bytes % 64 == 0, shard_bytes

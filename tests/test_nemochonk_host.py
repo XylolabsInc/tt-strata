@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
 from tt_strata.format.tensix_format import (
@@ -78,6 +79,253 @@ def test_mxfp4_unpack_and_bfp8_tiles_exact():
     # BFP8_b tiles roundtrip for Nano lossless EP4
     tiles = bfp8_tiles(w.numpy())
     assert tiles.shape == (2, 4, 1088) and tiles.dtype == np.uint8
+
+
+@pytest.mark.parametrize(
+    "chips,lossless,profile,gdp,shared",
+    [
+        (1, False, None, "bfp8", "bfp8"),
+        (2, False, None, "bfp4", "bfp4"),
+        (4, False, None, "bfp4", "bfp4"),
+        (1, True, None, "bfp4", "bfp4"),
+        (4, True, None, "bfp4", "bfp4"),
+        (1, False, "balanced", "bfp4", "bfp4"),
+        (4, False, "gdp_bfp8", "bfp8", "bfp4"),
+    ],
+)
+def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, gdp, shared):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata import kernels
+    from tt_strata.runners import nemochonk_runner
+
+    class FirstWeightRead(Exception):
+        pass
+
+    def get_weight(_key):
+        raise FirstWeightRead
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=None))
+    monkeypatch.setitem(
+        sys.modules, "tt_strata.kernels.bh_ep_remap_ids", SimpleNamespace(make_rank_tensor=lambda *_: None),
+    )
+    monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(fwht128_matrix=lambda _: None), raising=False)
+    monkeypatch.setattr(nemochonk_runner, "check_ep1_context", lambda *_: None)
+    store = SimpleNamespace(
+        params={"dim": 32, "vocab_size": 32, "norm_eps": 1e-5, "dsa": {"topk": 2048},
+                "residual": {"wide_residual": {"num_residuals": 3}}},
+        blocks=[{"ffn_type": "moe", "mixer_idx": 5}],
+        has_nano_ep4=lambda _: lossless,
+        get_global=get_weight,
+    )
+    host = nemochonk_runner.NemoChonkHost.__new__(nemochonk_runner.NemoChonkHost)
+    with pytest.raises(FirstWeightRead):
+        host.__init__(store, None, chips=chips, trunk_profile=profile)
+
+    assert host.moe_mode == ("nano_bfp8" if lossless else "strata")
+    assert (host.gdp_default_fmt, host.shared_default_fmt) == (gdp, shared)
+    assert (host.dsa_fmt, host.dense_fmt, host.latent_fmt) == ("bfp8",) * 3
+
+
+@pytest.mark.parametrize("max_seq", [0, 16385, 16416])
+def test_nemochonk_rejects_unsupported_context_in_cli(monkeypatch, capsys, max_seq):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata.runners import nemochonk_runner
+
+    store = SimpleNamespace(params={"dsa": {"topk": 2048}}, blocks=[{"has_indexer": True}])
+    monkeypatch.setattr(nemochonk_runner, "NemoChonkStore", lambda _: store)
+    monkeypatch.setattr(sys, "argv", ["nemochonk", "--store", "pack", "--max-seq", str(max_seq)])
+    with pytest.raises(SystemExit, match="2"):
+        nemochonk_runner.main()
+    assert "--max-seq" in capsys.readouterr().err
+
+
+def test_ep1_context_budget_rounds_caches_to_tiles(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata.runners import nemochonk_memory as memory
+
+    view = SimpleNamespace(total_bytes_free_per_bank=1_013_000)
+    ttnn = SimpleNamespace(BufferType=SimpleNamespace(DRAM=0), get_memory_view=lambda *_: view)
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(memory, "ep1_layout_paths", lambda *_: [object()])
+    monkeypatch.setattr(memory, "_expert_bytes", lambda *_: 500_000)
+    monkeypatch.setattr(memory, "_resident_bytes", lambda *_: 1_000_000)
+    host = SimpleNamespace(
+        device=SimpleNamespace(dram_grid_size=lambda: SimpleNamespace(x=8, y=1)),
+        store=SimpleNamespace(blocks=[{"mixer_type": "dsa", "has_indexer": True}]),
+        params={"head_dim": 256, "dsa": {"head_dim": 128}},
+        max_seq=96,
+    )
+    with pytest.raises(memory.ContextLimitError, match="Use --max-seq 64 or lower"):
+        memory.check_ep1_context(host, "bfp8")
+    host.max_seq = 64
+    memory.check_ep1_context(host, "bfp8")
+
+
+@pytest.fixture
+def dsa_host():
+    from types import SimpleNamespace
+
+    from tt_strata.runners.nemochonk_runner import NemoChonkHost
+
+    host = NemoChonkHost.__new__(NemoChonkHost)
+    host.store = SimpleNamespace(
+        params={"dsa": {"topk": 2048}},
+        blocks=[{"mixer_type": "dsa", "has_indexer": True, "ffn_type": "none"}],
+    )
+    host.max_seq = 4224
+    return host
+
+
+@pytest.mark.parametrize("method", ["prefill", "generate"])
+@pytest.mark.parametrize("length,message", [(0, "at least one token"), (2049, "DSA prefill limit of 2048")])
+def test_prompt_limit_precedes_device_work(monkeypatch, dsa_host, method, length, message):
+    import sys
+    from unittest.mock import Mock
+
+    from tt_strata.runners.nemochonk_memory import ContextLimitError
+
+    monkeypatch.setitem(sys.modules, "ttnn", None)
+    dsa_host.reset_states = Mock()
+    dsa_host.release_traces = Mock()
+    with pytest.raises(ContextLimitError, match=message):
+        getattr(dsa_host, method)([1] * length)
+    dsa_host.reset_states.assert_not_called()
+    dsa_host.release_traces.assert_not_called()
+
+
+def test_prompt_capacity_includes_last_valid_token(dsa_host):
+    from tt_strata.runners.nemochonk_memory import ContextLimitError, validate_prompt_length
+
+    validate_prompt_length(dsa_host.store, 4224, 2048)
+    validate_prompt_length(dsa_host.store, 32, 32)
+    with pytest.raises(ContextLimitError, match="exceeds --max-seq 32"):
+        validate_prompt_length(dsa_host.store, 32, 33)
+
+
+@pytest.mark.parametrize("position", [-1, 4224, 1.5])
+def test_step_rejects_invalid_position_before_device_work(monkeypatch, dsa_host, position):
+    import sys
+    from unittest.mock import Mock
+
+    from tt_strata.runners.nemochonk_memory import ContextLimitError
+
+    monkeypatch.setitem(sys.modules, "ttnn", None)
+    dsa_host._make_ids = Mock()
+    with pytest.raises(ContextLimitError, match=r"Decode position .* \[0, 4224\)"):
+        dsa_host.step(1, position)
+    dsa_host._make_ids.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["generate", "dump-logits", "bar-kl", "bench"])
+def test_cli_validates_request_before_opening_device(monkeypatch, capsys, tmp_path, dsa_host, mode):
+    import struct
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata.runners import nemochonk_runner
+
+    monkeypatch.setitem(sys.modules, "ttnn", None)
+    monkeypatch.setattr(nemochonk_runner, "NemoChonkStore", lambda _: dsa_host.store)
+    monkeypatch.setattr(nemochonk_runner, "TekkenV15Tokenizer", lambda _: SimpleNamespace(encode_chat=lambda _: [1] * 2049))
+    args = ["nemochonk", "--store", "pack", "--mode", mode]
+    message = "DSA prefill limit of 2048"
+    if mode == "dump-logits":
+        args += ["--tokens", ",".join(["1"] * 2049)]
+    elif mode == "bar-kl":
+        (tmp_path / "bar-wiki-ref.kld").write_bytes(b"_logits_" + struct.pack("<Iii", 2049, 262144, 1))
+        args += ["--ref-kl-dir", str(tmp_path)]
+    elif mode == "bench":
+        args += ["--max-seq", "4192"]
+        message = "Decode position 4223"
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit, match="2"):
+        nemochonk_runner.main()
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/completions", "/v1/chat/completions"])
+def test_server_returns_400_for_oversize_prompt(monkeypatch, dsa_host, endpoint):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tt_strata.runners import nemochonk_runner
+
+    requests = []
+
+    def server(_addr, handler):
+        request = handler.__new__(handler)
+        request.path = endpoint
+        request.headers = {"Content-Length": "2"}
+        request.rfile = BytesIO(b"{}")
+        request._send = Mock()
+        requests.append(request)
+        return SimpleNamespace(serve_forever=request.do_POST)
+
+    monkeypatch.setattr(nemochonk_runner, "ThreadingHTTPServer", server)
+    dsa_host.reset_states = Mock()
+    tokenizer = Mock()
+    tokenizer.encode.return_value = tokenizer.encode_chat.return_value = [1] * 2049
+    nemochonk_runner.run_server(dsa_host, tokenizer, "test", "127.0.0.1", 0)
+    code, body = requests[0]._send.call_args.args
+    assert code == 400
+    assert "DSA prefill limit of 2048" in body["error"]
+    dsa_host.reset_states.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["json", "bin"])
+def test_ep1_rejects_missing_budget_sidecar(monkeypatch, capsys, tmp_path, missing):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata.runners import nemochonk_runner
+
+    prefix = tmp_path / "layer_05_s0.mckp"
+    present = "bin" if missing == "json" else "json"
+    (tmp_path / f"{prefix.name}.bh_ep1.{present}").touch()
+    store = SimpleNamespace(
+        params={},
+        blocks=[{"ffn_type": "moe", "mixer_idx": 5}],
+        expert_slice_prefix=lambda *_: prefix,
+        has_nano_ep4=lambda _: False,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", None)
+    monkeypatch.setattr(nemochonk_runner, "NemoChonkStore", lambda _: store)
+    monkeypatch.setattr(sys, "argv", ["nemochonk", "--store", "pack", "--chips", "1"])
+
+    with pytest.raises(SystemExit, match="2"):
+        nemochonk_runner.main()
+    message = capsys.readouterr().err
+    assert "Cannot calculate the EP1 Strata DRAM budget" in message
+    assert f"{prefix.name}.bh_ep1.{missing} is missing" in message
+
+
+def test_flash_tp4_bf16_fit_guard_precedes_device_open(monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata.runners import nemochonk_runner
+
+    store = SimpleNamespace(
+        params={},
+        blocks=[{"ffn_type": "moe", "mixer_idx": 5}] * 36 + [{"ffn_type": "dense"}] * 16,
+        has_nano_ep4=lambda _: False,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", None)
+    monkeypatch.setattr(nemochonk_runner, "NemoChonkStore", lambda _: store)
+    monkeypatch.setattr(sys, "argv", ["nemochonk", "--store", "pack", "--chips", "4",
+                                      "--trunk-profile", "bf16", "--max-seq", "4224"])
+
+    with pytest.raises(SystemExit, match="2"):
+        nemochonk_runner.main()
+    assert "Flash TP4 Strata with --trunk-profile bf16 and --max-seq 4224 exceeds" in capsys.readouterr().err
 
 
 def test_fused_wide_decode_ownership_and_guards(monkeypatch):

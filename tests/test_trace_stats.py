@@ -31,6 +31,7 @@ def stage(request, monkeypatch):
         host._traces = {}
         host.force_sparse_dsa = False
         host.dsa_topk = 2048
+        host.max_seq = 4224
         host._make_ids = host._make_pos = MagicMock()
         step = lambda: host.step(7, 1)[0]
     elif isinstance(host, Glm53StageHost):
@@ -84,6 +85,7 @@ def test_nemochonk_tg128_uses_separate_prompts_and_power_windows(monkeypatch, tr
     tok.encode_chat.return_value = [1, 2, 3]
     tok.decode.return_value = "done"
     host.load_seconds, host.dram_summary = 1.0, {}
+    host.max_seq = 4224
     host.prefill.return_value = 1, {}
     host.generate.return_value = [2], {}
     host.use_trace, host._trace_failed, host._trace_replays = traced, False, 0
