@@ -12,12 +12,18 @@ from tt_strata.wave2.model_specs import PROFILES
 
 RUNNERS = Path(__file__).parents[1] / "tt_strata" / "runners"
 OPTIONS = {option for options in MEASURED.values() for option in options}
+DEVSTRAL_DEFAULTS = {
+    "STRATA_CCL_MODE": "ag_r4",
+    "STRATA_CCL_L1": "1",
+    "STRATA_CCL_LINKS": "2",
+    "TENSIX_DECODE_PROGRAM": "fast",
+}
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     # setenv first, so monkeypatch also removes what enable_measured adds.
-    for option in OPTIONS:
+    for option in OPTIONS | DEVSTRAL_DEFAULTS.keys():
         monkeypatch.setenv(option, "")
         monkeypatch.delenv(option)
 
@@ -30,6 +36,8 @@ def _on():
 def test_measured_options_default_on(name):
     enable_measured(name)
     assert _on() == set(MEASURED[name])
+    settings = {option: os.environ[option] for option in DEVSTRAL_DEFAULTS if option in os.environ}
+    assert settings == (DEVSTRAL_DEFAULTS if name == "devstral2_123b" else {})
 
 
 def test_explicit_zero_wins(monkeypatch):
@@ -39,10 +47,27 @@ def test_explicit_zero_wins(monkeypatch):
     assert _on() == set(MEASURED["nemochonk"]) - {"STRATA_TILE_GDP"}
 
 
+def test_devstral_keeps_explicit_settings(monkeypatch):
+    overrides = {
+        "STRATA_CCL_MODE": "",
+        "STRATA_CCL_L1": "0",
+        "STRATA_CCL_LINKS": "1",
+        "TENSIX_DECODE_PROGRAM": "exact",
+        "STRATA_PACK_DECODE_CCL": "0",
+        "STRATA_REUSE_DECODE_ROPE": "0",
+    }
+    for option, value in overrides.items():
+        monkeypatch.setenv(option, value)
+    enable_measured("devstral2_123b")
+    assert {option: os.environ[option] for option in overrides} == overrides
+
+
 @pytest.mark.parametrize("chips", [1, 2])
-def test_other_meshes_stay_off(chips):
-    enable_measured("nemochonk", chips=chips)
+@pytest.mark.parametrize("name", ["nemochonk", "devstral2_123b"])
+def test_other_meshes_stay_off(chips, name):
+    enable_measured(name, chips=chips)
     assert not _on()
+    assert not DEVSTRAL_DEFAULTS.keys() & os.environ.keys()
 
 
 def test_unmeasured_generic_models_stay_off():
@@ -50,6 +75,7 @@ def test_unmeasured_generic_models_stay_off():
         if name != "devstral2_123b":
             enable_measured(name)
     assert not _on()
+    assert not DEVSTRAL_DEFAULTS.keys() & os.environ.keys()
 
 
 def test_unmeasured_runners_do_not_opt_in():

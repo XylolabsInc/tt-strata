@@ -96,7 +96,7 @@ These options shorten a decode step without changing its output. We ran each mod
 | `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash |
 | `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |
 
-Defaults apply on four chips; set a variable to `0` to turn it off. The packed gather runs only with `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`. The NemoChonk runner sets both. The Devstral-2 runs above also set `STRATA_CCL_LINKS=2` and `TENSIX_DECODE_PROGRAM=fast`, which the generic runner leaves unset. Its row in the results table is an earlier run from 2026-12-14.
+Defaults apply on four chips. Set a toggle in the table to `0` to turn it off. Packed gather requires `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`, which the NemoChonk and Devstral-2 runners both set by default. The Devstral-2 runner also defaults to `STRATA_CCL_LINKS=2` and `TENSIX_DECODE_PROGRAM=fast`. Its row in the main results table is from 2026-12-14.
 
 ## Models
 
