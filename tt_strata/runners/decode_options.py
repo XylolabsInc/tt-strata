@@ -20,14 +20,23 @@ MEASURED = {
     "nemochonk": _SHARED + (
         "STRATA_TILE_GDP", "STRATA_DSA_ROW_IO", "STRATA_FUSED_WIDE", "STRATA_BALANCE_MCKP_GU",
     ),
-    # The packed gather also needs STRATA_CCL_MODE=ag_r4 and STRATA_CCL_L1=1.
     "devstral2_123b": ("STRATA_PACK_DECODE_CCL", "STRATA_REUSE_DECODE_ROPE"),
+}
+
+_DEVSTRAL_DEFAULTS = {
+    "STRATA_CCL_MODE": "ag_r4",
+    "STRATA_CCL_L1": "1",
+    "STRATA_CCL_LINKS": "2",
+    "TENSIX_DECODE_PROGRAM": "fast",
 }
 
 
 def enable_measured(name: str, *, chips: int = 4) -> None:
-    """Default the measured options to on. Keep any value the caller has set."""
+    """Apply four-chip defaults and keep any value the caller has set."""
     if chips != 4:
         return
+    if name == "devstral2_123b":
+        for option, value in _DEVSTRAL_DEFAULTS.items():
+            os.environ.setdefault(option, value)
     for option in MEASURED.get(name, ()):
         os.environ.setdefault(option, "1")
