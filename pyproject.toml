@@ -32,7 +32,7 @@ quant = [
 tensix = [
   "huggingface_hub>=0.30",
   "safetensors>=0.5",
-  "tokenizers>=0.21",
+  "tokenizers>=0.21,<1",
   "ttnn==0.83.0; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 dev = [
