@@ -236,11 +236,6 @@ def _get_gdp_wy_masks(dev, chips: int, C: int, U: int) -> dict[str, Any]:
         )
 
     m_cs_t = torch.tril(torch.ones(C, C, dtype=torch.float32)).T.contiguous()
-    m_rep_t = torch.zeros(C, M, dtype=torch.float32)
-    for t in range(C):
-        m_rep_t[t, t * U : (t + 1) * U] = 1.0
-    m_last = torch.zeros(C, 1, dtype=torch.float32)
-    m_last[C - 1, 0] = 1.0
     m_tril = torch.tril(torch.ones(M, M, dtype=torch.float32), diagonal=-1)
     m_qk = torch.zeros(C, M, dtype=torch.float32)
     for t in range(C):
@@ -259,8 +254,6 @@ def _get_gdp_wy_masks(dev, chips: int, C: int, U: int) -> dict[str, Any]:
 
     out = {
         "M_cs_T": _to_dev(m_cs_t),
-        "M_rep_T": _to_dev(m_rep_t),
-        "M_last_col": _to_dev(m_last),
         "M_tril": _to_dev(m_tril),
         "M_qk": _to_dev(m_qk),
         "M_eye": _to_dev(m_eye),
@@ -268,6 +261,27 @@ def _get_gdp_wy_masks(dev, chips: int, C: int, U: int) -> dict[str, Any]:
     }
     _GDP_WY_MASKS[key] = out
     return out
+
+
+def _gdp_wy_decay_copies(token_decay, microsteps: int):
+    """Repeat each cumulative log-decay per microstep and select the chunk end."""
+    import ttnn
+
+    # A selector matmul rounds the FP32 input to TF32. Both operands of a
+    # same-token decay difference must preserve the original FP32 value.
+    chunks, heads, _, tokens = token_decay.shape
+    rows = ttnn.to_layout(token_decay, ttnn.ROW_MAJOR_LAYOUT)
+    if microsteps == 1:
+        microstep_decay = ttnn.clone(token_decay)
+    else:
+        repeated = ttnn.repeat_interleave(rows, repeats=microsteps, dim=3)
+        microstep_decay = ttnn.to_layout(repeated, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(repeated)
+    last = ttnn.slice(rows, [0, 0, 0, tokens - 1], [chunks, heads, 1, tokens])
+    chunk_end_decay = ttnn.to_layout(last, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(last)
+    ttnn.deallocate(rows)
+    return microstep_decay, chunk_end_decay
 
 
 class BlackholeGDP:
@@ -806,8 +820,7 @@ class BlackholeGDP:
         # 3) Parallel WY precomputation across all nc chunks (ZERO token loop!)
         ck = self._ck_f32
         G_tok_row = ttnn.matmul(gc_row, masks["M_cs_T"], compute_kernel_config=ck); ttnn.deallocate(gc_row)
-        G_mic_row = ttnn.matmul(G_tok_row, masks["M_rep_T"], compute_kernel_config=ck)
-        G_end = ttnn.matmul(G_tok_row, masks["M_last_col"], compute_kernel_config=ck)
+        G_mic_row, G_end = _gdp_wy_decay_copies(G_tok_row, U)
         G_tok = ttnn.transpose(G_tok_row, 2, 3); ttnn.deallocate(G_tok_row)
         G_mic = ttnn.transpose(G_mic_row, 2, 3)
 
