@@ -6,6 +6,7 @@ and zero-waste shared tail code-tile packing for Blackhole Tensix."""
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 from pathlib import Path
 import threading
@@ -283,6 +284,32 @@ def pack_s15_5trit_tiles(trits_kn: torch.Tensor) -> torch.Tensor:
     out = torch.zeros((kt, nt, 208), dtype=torch.uint8, device=v.device)
     out[:, :, :205] = p205
     return out.contiguous()
+
+
+def check_s15_5trit_layout(prefix: str | Path, experts_per_chip: int = 4) -> int:
+    """Stop if a prepacked layer has ternary tiles that the kernels cannot read. Returns the number of tiles checked.
+
+    The kernels read 205 consecutive bytes of each 208-byte tile and the packer writes three zero bytes behind them. A
+    store in the earlier layout, four runs of 52 bytes, loads without an error and gives wrong weights.
+    """
+    meta = json.loads(Path(f"{prefix}.bh_ep4.json").read_text())
+    chips, experts, banks = meta["chips"], meta["E"], meta["banks"]
+    raw = np.memmap(f"{prefix}.bh_ep4.bin", dtype=np.uint8, mode="r")
+    checked = 0
+    for part in ("gu", "dn"):
+        t, tm = meta["tensors"][part], meta["tensors"][f"{part}_meta"]
+        width = int(meta[f"{part}_wrow"])
+        rows = raw[t["off"] : t["off"] + t["nbytes"]].reshape(chips, -1, banks, width)
+        pages = np.frombuffer(raw[tm["off"] : tm["off"] + tm["nbytes"]].tobytes(), dtype=np.uint32).reshape(chips, experts, banks, 16)
+        for chip in range(chips):
+            ternary = np.flatnonzero(pages[chip, :, 0, 0] == CODEC_S15_5TRIT)
+            for e in ternary[:: max(1, len(ternary) // experts_per_chip)][:experts_per_chip]:
+                start = int(pages[chip, e, 0, 1])
+                tail = [rows[chip, pos // width, 0, pos % width] for pos in range(start + 205, start + 208)]
+                if any(tail):
+                    raise ValueError(f"{prefix}: expert {e} has ternary tiles in the old 4 x 52 byte layout; download this layer again")
+                checked += 1
+    return checked
 
 
 def pack_scales_compact_bank(scales_n_g: torch.Tensor) -> torch.Tensor:

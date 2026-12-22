@@ -33,6 +33,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+from ..format.tensix_format import check_s15_5trit_layout
 from . import paths as _paths
 
 _paths.ensure_kernels_on_path()
@@ -286,8 +287,13 @@ class DeepSeekV41Store:
         self.root = Path(store_dir)
         cfg_all = json.loads((self.root / "config.json").read_text())
         self.cfg = cfg_all.get("text_config", cfg_all)
+        self.codec = json.loads((self.root / "pack_meta.json").read_text())["codec"]  # the packer names it, not the runner
         self.dense_dir = self.root / "dense_q8"
         self._handles: dict[str, object] = {}
+        for lid in range(int(self.cfg["num_hidden_layers"])):
+            prefix = self.expert_prefix(lid)
+            if Path(f"{prefix}.bh_ep4.bin").is_file():
+                check_s15_5trit_layout(prefix)
 
     def _open(self, path: Path):
         sp = str(path)
@@ -1679,7 +1685,7 @@ def main() -> None:
             rec = {
                 "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
                 "revision": "1589ebaad349",
-                "codec": "MIXED_MCKP_S3K_S2K_S15_5TRIT_G128_LDLQ",
+                "codec": store.codec,
                 "chips": args.chips,
                 "engram_enabled": engram_prov is not None,
                 "bench_pp512_tg128": st,
