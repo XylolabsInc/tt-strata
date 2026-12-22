@@ -115,6 +115,22 @@ Defaults apply on four chips; set a variable to `0` to turn it off. The packed g
 
 Each bundle ships `install.sh` and `run.sh`. For the generic runner, `--help` lists the ten model names.
 
+The NemoChonk-Flash packer requires `--rtn` to pack experts from upstream weights or `--calib-codes DIR` to use
+calibrated experts. [Calibration guide](docs/calibration.md)
+
+### NemoChonk request limits
+
+The Nano and Flash DSA prefill takes 1 to 2,048 tokens, up to the configured `--max-seq`.
+The prompt count includes the chat template and any special tokens. Decode positions are zero-based and must
+be less than `--max-seq`. Sparse DSA requires a multiple of 32 up to 16,384 positions.
+
+For single-chip Strata stores, the runner budgets resident weights and caches per DRAM bank after the allocator
+reserves trace memory. Every routed expert slice needs a compatible `.bh_ep1.json` manifest and `.bh_ep1.bin`
+payload. The estimate covers resident buffers. Prefill and decode can also allocate temporary buffers.
+On four Blackhole chips the runner rejects Flash Strata's BF16 trunk at `--max-seq 4224` and above.
+This is a guard for that profile. Other multi-chip profiles and the lossless Nano pack do not have a full
+resident DRAM estimate.
+
 ## Quickstart (for agents)
 
 The format code, the MCKP planner, the packers and the CPU checks run on a CPU host without `ttnn`. The runners need the QuietBox 2.
@@ -151,7 +167,7 @@ Host tests (the `*_device.py` files skip unless `TENSIX_RUN_SILICON=1`):
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 pytest -q
-# 127 passed, 35 skipped, 8 subtests passed in ...
+# 190 passed, 35 skipped, 8 subtests passed
 ```
 
 Needs the device: the QuietBox 2 host, with SFPI 7.96.0 in `ttnn`'s `runtime/` directory. Install the `tensix` extra, point `TENSIX_KERNELS` at a [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) checkout, then pack NemoChonk-Nano-95B (Mistral 5) from the upstream weights and benchmark it on the four chips:

@@ -38,6 +38,7 @@ def _host(cls, calls):
     h.device = None
     h.force_sparse_dsa = False
     h.dsa_topk = 1 << 30
+    h.max_seq = 4224
     h.release_trace = lambda: None
     h.release_traces = lambda: None
 

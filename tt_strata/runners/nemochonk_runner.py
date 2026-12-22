@@ -22,7 +22,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import statistics
 import struct
 import sys
@@ -37,6 +36,15 @@ from safetensors import safe_open
 
 from . import paths as _paths
 from .decode_options import enable_measured
+from .nemochonk_memory import (
+    ContextLimitError,
+    check_ep1_context,
+    ep1_layout_paths,
+    validate_decode_position,
+    validate_max_seq,
+    validate_prompt_length,
+    validate_strata_profile,
+)
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -58,7 +66,7 @@ from tt_strata.packers.pack_nemochonk_nano import load_nano_ep4_layer
 
 
 class TekkenV15Tokenizer:
-    """Zero-dependency Mistral Tekken v15 tokenizer directly reading `tekken.json`."""
+    """Mistral Tekken v15 tokenizer that reads `tekken.json` directly. Needs the `regex` package."""
 
     def __init__(self, tekken_path: str | Path):
         data = json.loads(Path(tekken_path).read_text())
@@ -89,12 +97,12 @@ class TekkenV15Tokenizer:
         self.sys_start = self.special_str_to_id.get("[SYSTEM_PROMPT]", 17)
         self.sys_end = self.special_str_to_id.get("[/SYSTEM_PROMPT]", 18)
 
-        self._re = None
+        # The standard `re` module cannot read this pattern (\p{L} classes), and any other split gives wrong tokens.
         try:
-            import regex as _regex
-            self._re = _regex.compile(self.pattern_str)
-        except Exception:
-            self._re = re.compile(r"\s+|[^\s\w]+|[A-Za-z]+|[0-9]{1,3}|.", re.UNICODE)
+            import regex
+        except ImportError as err:
+            raise RuntimeError("the NemoChonk tokenizer needs the regex package: pip install regex") from err
+        self._re = regex.compile(self.pattern_str)
 
     def _bpe_piece(self, piece: bytes) -> list[int]:
         if piece in self.bytes_to_rank:
@@ -176,6 +184,13 @@ class NemoChonkStore:
 
     def has_nano_ep4(self, sublayer: int) -> bool:
         return (self.root / f"experts/layer_{sublayer:02d}_bfp8_ep4.json").is_file()
+
+
+def _resolve_moe_mode(store: NemoChonkStore, moe_mode: str) -> str:
+    if moe_mode != "auto":
+        return moe_mode
+    first_moe = next((b["mixer_idx"] for b in store.blocks if b["ffn_type"] == "moe"), None)
+    return "nano_bfp8" if first_moe is not None and store.has_nano_ep4(first_moe) else "strata"
 
 
 class NemoChonkDecoderBlock:
@@ -447,20 +462,13 @@ class NemoChonkHost:
         chips: int = 4,
         max_seq: int = 4224,
         use_trace: bool = True,
-        trunk_profile: str = "balanced",
+        trunk_profile: str | None = None,
         moe_mode: str = "auto",
         lm_head_fmt: str = "bfp8",
         bfp8_gdp_blocks: set[int] | None = None,
         bfp8_shared_blocks: set[int] | None = None,
         force_sparse_dsa: bool = False,
     ):
-        import ttnn
-        from tensix_runner import ops
-        from tt_strata.kernels import strata_moe as sm
-        from tt_strata.kernels.bh_ep_remap_ids import make_rank_tensor
-        from . import bh_tp4_ops as tp4
-        from .ling32_runner import dram_usage_summary
-
         self.store = store
         self.device = dev
         self.chips = int(chips)
@@ -474,12 +482,16 @@ class NemoChonkHost:
         self.max_seq = int(max_seq)
         self.use_trace = bool(use_trace)
         self.force_sparse_dsa = bool(force_sparse_dsa)
+        validate_max_seq(store, self.max_seq, force_sparse=self.force_sparse_dsa)
 
-        if moe_mode == "auto":
-            first_moe = next((b["mixer_idx"] for b in store.blocks if b["ffn_type"] == "moe"), None)
-            self.moe_mode = "nano_bfp8" if (first_moe is not None and store.has_nano_ep4(first_moe)) else "strata"
-        else:
-            self.moe_mode = moe_mode
+        self.moe_mode = _resolve_moe_mode(store, moe_mode)
+        if self.moe_mode == "strata":
+            validate_strata_profile(store, self.chips, self.max_seq, trunk_profile)
+
+        if trunk_profile is None:
+            # EP1 Nano fits BFP8 shared experts. The BFP4 shared projections
+            # in the smaller profiles accumulate enough error to fail logit parity.
+            trunk_profile = "bfp8" if self.chips == 1 and self.moe_mode == "strata" else "balanced"
 
         if trunk_profile == "balanced":
             # ~3.33 GiB/chip trunk (dense FFNs, DSA, latent projs, lm_head all BFP8; embed & routers BF16)
@@ -518,6 +530,15 @@ class NemoChonkHost:
 
         self.bfp8_gdp_blocks = set(bfp8_gdp_blocks or ())
         self.bfp8_shared_blocks = set(bfp8_shared_blocks or ())
+        if self.chips == 1 and self.moe_mode == "strata":
+            check_ep1_context(self, lm_head_fmt)
+
+        import ttnn
+        from tensix_runner import ops
+        from tt_strata.kernels import strata_moe as sm
+        from tt_strata.kernels.bh_ep_remap_ids import make_rank_tensor
+        from . import bh_tp4_ops as tp4
+        from .ling32_runner import dram_usage_summary
 
         self._traces: dict[bool, tuple[Any, list, Any]] = {}
         self._trace_failed = False
@@ -642,12 +663,14 @@ class NemoChonkHost:
         logits_start: int = 0,
         logits_end: int | None = None,
     ) -> tuple[int, dict[str, torch.Tensor]]:
+        n = len(tokens)
+        validate_prompt_length(self.store, self.max_seq, n)
+
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
         self.release_traces()
-        n = len(tokens)
         t_pad = ((n + TILE - 1) // TILE) * TILE
         dumps: dict[str, torch.Tensor] = {}
 
@@ -762,6 +785,8 @@ class NemoChonkHost:
         dump_blocks: set[int] | None = None,
         ret_logits: bool = False,
     ) -> tuple[int, dict[str, torch.Tensor]]:
+        validate_decode_position(self.max_seq, pos)
+
         import ttnn
 
         use_sparse = self.force_sparse_dsa or (pos >= self.dsa_topk)
@@ -816,6 +841,7 @@ class NemoChonkHost:
         return res, {}
 
     def generate(self, prompt_ids: list[int], *, max_new_tokens: int = 128, stop_ids: set[int] | None = None) -> tuple[list[int], dict[str, float]]:
+        validate_prompt_length(self.store, self.max_seq, len(prompt_ids))
         self.reset_states()
         t0 = time.perf_counter()
         nxt, _ = self.prefill(prompt_ids)
@@ -847,13 +873,25 @@ class NemoChonkHost:
         }
 
 
+BENCH_PREFILL = 512
+BENCH_DECODE_DEPTH = 4096
+BENCH_DECODE_TOKENS = 128
+
+
+def _validate_benchmark_context(store: NemoChonkStore, max_seq: int) -> None:
+    validate_prompt_length(store, max_seq, BENCH_PREFILL)
+    validate_decode_position(max_seq, BENCH_DECODE_DEPTH + BENCH_DECODE_TOKENS - 1)
+
+
 def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path | None) -> dict[str, Any]:
+    _validate_benchmark_context(host.store, host.max_seq)
+
     from .ling32_runner import PowerSampler
     import ttnn
 
     # 1) pp512 + tg128 d0
     prompt_base = tok.encode_chat("Write a clear, concise summary of how hybrid linear and sparse attention models work in 2026.")
-    p512 = (prompt_base * ((512 // len(prompt_base)) + 2))[:512]
+    p512 = (prompt_base * ((BENCH_PREFILL // len(prompt_base)) + 2))[:BENCH_PREFILL]
     # Warmup full 512-token prefill so JIT kernels for nc=16 compile before timing pp512!
     host.reset_states()
     host.prefill(p512)
@@ -866,9 +904,9 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
     ttnn.synchronize_device(host.device)
     t1 = time.perf_counter()
     t_pp512 = t1 - t0
-    pwr_pp512 = ps_pp.stop_and_summarize(t0, t1, 512)
+    pwr_pp512 = ps_pp.stop_and_summarize(t0, t1, BENCH_PREFILL)
     w_pp512 = pwr_pp512["total_w"]
-    print(f"[bench] pp512: {512.0/t_pp512:.2f} tok/s ({t_pp512:.3f}s, {w_pp512:.1f}W)", flush=True)
+    print(f"[bench] pp512: {BENCH_PREFILL / t_pp512:.2f} tok/s ({t_pp512:.3f}s, {w_pp512:.1f}W)", flush=True)
 
     # Start a new sequence so pp512 does not become part of the d0 context.
     host.reset_states()
@@ -883,7 +921,7 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
     ps_d0.start()
     t0 = time.perf_counter()
     step_d0 = []
-    for _ in range(128):
+    for _ in range(BENCH_DECODE_TOKENS):
         ts = time.perf_counter()
         nxt, _ = host.step(nxt, pos)
         step_d0.append(time.perf_counter() - ts)
@@ -900,7 +938,7 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
     # Leave room for all 128 timed tokens with max_seq=4224.
     host.reset_states()
     nxt, _ = host.prefill(p512)
-    pos4k = 4096 - 3
+    pos4k = BENCH_DECODE_DEPTH - 3
     for _ in range(3):
         nxt, _ = host.step(nxt, pos4k)
         pos4k += 1
@@ -910,7 +948,7 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
     ps_d4k.start()
     t0 = time.perf_counter()
     step_d4k = []
-    for _ in range(128):
+    for _ in range(BENCH_DECODE_TOKENS):
         ts = time.perf_counter()
         nxt, _ = host.step(nxt, pos4k)
         step_d4k.append(time.perf_counter() - ts)
@@ -947,7 +985,7 @@ def run_benchmark(host: NemoChonkHost, tok: TekkenV15Tokenizer, out_json: Path |
         "load_s": round(host.load_seconds, 2),
         "dram": host.dram_summary,
         "pp512_s": round(t_pp512, 4),
-        "pp512_tps": round(512.0 / t_pp512, 2),
+        "pp512_tps": round(BENCH_PREFILL / t_pp512, 2),
         "pp512_w": round(w_pp512, 1) if w_pp512 else None,
         "pp512_power": pwr_pp512,
         "d0_sust_tps": round(d0_sust, 2),
@@ -996,7 +1034,8 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             max_toks = int(body.get("max_tokens", 128))
-            if self.path == "/v1/chat/completions":
+            is_chat = self.path == "/v1/chat/completions"
+            if is_chat:
                 msgs = body.get("messages", [])
                 sys_p = None
                 user_parts = []
@@ -1006,57 +1045,65 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
                     elif m.get("role") == "user":
                         user_parts.append(str(m.get("content", "")))
                 pids = tok.encode_chat("\n".join(user_parts), system_prompt=sys_p)
-                with lock:
-                    gids, stats = host.generate(pids, max_new_tokens=max_toks)
-                text = tok.decode(gids, skip_special=True)
-                self._send(
-                    200,
-                    {
-                        "id": f"chatcmpl-{int(time.time())}",
-                        "object": "chat.completion",
-                        "model": model_name,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": len(pids), "completion_tokens": len(gids), "total_tokens": len(pids) + len(gids)},
-                        "timings": stats,
-                    },
-                )
             elif self.path == "/v1/completions":
-                prompt = str(body.get("prompt", ""))
-                pids = tok.encode(prompt, add_bos=True)
-                with lock:
-                    gids, stats = host.generate(pids, max_new_tokens=max_toks)
-                text = tok.decode(gids, skip_special=True)
-                self._send(
-                    200,
-                    {
-                        "id": f"cmpl-{int(time.time())}",
-                        "object": "text_completion",
-                        "model": model_name,
-                        "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": len(pids), "completion_tokens": len(gids), "total_tokens": len(pids) + len(gids)},
-                        "timings": stats,
-                    },
-                )
+                pids = tok.encode(str(body.get("prompt", "")), add_bos=True)
             else:
                 self._send(404, {"error": "not found"})
+                return
+            try:
+                with lock:
+                    gids, stats = host.generate(pids, max_new_tokens=max_toks)
+            except ContextLimitError as exc:
+                self._send(400, {"error": str(exc)})
+                return
+            text = tok.decode(gids, skip_special=True)
+            choice = {"index": 0, "finish_reason": "stop"}
+            choice.update({"message": {"role": "assistant", "content": text}} if is_chat else {"text": text})
+            self._send(
+                200,
+                {
+                    "id": f"{'chatcmpl' if is_chat else 'cmpl'}-{int(time.time())}",
+                    "object": "chat.completion" if is_chat else "text_completion",
+                    "model": model_name,
+                    "choices": [choice],
+                    "usage": {"prompt_tokens": len(pids), "completion_tokens": len(gids), "total_tokens": len(pids) + len(gids)},
+                    "timings": stats,
+                },
+            )
 
     srv = ThreadingHTTPServer((bind_host, port), Handler)
     print(f"[NemoChonk Server] listening on http://{bind_host}:{port} (model={model_name})", flush=True)
     srv.serve_forever()
 
 
+def _read_bar_header(file, path: Path) -> tuple[int, int, int]:
+    if file.read(8) != b"_logits_":
+        raise ContextLimitError(f"Bad KLD magic in {path}")
+    data = file.read(12)
+    if len(data) != 12:
+        raise ContextLimitError(f"Incomplete KLD header in {path}")
+    return struct.unpack("<Iii", data)
+
+
+def _bar_references(ref_kl_dir: Path, store: NemoChonkStore, max_seq: int) -> list[tuple[str, Path]]:
+    refs = []
+    for name in ("wiki", "chat", "held"):
+        path = ref_kl_dir / f"bar-{name}-ref.kld"
+        if path.is_file():
+            with path.open("rb") as file:
+                n_ctx, _, _ = _read_bar_header(file, path)
+            validate_prompt_length(store, max_seq, n_ctx)
+            refs.append((name, path))
+    return refs
+
+
 def run_bar_kl(host: NemoChonkHost, ref_kl_dir: Path, out_json: Path | None, *, max_chunks: int = 0) -> dict[str, Any]:
     """Stream exact 3-text BAR KL / top-1 / top-5 / PPL against reference `.kld` files on Blackhole NPU."""
     t0 = time.perf_counter()
     results: dict[str, Any] = {}
-    for name in ("wiki", "chat", "held"):
-        kld_path = ref_kl_dir / f"bar-{name}-ref.kld"
-        if not kld_path.is_file():
-            continue
-        with open(kld_path, "rb") as f:
-            magic = f.read(8)
-            assert magic == b"_logits_", f"Bad kld magic {magic!r} in {kld_path}"
-            n_ctx, n_vocab, n_chunk = struct.unpack("<Iii", f.read(12))
+    for name, kld_path in _bar_references(ref_kl_dir, host.store, host.max_seq):
+        with kld_path.open("rb") as f:
+            n_ctx, n_vocab, n_chunk = _read_bar_header(f, kld_path)
             tokens = np.frombuffer(f.read(n_chunk * n_ctx * 4), dtype=np.int32).reshape(n_chunk, n_ctx).copy()
             n_pos = n_ctx - 1 - n_ctx // 2
             nv = 2 * ((n_vocab + 1) // 2) + 4
@@ -1141,7 +1188,10 @@ def main() -> None:
     ap.add_argument("--store", type=Path, required=True, help="Packed Strata/Lossless store directory")
     ap.add_argument("--chips", type=int, default=4, choices=(1, 2, 4))
     ap.add_argument("--max-seq", type=int, default=4224)
-    ap.add_argument("--trunk-profile", type=str, default="balanced", choices=("balanced", "gdp_bfp8", "bf16", "bfp8", "bfp4"))
+    ap.add_argument(
+        "--trunk-profile", choices=("balanced", "gdp_bfp8", "bf16", "bfp8", "bfp4"),
+        help="Defaults to bfp8 on single-chip Strata and balanced otherwise.",
+    )
     ap.add_argument("--moe-mode", type=str, default="auto", choices=("auto", "strata", "nano_bfp8"))
     ap.add_argument("--lm-head-fmt", type=str, default="bfp8", choices=("bfp8", "bf16"))
     ap.add_argument("--bfp8-gdp-blocks", type=str, default="", help="Comma-separated block indices to keep GDP in BFP8")
@@ -1174,14 +1224,37 @@ def main() -> None:
         os.environ.setdefault("STRATA_CCL_TOPO", "linear")
     enable_measured("nemochonk", chips=args.chips)
 
+    store = NemoChonkStore(args.store)
+    try:
+        validate_max_seq(store, args.max_seq)
+        moe_mode = _resolve_moe_mode(store, args.moe_mode)
+        if moe_mode == "strata":
+            validate_strata_profile(store, args.chips, args.max_seq, args.trunk_profile)
+            if args.chips == 1:
+                ep1_layout_paths(store)
+        if args.mode == "bench":
+            _validate_benchmark_context(store, args.max_seq)
+        elif args.mode == "bar-kl":
+            if args.ref_kl_dir is None:
+                ap.error("--ref-kl-dir is required for --mode bar-kl")
+            _bar_references(args.ref_kl_dir, store, args.max_seq)
+
+        tok = TekkenV15Tokenizer(args.store / "tekken.json")
+        if args.mode in ("generate", "dump-logits"):
+            if args.mode == "dump-logits" and args.tokens:
+                pids = [int(x) for x in args.tokens.split(",") if x.strip()]
+            else:
+                pids = tok.encode_chat(args.prompt)
+            validate_prompt_length(store, args.max_seq, len(pids))
+    except ContextLimitError as exc:
+        ap.error(str(exc))
+
     import ttnn
     from . import bh_tp4_ops as tp4
 
     bfp8_gdp = {int(x) for x in args.bfp8_gdp_blocks.split(",") if x.strip()}
     bfp8_sh = {int(x) for x in args.bfp8_shared_blocks.split(",") if x.strip()}
 
-    store = NemoChonkStore(args.store)
-    tok = TekkenV15Tokenizer(args.store / "tekken.json")
     dev = tp4.open_mesh(chips=args.chips, trace_region_size=(96 << 20 if not args.no_trace else 0))
     host = None
     try:
@@ -1192,7 +1265,7 @@ def main() -> None:
             max_seq=args.max_seq,
             use_trace=not args.no_trace,
             trunk_profile=args.trunk_profile,
-            moe_mode=args.moe_mode,
+            moe_mode=moe_mode,
             lm_head_fmt=args.lm_head_fmt,
             bfp8_gdp_blocks=bfp8_gdp,
             bfp8_shared_blocks=bfp8_sh,
@@ -1200,15 +1273,10 @@ def main() -> None:
         if args.mode == "bench":
             run_benchmark(host, tok, args.out)
         elif args.mode == "generate":
-            pids = tok.encode_chat(args.prompt)
             gids, stats = host.generate(pids, max_new_tokens=args.max_new_tokens)
             print("=== OUTPUT ===\n" + tok.decode(gids, skip_special=True), flush=True)
             print("=== STATS ===\n" + json.dumps(stats, indent=2), flush=True)
         elif args.mode == "dump-logits":
-            if args.tokens:
-                pids = [int(x) for x in args.tokens.split(",") if x.strip()]
-            else:
-                pids = tok.encode_chat(args.prompt)
             dset = {int(x) for x in args.dump_blocks.split(",") if x.strip()}
             host.reset_states()
             nxt, dumps = host.prefill(pids, dump_blocks=dset, return_logits=True, return_all_logits=args.all_logits)
@@ -1219,10 +1287,11 @@ def main() -> None:
                 torch.save(dumps, str(args.out))
                 print(f"[dump-logits] saved {list(dumps.keys())} -> {args.out} (next={nxt} {tok.decode([nxt])!r})", flush=True)
         elif args.mode == "bar-kl":
-            assert args.ref_kl_dir is not None, "--ref-kl-dir is required for --mode bar-kl"
             run_bar_kl(host, args.ref_kl_dir, args.out, max_chunks=args.max_chunks)
         elif args.mode == "serve":
             run_server(host, tok, args.model_name, args.host, args.port)
+    except ContextLimitError as exc:
+        ap.error(str(exc))
     finally:
         if host is not None:
             host.release_traces()

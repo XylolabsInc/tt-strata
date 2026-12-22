@@ -8,8 +8,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import struct
-import ttnn
 
+MAX_DSA_SEQ = 16384
 KERNELS = Path(__file__).parent / "cpp"
 _SRC: str | None = None
 _PROGRAMS: dict = {}
@@ -29,7 +29,9 @@ def dsa_topk_mask(iscore_f32_tile, cur_pos_i32_rm, *, max_seq: int, topk: int, n
     For `cur_pos + 1 > topk`, selects the exact `topk` highest indexer-score positions in `0..cur_pos`
     via 3-way quickselect on BRISC and masks all other positions with `neg_mask`.
     """
-    assert max_seq % 32 == 0 and max_seq <= 16384 and topk >= 1
+    import ttnn
+
+    assert max_seq % 32 == 0 and max_seq <= MAX_DSA_SEQ and topk >= 1
     dev = iscore_f32_tile.device()
     sp_mask = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 1, max_seq]),
