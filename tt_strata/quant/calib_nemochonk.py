@@ -186,7 +186,8 @@ def read_tokens(paths: list[Path], tokenizer: Path | None, count: int, length: i
             raise RuntimeError("tokenizing text needs the regex package: pip install regex") from err
         ids = [i for p in paths for i in tok.encode(p.read_text(encoding="utf-8"))]
         rows = [ids[i : i + length] for i in range(0, len(ids) - length + 1, length)]
-        rows = rows[:: max(1, len(rows) // count)]  # spread over the whole text
+        if len(rows) > count:  # spread over the whole text
+            rows = [rows[i * len(rows) // count] for i in range(count)]
     if len(rows) < count:
         raise ValueError(f"{', '.join(map(str, paths))}: {len(rows)} sequences of {length} tokens, need {count}")
     return torch.tensor(rows[:count])

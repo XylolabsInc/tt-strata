@@ -14,9 +14,9 @@ These runs kept everything except the routed experts in its original precision. 
 
 ## What you need
 
-- A CUDA GPU: plan for 24 GB of memory for Nano and 48 GB for Flash. `--chunk 16` saves a little.
+- A CUDA GPU: plan for 24 GB of memory for Nano and at least 48 GB for Flash. `--chunk 16` saves a little.
 - Disk space for the stores: about 25 GB for Nano, 115 GB for Flash.
-- The `quant` extra: `pip install -e ".[quant]"`.
+- The `quant` extra, installed from the root of a clone: `pip install -e ".[quant]"`.
 - Plain UTF-8 text that resembles what the model will be used for. The default settings take 24,576 tokens, roughly 100 KB of English. More is better: the tool picks its sequences evenly from the whole text.
 - For the KL score, a second, different text of at least 6,144 tokens.
 
@@ -32,7 +32,7 @@ python -m tt_strata.quant.calib_nemochonk \
 
 This step streams the weights from Hugging Face one block at a time and does not save them. Set `HF_TOKEN` if the repo needs one. For a local copy, use `--src-dir DIR` instead of `--repo` and `--revision`.
 
-For Flash, use `--repo mistralai/NemoChonk-Flash-422B-A24B-Preview --revision 9f04c09b0444936bcae65aff4709310582a5650a`.
+For Flash, use `--repo mistralai/NemoChonk-Flash-422B-A24B-Preview --revision 9f04c09b0444936bcae65aff4709310582a5650a --out flash-codes`.
 
 A stopped run continues where it left off when you repeat the command. Use a new `--out` for every other text, model or plan.
 
@@ -61,7 +61,7 @@ python -m tt_strata.packers.pack_nemochonk_flash \
 
 ### Mix S2_K and S3_K
 
-By default every expert uses S2_K. A codec plan is a JSON file with one entry per expert block, keyed by the block's sublayer number (the `NN` in `codes_sNN.pt`). Each entry lists one codec per expert: 2 for S2_K, 3 for S3_K. To choose the codec per matrix, give two lists: `{"5": {"w1": [2, 3, ...], "w2": [2, 2, ...]}, ...}`, where `w1` is gate/up and `w2` is down. Pass the same `--codec-plan` to both commands.
+By default every expert uses S2_K. A codec plan is a JSON file with one entry per expert block, keyed by the block's sublayer number (the `NN` in `codes_sNN.pt`). Each entry lists one codec per expert: 2 for S2_K, 3 for S3_K. To choose the codec per matrix, give two lists: `{"5": {"w1": [2, 3, ...], "w2": [2, 2, ...]}, ...}`, where `w1` is gate/up and `w2` is down. Pass the same `--codec-plan` to both commands. If you change `--n-slices`, change it in both as well; the packer cannot detect a difference.
 
 ## Read the output
 

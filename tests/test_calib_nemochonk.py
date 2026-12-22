@@ -305,6 +305,9 @@ def test_text_is_tokenized_with_the_model_pattern(model, tmp_path, monkeypatch):
     (tmp_path / "a.txt").write_text("cat the é" * 3, encoding="utf-8")
     ids = calib.read_tokens([tmp_path / "a.txt"], tmp_path / "tekken.json", 1, 4)
     assert ids.tolist() == [[10 + 258, 10 + 256, 10 + 32, 10 + 257]]  # "cat", " the", " ", "é"
+    (tmp_path / "b.txt").write_text("".join(chr(97 + i) + "." for i in range(7)))  # 7 rows of 2 tokens, 4 wanted
+    rows = calib.read_tokens([tmp_path / "b.txt"], tmp_path / "tekken.json", 4, 2)
+    assert (rows[:, 0] - 10 - 97).tolist() == [0, 1, 3, 5]
     monkeypatch.setitem(sys.modules, "regex", None)
     with pytest.raises(RuntimeError, match="regex"):
         calib.read_tokens([tmp_path / "a.txt"], tmp_path / "tekken.json", 1, 4)
