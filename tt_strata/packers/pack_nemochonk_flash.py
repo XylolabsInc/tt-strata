@@ -14,6 +14,9 @@ Outputs a self-contained QuietBox 2 Strata store under `--out-dir`:
       Direct 4-chip Blackhole EP4 DMA layout (H=1536, I_sub=1792, E=512, act_mode="clamped_relu2",
       gu_ps=2, dn_cpb=6, banks=8), with balanced per-rank (`e % 4`) S3_K promotion driven by
       CLEAN `imatrix_stats.pt` (when provided) or depth-weighted Frobenius importance.
+
+Experts are packed from calibrated code stores (`--calib-codes DIR`) or, with `--rtn`, rounded to nearest from the
+upstream weights. One of the two has to be given; the packed size is the same.
 """
 
 from __future__ import annotations
@@ -760,7 +763,7 @@ def main() -> None:
     ap.add_argument("--imatrix-stats", type=Path, default=None, help="Optional CLEAN imatrix_stats.pt for MCKP S3_K promotion")
     ap.add_argument(
         "--calib-codes", type=Path, default=None,
-        help="Directory of calibrated code stores (codes_sNN.pt, strata_calib format); the default way to pack experts",
+        help="Directory of calibrated code stores (codes_sNN.pt, strata_calib format); required unless --rtn or --only-dense",
     )
     ap.add_argument("--rtn", action="store_true", help="Pack round-to-nearest experts instead (same size, higher KL)")
     ap.add_argument(
@@ -781,6 +784,8 @@ def main() -> None:
     args = ap.parse_args()
     if not args.only_dense and args.rtn == (args.calib_codes is not None):
         ap.error("pass either --calib-codes DIR (calibrated experts) or --rtn (round to nearest; the same size, higher KL)")
+    if not args.only_dense and args.calib_codes is not None and not args.calib_codes.is_dir():
+        ap.error(f"--calib-codes {args.calib_codes} is not a directory")
 
     src_dir = args.src_dir
     if src_dir is None and args.repo is not None:
@@ -800,6 +805,11 @@ def main() -> None:
     print(f"[pack] parsed {len(blocks)} blocks ({len(moe_sublayers)} MoE sublayers: {moe_sublayers[:4]}..{moe_sublayers[-2:]})", flush=True)
 
     resume = not args.no_resume
+    target_subs = [int(x) for x in args.layers.split(",") if x.strip()] if args.layers else moe_sublayers
+    if args.calib_codes is not None and not args.only_dense:
+        missing = [s for s in target_subs if not (args.calib_codes / f"codes_s{s:02d}.pt").is_file()]
+        if missing:  # before the dense store and the first expert layer are written
+            raise FileNotFoundError(f"--calib-codes {args.calib_codes} has no store for MoE sublayers {missing}")
     if not args.skip_dense:
         pack_dense_store(src, params, blocks, args.out_dir, resume=resume)
     if args.only_dense:
@@ -826,7 +836,6 @@ def main() -> None:
     else:
         plan = build_balanced_codec_plan(moe_sublayers, E, chips=chips, s3_frac=args.s3_frac, imatrix_stats_path=args.imatrix_stats)
 
-    target_subs = [int(x) for x in args.layers.split(",") if x.strip()] if args.layers else moe_sublayers
     def _layer_keys(sub_id: int) -> list[str]:
         ks = []
         for e in range(E):

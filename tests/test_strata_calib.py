@@ -340,7 +340,7 @@ def test_calibrated_store_end_to_end_beats_rtn_pack(tmp_path):
             assert float(lc) < float(l0), (e, proj, float(lc), float(l0))
 
 
-def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
+def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch, capsys):
     """--calib-codes on a finished RTN pack must not skip its layers and call them calibrated."""
     import json
     import sys
@@ -372,10 +372,10 @@ def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
         pk.main()
         return json.loads((out / "experts/layer_03_s0.mckp.json").read_text())
 
-    with pytest.raises(SystemExit):
-        run()  # round to nearest has to be asked for
-    with pytest.raises(SystemExit):
-        run("--rtn", "--calib-codes", str(codes))
+    for bad in ((), ("--rtn", "--calib-codes", str(codes)), ("--calib-codes", str(tmp_path / "typo"))):
+        with pytest.raises(SystemExit) as stop:
+            run(*bad)
+        assert stop.value.code == 2 and "--calib-codes" in capsys.readouterr().err
     assert run("--rtn")["calibrated"] is False  # the same request resumes
     with pytest.raises(ValueError, match="other codes"):
         run("--calib-codes", str(codes))
@@ -400,3 +400,38 @@ def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
     torch.save({**store, "source": "org/other@1"}, codes / "codes_s03.pt")
     with pytest.raises(ValueError, match="calibrated from"):
         run("--calib-codes", str(codes), "--no-resume")
+
+
+def test_expert_choice_is_checked_before_any_download_or_write(tmp_path, monkeypatch):
+    """No expert mode: stop before the download. A missing store: stop before the dense store is packed."""
+    import json
+    import sys
+
+    import huggingface_hub
+
+    from tt_strata.packers import pack_nemochonk_flash as pk
+
+    def fail(*_, **__):
+        raise AssertionError("reached too early")
+
+    out, codes = tmp_path / "out", tmp_path / "codes"
+    codes.mkdir()
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fail)
+    monkeypatch.setattr(sys, "argv", ["pack", "--repo", "org/a", "--out-dir", str(out)])
+    with pytest.raises(SystemExit):
+        pk.main()
+    assert not out.exists()
+
+    params = {"hybrid_layer_pattern": "M-MME", "moe": {"num_experts": 4, "expert_latent_dim": 256, "expert_hidden_dim": 1024}}
+    files = {"params.json": json.dumps(params).encode(), "tekken.json": b"{}", "LICENSE.md": b""}
+    monkeypatch.setattr(pk, "ShardSource", lambda **_: type("S", (), {"read_bytes": staticmethod(files.__getitem__)})())
+    monkeypatch.setattr(pk, "pack_dense_store", fail)
+    monkeypatch.setattr(sys, "argv", ["pack", "--src-dir", str(tmp_path), "--out-dir", str(out), "--calib-codes", str(codes)])
+    with pytest.raises(FileNotFoundError, match=r"sublayers \[3\]"):
+        pk.main()
+
+    dense = []
+    monkeypatch.setattr(pk, "pack_dense_store", lambda *a, **k: dense.append(1))
+    monkeypatch.setattr(sys, "argv", ["pack", "--src-dir", str(tmp_path), "--out-dir", str(out), "--only-dense"])
+    pk.main()  # the dense part alone needs no expert mode
+    assert dense == [1] and not (out / "experts").exists()
