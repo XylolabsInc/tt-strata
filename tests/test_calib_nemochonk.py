@@ -2,8 +2,11 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """The NemoChonk calibration driver on a tiny random model: engine checks, then text -> stores -> packed experts."""
 
+import base64
+import http.server
 import json
 import sys
+import threading
 
 import pytest
 import torch
@@ -11,7 +14,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from tt_strata.format.strata_calib import load_calib_store
-from tt_strata.format.tensix_format import CODEC_S2K, CODEC_S3K
+from tt_strata.format.tensix_format import CODEC_S2K, CODEC_S3K, fwht128
 from tt_strata.packers import pack_nemochonk_flash as pk
 from tt_strata.quant import calib_nemochonk as calib
 from tt_strata.verify import nemochonk_ref as ref
@@ -168,6 +171,9 @@ def test_text_to_packed_experts(model, tmp_path, monkeypatch):
     assert calib.main(_args(model, out, *extra)) == res  # a finished run only scores again
     with pytest.raises(ValueError, match="other inputs"):
         calib.main(_args(model, out))
+    (out / "progress.pt").rename(tmp_path / "progress.pt")
+    with pytest.raises(ValueError, match="already holds stores"):  # stores of two runs must not mix
+        calib.main(_args(model, out, *extra))
 
     packed = tmp_path / "packed"
     packer = [
@@ -217,6 +223,142 @@ def test_a_stopped_run_continues_to_the_same_codes(model, tmp_path, monkeypatch)
             assert torch.equal(a[p][CODEC_S2K]["q"], b[p][CODEC_S2K]["q"]) and torch.equal(
                 a[p][CODEC_S2K]["s"], b[p][CODEC_S2K]["s"]
             )
+
+
+def test_nano_router_and_decay_settings(model, tmp_path):
+    """Nano adds the router bias to the sigmoid scores and has no decay floor; Flash uses the logits and -20."""
+    p = json.loads(json.dumps(PARAMS))
+    p["moe"]["router_bias_space"], p["gdp"]["decay"]["lower_bound"] = "score", None
+    flash, nano = ref.Config.from_params(PARAMS), ref.Config.from_params(p)
+    x = torch.eye(DIM, dtype=torch.bfloat16)[:1]
+    gate, bias = torch.zeros(E, DIM), torch.zeros(E)
+    gate[:3, 0] = torch.tensor([4.0, 3.0, 2.0])  # sigmoid: 0.982, 0.953, 0.881
+    bias[2] = 0.2  # enough to win on scores, too little on logits
+    t = {
+        "gate.weight": gate,
+        "router_biases": bias,
+        "routed_expert_down_proj.weight": torch.zeros(LATENT, DIM, dtype=torch.bfloat16),
+    }
+    assert sorted(ref.route(x, t, flash)[1][0].tolist()) == [0, 1]
+    ids, w = ref.route(x, t, nano)[1:]
+    assert sorted(ids[0].tolist()) == [0, 2]
+    assert w.sum().item() == pytest.approx(3.0) and w[0].max() / w[0].min() == pytest.approx(
+        0.98201 / 0.88080, rel=1e-3
+    )
+
+    w = ref.Weights(model)
+    t, _ = ref.load_block(w, nano.blocks[0], nano)
+    t["attention.decay.dt_bias"] = torch.full((2,), 40.0, dtype=torch.bfloat16)  # decay far below -20
+    x = torch.randn(1, 6, DIM, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
+    assert torch.isfinite(ref.gated_delta_product(x, t, nano)).all()
+
+
+def test_hessian_prior_and_split_match_a_direct_computation(monkeypatch):
+    c = ref.Config.from_params(PARAMS)
+    g = torch.Generator().manual_seed(3)
+    n, k = 400, c.top_k
+    z = torch.randn(n, LATENT, generator=g).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(E - 1, generator=g)[:k] for _ in range(n)])  # expert E-1 sees nothing
+    w = torch.rand(n, k, generator=g)
+    fitted = torch.arange(n) < 300
+    routed = calib.Routed(z, ids, w, fitted, E)
+    w1, w2 = (
+        torch.randn(E, *s, generator=g).mul(0.05).to(torch.bfloat16) for s in ((HIDDEN, LATENT), (LATENT, HIDDEN))
+    )
+    seen = []
+
+    def spy(rot, hess, codec, **kw):
+        seen.append(hess.clone())
+        return real(rot, hess, codec, **kw)
+
+    real = calib.calibrate_strata_codes
+    monkeypatch.setattr(calib, "calibrate_strata_codes", spy)
+    plan = {p: [CODEC_S2K] * E for p in ("w1", "w2")}
+    calib.calibrate_block(routed, w1, w2, plan, c, HIDDEN // 2, E)
+
+    def inputs(p, e):
+        rows = [(t, j) for t in range(300) for j in range(k) if ids[t, j] == e]
+        x = torch.stack([z[t] for t, _ in rows]) if rows else z[:0]
+        if p == "w2":
+            x = ref.activation(F.linear(x, w1[e]), c.clamp)
+        return fwht128(x.float()) * torch.tensor([float(w[t, j]) for t, j in rows]).view(-1, 1)
+
+    for p, width, got in (("w1", LATENT, seen[0]), ("w2", HIDDEN // 2, seen[1])):
+        feats = [inputs(p, e) for e in range(E)]
+        diag = sum(f.square().sum(0) for f in feats) / (300 * k) / 300 * calib.PRIOR[p]
+        for e in (0, 3, E - 1):
+            for s in range(len(diag) // width):
+                cut = slice(s * width, (s + 1) * width)
+                want = feats[e][:, cut].T @ feats[e][:, cut] / 300 + torch.diag(diag[cut])
+                assert torch.allclose(got[e * (len(diag) // width) + s], want, rtol=1e-3, atol=1e-5)
+
+
+def test_text_is_tokenized_with_the_model_pattern(model, tmp_path, monkeypatch):
+    pytest.importorskip("regex")
+    vocab = [bytes([b]) for b in range(256)] + [b" the", "é".encode(), b"cat"]
+    tekken = {
+        "config": {"default_num_special_tokens": 10, "default_vocab_size": 300, "pattern": r" ?\p{L}+|\s+|[^\s\p{L}]"},
+        "special_tokens": [],
+        "vocab": [{"rank": i, "token_bytes": base64.b64encode(b).decode()} for i, b in enumerate(vocab)],
+    }
+    (tmp_path / "tekken.json").write_text(json.dumps(tekken))
+    (tmp_path / "a.txt").write_text("cat the é" * 3, encoding="utf-8")
+    ids = calib.read_tokens([tmp_path / "a.txt"], tmp_path / "tekken.json", 1, 4)
+    assert ids.tolist() == [[10 + 258, 10 + 256, 10 + 32, 10 + 257]]  # "cat", " the", " ", "é"
+    monkeypatch.setitem(sys.modules, "regex", None)
+    with pytest.raises(RuntimeError, match="regex"):
+        calib.read_tokens([tmp_path / "a.txt"], tmp_path / "tekken.json", 1, 4)
+
+
+@pytest.fixture
+def servers(monkeypatch):
+    """A "hub" that redirects to a second host, which serves the bytes 0..99 and cuts its first answer short."""
+    log = {"hub": [], "cdn": []}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            side = "hub" if self.server is hub else "cdn"
+            log[side].append(dict(self.headers))
+            if "missing" in self.path:
+                self.send_error(404)
+            elif side == "hub":
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{cdn.server_port}{self.path}")
+                self.end_headers()
+            else:
+                a, b = (int(v) for v in self.headers["Range"][6:].split("-"))
+                body = bytes(range(100))[a : b + 1]
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:3] if len(log["cdn"]) == 1 else body)
+
+        def log_message(self, *_):
+            pass
+
+    hub, cdn = (http.server.HTTPServer(("127.0.0.1", 0), Handler) for _ in range(2))
+    for s in (hub, cdn):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    monkeypatch.setattr(ref.time, "sleep", lambda _: None)
+    monkeypatch.setenv("HF_TOKEN", "secret")
+    w = object.__new__(ref.Weights)
+    w.dir, w.url = None, f"http://127.0.0.1:{hub.server_port}/"
+    yield w, log
+    for s in (hub, cdn):
+        s.shutdown()
+        s.server_close()
+
+
+def test_streaming_retries_and_keeps_the_token_at_the_first_host(servers):
+    w, log = servers
+    assert w.read("shard", 10, 30) == bytes(range(10, 30))
+    assert len(log["cdn"]) == 2  # the first answer was cut short
+    assert all(h.get("Authorization") == "Bearer secret" for h in log["hub"])
+    assert not any("Authorization" in h for h in log["cdn"])
+    before = len(log["hub"])
+    with pytest.raises(RuntimeError, match="404"):
+        w.read("missing", 0, 4)
+    assert len(log["hub"]) == before + 1  # no retries for a wrong name
 
 
 def test_inputs_are_checked(model, tmp_path):

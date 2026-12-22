@@ -12,9 +12,15 @@ KL divergence against the native MXFP4 model, same bytes on both sides, 3,060 sc
 
 These runs kept everything except the routed experts in its original precision. We calibrated on our own text, which is not included, so another text gives other numbers.
 
-## Run it
+## What you need
 
-You need a CUDA GPU, the `quant` extra, and plain text that resembles what the model will be used for: at least 24,576 tokens with the default settings, roughly 100 KB of English. Use a second, different text for the score.
+- A CUDA GPU: plan for 24 GB of memory for Nano and 48 GB for Flash. `--chunk 16` saves a little.
+- Disk space for the stores: about 25 GB for Nano, 115 GB for Flash.
+- The `quant` extra: `pip install -e ".[quant]"`.
+- Plain UTF-8 text that resembles what the model will be used for. The default settings take 24,576 tokens, roughly 100 KB of English. More is better: the tool picks its sequences evenly from the whole text.
+- For the KL score, a second, different text of at least 6,144 tokens.
+
+## Calibrate
 
 ```sh
 python -m tt_strata.quant.calib_nemochonk \
@@ -24,11 +30,17 @@ python -m tt_strata.quant.calib_nemochonk \
   --out nano-codes
 ```
 
-The weights are streamed from Hugging Face one block at a time and never saved to disk. Set `HF_TOKEN` if the repo needs one. For a local copy, use `--src-dir DIR` instead of `--repo` and `--revision`. For NemoChonk-Flash, change the repo and its commit.
+This step streams the weights from Hugging Face one block at a time and does not save them. Set `HF_TOKEN` if the repo needs one. For a local copy, use `--src-dir DIR` instead of `--repo` and `--revision`.
 
-A stopped run continues where it left off when you repeat the command.
+For Flash, use `--repo mistralai/NemoChonk-Flash-422B-A24B-Preview --revision 9f04c09b0444936bcae65aff4709310582a5650a`.
 
-Then pack the experts from the stores:
+A stopped run continues where it left off when you repeat the command. Use a new `--out` for every other text, model or plan.
+
+## Pack
+
+The packer reads the experts from the stores and everything else from the checkpoint. With `--repo` it downloads the whole checkpoint first (63 GB for Nano, 258 GB for Flash), and it needs 200 GiB of free disk while it packs experts.
+
+Nano on one chip:
 
 ```sh
 python -m tt_strata.packers.pack_nemochonk_flash \
@@ -38,7 +50,18 @@ python -m tt_strata.packers.pack_nemochonk_flash \
   --calib-codes nano-codes --chips 1 --dn-cpb 3 --out-dir nano-pack
 ```
 
-Pass the same `--codec-plan` and `--n-slices` to both commands. Without a plan, every expert uses S2_K.
+Flash on four chips (`--source-model`, `--chips 4` and `--dn-cpb 6` are the defaults):
+
+```sh
+python -m tt_strata.packers.pack_nemochonk_flash \
+  --repo mistralai/NemoChonk-Flash-422B-A24B-Preview \
+  --revision 9f04c09b0444936bcae65aff4709310582a5650a \
+  --calib-codes flash-codes --out-dir flash-pack
+```
+
+### Mix S2_K and S3_K
+
+By default every expert uses S2_K. A codec plan is a JSON file with one entry per expert block, keyed by the block's sublayer number (the `NN` in `codes_sNN.pt`). Each entry lists one codec per expert: 2 for S2_K, 3 for S3_K. To choose the codec per matrix, give two lists: `{"5": {"w1": [2, 3, ...], "w2": [2, 2, ...]}, ...}`, where `w1` is gate/up and `w2` is down. Pass the same `--codec-plan` to both commands.
 
 ## Read the output
 
@@ -50,7 +73,7 @@ block 24 gdp moe 75 s held-out error rtn 0.3226, calibrated 0.1552
 
 The calibrated number should be clearly lower. If it is close to the other one, use more text (`--seqs`, `--seq-len` up to 2,048): an expert that sees few tokens has little to learn from.
 
-With `--score-text`, the last lines give the KL and the top-1 agreement with the native model, and `score.json` keeps them. The run stops if both texts share a passage of 32 tokens.
+With `--score-text`, the last lines give the KL and the top-1 agreement with the native model, and `score.json` keeps them. The run stops if the sequences it picked from the two texts share a passage of 32 tokens.
 
 ## How it works
 

@@ -9,6 +9,7 @@ or from a pinned Hugging Face commit over HTTPS ranges, without a copy on disk.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -43,8 +44,6 @@ class Weights:
             if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
                 raise ValueError("a repo needs a full 40-character commit hash as its revision")
             self.url = f"https://huggingface.co/{repo}/resolve/{revision}/"
-            token = os.environ.get("HF_TOKEN")
-            self.auth = {"Authorization": f"Bearer {token}"} if token else {}
         self.source = f"{repo}@{revision}" if repo else None
         self.map = json.loads(self.read("consolidated.safetensors.index.json"))["weight_map"]
         self.params = json.loads(self.read("params.json"))
@@ -56,15 +55,23 @@ class Weights:
             with open(self.dir / name, "rb") as f:
                 f.seek(start)
                 return f.read() if end is None else f.read(end - start)
-        head = dict(self.auth) | ({} if end is None else {"Range": f"bytes={start}-{end - 1}"})
         for attempt in range(6):
             try:
-                with urllib.request.urlopen(urllib.request.Request(self.url + name, headers=head), timeout=180) as r:
+                req = urllib.request.Request(self.url + name)
+                if end is not None:
+                    req.add_header("Range", f"bytes={start}-{end - 1}")
+                if token := os.environ.get("HF_TOKEN"):
+                    req.add_unredirected_header("Authorization", f"Bearer {token}")  # not sent on to the download host
+                with urllib.request.urlopen(req, timeout=180) as r:
                     data = r.read()
                 if end is None or len(data) == end - start:
                     return data
                 raise OSError(f"{name}: got {len(data)} of {end - start} bytes")
-            except OSError:
+            except (OSError, http.client.HTTPException) as err:
+                if getattr(err, "code", None) in (401, 403, 404):
+                    raise RuntimeError(
+                        f"{self.url}{name}: HTTP {err.code}; check the repo, the revision and HF_TOKEN"
+                    ) from err
                 if attempt == 5:
                     raise
                 time.sleep(2 * (attempt + 1))

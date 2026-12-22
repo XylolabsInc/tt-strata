@@ -15,6 +15,7 @@ native model is printed at the end. See docs/calibration.md.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -177,6 +178,12 @@ def read_tokens(paths: list[Path], tokenizer: Path | None, count: int, length: i
         from tt_strata.runners.nemochonk_runner import TekkenV15Tokenizer
 
         tok = TekkenV15Tokenizer(tokenizer)
+        try:
+            import regex
+
+            regex.compile(tok.pattern_str)
+        except Exception as err:  # without it the tokenizer falls back to a rough pattern, and the ids are wrong
+            raise RuntimeError("tokenizing text needs the regex package: pip install regex") from err
         ids = [i for p in paths for i in tok.encode(p.read_text(encoding="utf-8"))]
         rows = [ids[i : i + length] for i in range(0, len(ids) - length + 1, length)]
         rows = rows[:: max(1, len(rows) // count)]  # spread over the whole text
@@ -242,10 +249,14 @@ def main(argv: list[str] | None = None) -> dict | None:
         "--n-slices", type=int, default=4, help="The packer's --n-slices: down is calibrated per device slice"
     )
     ap.add_argument("--chunk", type=int, default=32, help="Experts calibrated together; lower it to save GPU memory")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default="cuda", help="cpu works too, but takes days for these models")
     args = ap.parse_args(argv)
     if (args.repo is None) == (args.src_dir is None):
         ap.error("give either --repo with --revision, or --src-dir")
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        ap.error("no CUDA device found; pass --device cpu to run on the CPU anyway")
+    if args.seqs < 4:
+        ap.error("--seqs must be at least 4: every fourth sequence is held out")
     torch.set_grad_enabled(False)
     torch.set_float32_matmul_precision("highest")
     dev = torch.device(args.device)
@@ -260,7 +271,9 @@ def main(argv: list[str] | None = None) -> dict | None:
         )
     tokenizer = args.out / "tekken.json"
     if not tokenizer.is_file() and any(p.suffix != ".json" for p in [*args.calib_text, *(args.score_text or [])]):
-        tokenizer.write_bytes(w.read("tekken.json"))
+        part = tokenizer.with_suffix(".part")
+        part.write_bytes(w.read("tekken.json"))
+        os.replace(part, tokenizer)
     calib = read_tokens(args.calib_text, tokenizer, args.seqs, args.seq_len)
     score = read_tokens(args.score_text, tokenizer, args.score_chunks, SCORE_LEN) if args.score_text else None
     if score is not None and (shared := shared_windows(calib, score)):
@@ -277,7 +290,8 @@ def main(argv: list[str] | None = None) -> dict | None:
         else {}
     )
     run = {
-        "source": w.source or str(args.src_dir),
+        "source": w.source
+        or f"{args.src_dir} {hashlib.sha256(w.read('consolidated.safetensors.index.json')).hexdigest()}",
         "plan": plan,
         "calib": calib,
         "score": score,
@@ -286,11 +300,20 @@ def main(argv: list[str] | None = None) -> dict | None:
     done, ckpt = -1, args.out / "progress.pt"
     if ckpt.is_file():
         old = torch.load(ckpt, weights_only=True)
-        same = all(torch.equal(old["run"][k], v) if torch.is_tensor(v) else old["run"][k] == v for k, v in run.items())
-        if not same:
-            raise ValueError(f"{ckpt} belongs to a run with other inputs; use another --out or delete it")
+
+        def equal(a, b) -> bool:
+            return torch.equal(a, b) if torch.is_tensor(a) and torch.is_tensor(b) else type(a) is type(b) and a == b
+
+        if not all(equal(old["run"][k], v) for k, v in run.items()):
+            raise ValueError(f"{args.out} holds a run with other inputs; use another --out")
         done, x, streams = old["block"], old["x"], old["streams"]
+        lost = [b["mixer_idx"] for b in c.blocks if b["ffn_type"] == "moe" and b["block_idx"] <= done]
+        lost = [s for s in lost if not (args.out / f"codes_s{s:02d}.pt").is_file()]
+        if lost:
+            raise ValueError(f"{args.out}: the stores of sublayers {lost} are gone; start again in an empty --out")
         log(f"resuming after block {done}")
+    elif any(args.out.glob("codes_s*.pt")):  # never mix the stores of two runs
+        raise ValueError(f"{args.out} already holds stores but no progress.pt; use an empty --out")
 
     def advance(s: torch.Tensor, block: dict, t: dict, experts) -> None:
         for i in range(0, len(s), BATCH):

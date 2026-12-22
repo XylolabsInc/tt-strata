@@ -26,6 +26,7 @@ dependencies = [
 [project.optional-dependencies]
 quant = [
   "huggingface_hub>=0.30",
+  "regex>=2024.4",
   "safetensors>=0.5",
   "zstandard>=0.23",
 ]

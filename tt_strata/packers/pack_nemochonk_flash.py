@@ -4,7 +4,7 @@
 """Streaming 4-chip Blackhole EP4 Strata packer for mistralai/NemoChonk-Flash-422B-A24B-Preview.
 
 Reads consolidated safetensors either from a local `--src-dir` OR directly over an HTTP Range
-endpoint (`--http-url`, e.g. LAN `spark-2`) with ZERO full-checkpoint disk copy on QuietBox!
+endpoint (`--http-url`, e.g. another machine on the LAN) with ZERO full-checkpoint disk copy on QuietBox!
 
 Outputs a self-contained QuietBox 2 Strata store under `--out-dir`:
   - `params.json`, `tekken.json`, `LICENSE.md`, `pack_meta.json`
