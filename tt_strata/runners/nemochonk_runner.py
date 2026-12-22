@@ -447,7 +447,7 @@ class NemoChonkHost:
         chips: int = 4,
         max_seq: int = 4224,
         use_trace: bool = True,
-        trunk_profile: str = "balanced",
+        trunk_profile: str | None = None,
         moe_mode: str = "auto",
         lm_head_fmt: str = "bfp8",
         bfp8_gdp_blocks: set[int] | None = None,
@@ -480,6 +480,11 @@ class NemoChonkHost:
             self.moe_mode = "nano_bfp8" if (first_moe is not None and store.has_nano_ep4(first_moe)) else "strata"
         else:
             self.moe_mode = moe_mode
+
+        if trunk_profile is None:
+            # EP1 Nano fits BFP8 shared experts. The BFP4 shared projections
+            # in the smaller profiles accumulate enough error to fail logit parity.
+            trunk_profile = "bfp8" if self.chips == 1 and self.moe_mode == "strata" else "balanced"
 
         if trunk_profile == "balanced":
             # ~3.33 GiB/chip trunk (dense FFNs, DSA, latent projs, lm_head all BFP8; embed & routers BF16)
@@ -1141,7 +1146,10 @@ def main() -> None:
     ap.add_argument("--store", type=Path, required=True, help="Packed Strata/Lossless store directory")
     ap.add_argument("--chips", type=int, default=4, choices=(1, 2, 4))
     ap.add_argument("--max-seq", type=int, default=4224)
-    ap.add_argument("--trunk-profile", type=str, default="balanced", choices=("balanced", "gdp_bfp8", "bf16", "bfp8", "bfp4"))
+    ap.add_argument(
+        "--trunk-profile", choices=("balanced", "gdp_bfp8", "bf16", "bfp8", "bfp4"),
+        help="Defaults to bfp8 on single-chip Strata and balanced otherwise.",
+    )
     ap.add_argument("--moe-mode", type=str, default="auto", choices=("auto", "strata", "nano_bfp8"))
     ap.add_argument("--lm-head-fmt", type=str, default="bfp8", choices=("bfp8", "bf16"))
     ap.add_argument("--bfp8-gdp-blocks", type=str, default="", help="Comma-separated block indices to keep GDP in BFP8")
