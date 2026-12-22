@@ -17,7 +17,7 @@ NUM_SPECIAL = 10
 
 @pytest.fixture
 def tekken(tmp_path):
-    vocab = [bytes([i]) for i in range(256)] + [b"th", b"the", b" the", b"ca", b"cat"]
+    vocab = [bytes([i]) for i in range(256)] + [b"th", b"the", b" the", b"ca", b"cat", b"t "]
     path = tmp_path / "tekken.json"
     path.write_text(
         json.dumps(
@@ -42,6 +42,8 @@ def test_text_is_split_with_the_model_pattern(tekken):
     ids = tok.encode("cat the")
     assert ids == [NUM_SPECIAL + 260, NUM_SPECIAL + 258]  # "cat", " the" with its space
     assert tok.decode(ids) == "cat the"
+    # The pattern splits here into "t", "  ", "the". Merging across a split would give "t " or " the".
+    assert tok.encode("t  the") == [NUM_SPECIAL + i for i in (ord("t"), 32, 32, 257)]
 
 
 def test_missing_regex_stops_with_the_package_name(tekken, monkeypatch):
