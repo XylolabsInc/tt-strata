@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from tt_strata.format.strata_calib import CALIB_STORE_FORMAT, pack_codes
 from tt_strata.format.tensix_format import CODEC_S2K, CODEC_S3K, fwht128, quantize_to_strata_codes
@@ -75,4 +76,27 @@ def test_calib_main_checks_every_store_before_writing(tmp_path, monkeypatch):
         pk.main([*argv, "org/b"])
     assert not out.exists()
     pk.main([*argv, "org/a"])
-    assert len(list((out / "experts").glob("*.mckp.bin"))) == 2
+    packed = {p: p.read_bytes() for p in (out / "experts").glob("*.mckp.bin")}
+    assert len(packed) == 2
+
+    # The upstream run that adds the dense layers must leave the calibrated experts alone.
+    src, pre = tmp_path / "src", pk.PREFIX
+    src.mkdir()
+    tensors = {f"{pre}embed_tokens.weight": torch.zeros(4, 256), "lm_head.weight": torch.zeros(4, 256)}
+    for lay in range(5):
+        tensors[f"{pre}layers.{lay}.input_layernorm.weight"] = torch.full((256,), float(lay))
+    for e in range(8):
+        for proj, shape in (("gate_proj", (128, 256)), ("up_proj", (128, 256)), ("down_proj", (256, 128))):
+            name = f"{pre}layers.3.mlp.experts.{e}.{proj}.weight"
+            tensors[name] = torch.ones(shape).to(torch.float8_e4m3fn)
+            tensors[name + "_scale_inv"] = torch.ones(shape[0] // 128, shape[1] // 128)
+    save_file(tensors, str(src / "a.safetensors"))
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k: "a.safetensors" for k in tensors}}))
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
+        (src / name).write_text("{}")
+    rtn = ["--local-dir", str(src), "--out-store", str(out), "--workers", "2"]
+    with pytest.raises(ValueError, match="calibrated experts"):
+        pk.main([*rtn, "--experts-only"])
+    pk.main(rtn)
+    assert {p: p.read_bytes() for p in (out / "experts").glob("*.mckp.bin")} == packed
+    assert (out / "dense/layer_04.safetensors").is_file() and (out / "dense/global.safetensors").is_file()

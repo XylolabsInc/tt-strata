@@ -49,6 +49,7 @@ def build_calib_store(
     *,
     chunk: int = 32,
     w2_slice: Optional[int] = 1024,
+    source: Optional[str] = None,
     **calib_kw,
 ) -> dict:
     """Store for one sublayer: S2_K codes for every expert, S3_K for `s3_experts[proj]`.
@@ -58,6 +59,8 @@ def build_calib_store(
     E = w1.shape[0]
     s3_experts = s3_experts or {"w1": [], "w2": []}
     store: dict = {"format": CALIB_STORE_FORMAT, "mixer_sub": int(mixer_sub)}
+    if source:
+        store["source"] = source  # "repo@revision"; the packers refuse a store from another repo
     for proj, w, h, ksl in (("w1", w1, h1, None), ("w2", w2, h2, w2_slice)):
         n, k = w.shape[1:]
         if ksl and (k % ksl or k <= ksl):

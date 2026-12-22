@@ -312,6 +312,9 @@ def main(argv: list[str] | None = None):
         state_path = Path(args.out_store) / "pack_state.json"
         state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
         state_path.write_text(json.dumps({**state, "calib_codes": str(args.calib_codes)}, indent=2))
+        # Remove every old layer first, so that an interrupted run cannot be loaded as a mix of RTN and calibrated layers.
+        for old in exp_dir.glob("layer_*.mckp.*"):
+            old.unlink()
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             for lay in range(FIRST_MOE_LAYER, N_LAYERS):
                 calib = load_calib_store(args.calib_codes, lay, repo=args.repo)
@@ -347,8 +350,11 @@ def main(argv: list[str] | None = None):
 
     state_path = store / "pack_state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
-    if state.get("calib_codes"):
-        raise ValueError(f"{store} holds calibrated experts; pack RTN codes into another --out-store")
+    dense_only = bool(state.get("calib_codes"))
+    if dense_only:
+        if args.experts_only:
+            raise ValueError(f"{store} holds calibrated experts; pack RTN codes into another --out-store")
+        print(f"[GLM53] {store} holds calibrated experts: extracting the dense layers only", flush=True)
     state["repo"] = args.repo
     state["revision"] = args.revision
     state["s3_frac"] = args.s3_frac
@@ -430,6 +436,8 @@ def main(argv: list[str] | None = None):
                         continue
                     t = f.get_tensor(k)
                     me = RE_EXP.match(k)
+                    if me and dense_only:
+                        continue
                     if me:
                         lay, eid, proj, kind = int(me.group(1)), int(me.group(2)), me.group(3), me.group(4)
                         pending_exp[lay][eid][f"{proj}.{kind}"] = t

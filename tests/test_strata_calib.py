@@ -249,6 +249,8 @@ def test_packer_writes_calibrated_codes(tmp_path):
         assert len(fa) == len(fb) and fa != fb
         ja = json.loads((a / "experts" / f"layer_03_s{s}.mckp.bh_ep1.json").read_text())
         jb = json.loads((b / "experts" / f"layer_03_s{s}.mckp.bh_ep1.json").read_text())
+        assert (ja.pop("calibrated"), jb.pop("calibrated")) == (False, True)
+        ja.pop("calib_sha256"), jb.pop("calib_sha256")
         assert ja == jb
         mj = json.loads((b / "experts" / f"layer_03_s{s}.mckp.json").read_text())
         assert mj["calibrated"] is True and mj["codecs_dn"] == codecs
@@ -362,6 +364,7 @@ def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
     store = _store_from(lambda w, c: fwht128_and_quantize_strata(w, c), raw, E, I_full, H)
     torch.save(store, codes / "codes_s03.pt")
     monkeypatch.setattr(pk, "ShardSource", lambda **_: None)
+    monkeypatch.setattr(pk.shutil, "disk_usage", lambda _: type("U", (), {"free": 1 << 40})())
 
     def run(*extra):
         argv = ["pack", "--out-dir", str(out), "--skip-dense", "--chips", "1", "--n-slices", "2", "--dn-cpb", "1", "--workers", "2"]
@@ -375,6 +378,12 @@ def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
     first = run("--calib-codes", str(codes), "--no-resume")
     assert first["calibrated"] and first["calib_sha256"]
     assert run("--calib-codes", str(codes)) == first
+    # A second chip count shares the manifest, but its image still holds the RTN codes.
+    pk.pack_moe_sublayer_ep4(None, 3, [CODEC_S2K] * E, tmp_path / "two", prefetched=dict(raw), **{**kw, "chips": 2})
+    for f in (tmp_path / "two/experts").glob("*.bh_ep2.*"):
+        (out / "experts" / f.name).write_bytes(f.read_bytes())
+    with pytest.raises(ValueError, match="other codes"):
+        run("--calib-codes", str(codes), "--chips", "2")
     with pytest.raises(ValueError, match="other codes"):
         run()
     torch.save({**store, "source": "org/other@1"}, codes / "codes_s03.pt")

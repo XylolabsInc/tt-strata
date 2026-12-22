@@ -711,6 +711,11 @@ def pack_moe_sublayer_ep4(
             "gu_wrow": gu_wrow,
             "dn_wrow": dn_wrow,
             "tensors": tensors_meta,
+            # What this image holds: images for several chip counts share one .mckp.json.
+            "codecs": codecs,
+            "codecs_dn": codecs_dn,
+            "calibrated": calib_store is not None,
+            "calib_sha256": calib_store.get("sha256") if calib_store is not None else None,
         }
         ep_json.write_text(json.dumps(ep_meta, indent=2) + "\n")
         mckp_json.write_text(
@@ -845,7 +850,10 @@ def main() -> None:
             return False
         want = (plan[sub_id], plan_dn.get(sub_id, plan[sub_id]), _calib_sha(sub_id))
         for s in range(n_slices):
-            m = json.loads((args.out_dir / "experts" / f"layer_{sub_id:02d}_s{s}.mckp.json").read_text())
+            stem = args.out_dir / "experts" / f"layer_{sub_id:02d}_s{s}.mckp"
+            m = json.loads(Path(f"{stem}.bh_ep{chips}.json").read_text())
+            if "codecs" not in m:  # packs from before the image recorded it
+                m = json.loads(Path(f"{stem}.json").read_text())
             have_sha = m.get("calib_sha256") or ("unknown" if m.get("calibrated") else None)
             if "codecs" in m and (m["codecs"], m.get("codecs_dn", m["codecs"]), have_sha) != want:
                 raise ValueError(
