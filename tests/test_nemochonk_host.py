@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
 from tt_strata.format.tensix_format import (
@@ -78,6 +79,53 @@ def test_mxfp4_unpack_and_bfp8_tiles_exact():
     # BFP8_b tiles roundtrip for Nano lossless EP4
     tiles = bfp8_tiles(w.numpy())
     assert tiles.shape == (2, 4, 1088) and tiles.dtype == np.uint8
+
+
+@pytest.mark.parametrize(
+    "chips,lossless,profile,gdp,shared",
+    [
+        (1, False, None, "bfp8", "bfp8"),
+        (2, False, None, "bfp4", "bfp4"),
+        (4, False, None, "bfp4", "bfp4"),
+        (1, True, None, "bfp4", "bfp4"),
+        (4, True, None, "bfp4", "bfp4"),
+        (1, False, "balanced", "bfp4", "bfp4"),
+        (4, False, "gdp_bfp8", "bfp8", "bfp4"),
+    ],
+)
+def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, gdp, shared):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata import kernels
+    from tt_strata.runners.nemochonk_runner import NemoChonkHost
+
+    class FirstWeightRead(Exception):
+        pass
+
+    def get_weight(_key):
+        raise FirstWeightRead
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=None))
+    monkeypatch.setitem(
+        sys.modules, "tt_strata.kernels.bh_ep_remap_ids", SimpleNamespace(make_rank_tensor=lambda *_: None),
+    )
+    monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(fwht128_matrix=lambda _: None), raising=False)
+    store = SimpleNamespace(
+        params={"dim": 32, "vocab_size": 32, "norm_eps": 1e-5, "dsa": {"topk": 2048},
+                "residual": {"wide_residual": {"num_residuals": 3}}},
+        blocks=[{"ffn_type": "moe", "mixer_idx": 5}],
+        has_nano_ep4=lambda _: lossless,
+        get_global=get_weight,
+    )
+    host = NemoChonkHost.__new__(NemoChonkHost)
+    with pytest.raises(FirstWeightRead):
+        host.__init__(store, None, chips=chips, trunk_profile=profile)
+
+    assert host.moe_mode == ("nano_bfp8" if lossless else "strata")
+    assert (host.gdp_default_fmt, host.shared_default_fmt) == (gdp, shared)
+    assert (host.dsa_fmt, host.dense_fmt, host.latent_fmt) == ("bfp8",) * 3
 
 
 def test_fused_wide_decode_ownership_and_guards(monkeypatch):
