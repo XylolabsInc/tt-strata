@@ -102,3 +102,29 @@ def test_calib_main_checks_every_store_before_writing(tmp_path, monkeypatch):
     pk.main([*rtn, "--repo", "org/a"])
     assert {p: p.read_bytes() for p in (out / "experts").glob("*.mckp.bin")} == packed
     assert (out / "dense/layer_04.safetensors").is_file() and (out / "dense/global.safetensors").is_file()
+
+
+def test_calibrated_pack_into_a_finished_rtn_pack(tmp_path, monkeypatch):
+    """No RTN byte survives: neither the layer files nor the prepacked images that the runner prefers."""
+    for k, v in (("H", 256), ("I_MOE", 128), ("E_MOE", 8), ("FIRST_MOE_LAYER", 3), ("N_LAYERS", 5)):
+        monkeypatch.setattr(pk, k, v)
+    torch.manual_seed(1)
+    rtn = {e: (torch.randn(128, 256), torch.randn(128, 256), torch.randn(256, 128)) for e in range(8)}
+    cal = {e: tuple(1.5 * x.flip(0) for x in ws) for e, ws in rtn.items()}
+    codes, out = tmp_path / "codes", tmp_path / "store"
+    (out / "experts").mkdir(parents=True)
+    codes.mkdir()
+    with ThreadPoolExecutor(2) as pool:
+        for lay in (3, 4):
+            pk.save_layer_mckp_pack(out / "experts", lay, rtn, 0.5, pool)
+            for chips in (2, 4):
+                (out / f"experts/layer_{lay:02d}.mckp.bh_ep{chips}.bin").write_bytes(b"rtn")
+                (out / f"experts/layer_{lay:02d}.mckp.bh_ep{chips}.json").write_text("{}")
+            torch.save(_store(cal, [CODEC_S2K] * 4 + [CODEC_S3K] * 4, lay), codes / f"codes_s{lay:02d}.pt")
+    (out / "pack_state.json").write_text(json.dumps({"repo": "org/a", "done_shards": [], "done_layers_exp": [3, 4]}))
+    old = {p.name: p.read_bytes() for p in (out / "experts").glob("*.mckp.bin")}
+    pk.main(["--calib-codes", str(codes), "--out-store", str(out), "--repo", "org/a", "--workers", "2"])
+    assert not list((out / "experts").glob("*.bh_ep*"))
+    for name, data in old.items():
+        assert (out / "experts" / name).read_bytes() != data
+        assert json.loads((out / "experts" / name.replace(".bin", ".json")).read_text())["calibrated"] is True
