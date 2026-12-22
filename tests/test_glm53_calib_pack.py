@@ -95,10 +95,11 @@ def test_calib_main_checks_every_store_before_writing(tmp_path, monkeypatch):
     for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
         (src / name).write_text("{}")
     rtn = ["--local-dir", str(src), "--out-store", str(out), "--workers", "2"]
-    with pytest.raises(ValueError, match="calibrated experts"):
-        pk.main([*rtn, "--repo", "org/a", "--experts-only"])
     with pytest.raises(ValueError, match="was packed from org/a"):
         pk.main(rtn)
+    assert not (out / "config.json").exists()  # refused before it copied the other model's metadata
+    with pytest.raises(ValueError, match="calibrated experts"):
+        pk.main([*rtn, "--repo", "org/a", "--experts-only"])
     pk.main([*rtn, "--repo", "org/a"])
     assert {p: p.read_bytes() for p in (out / "experts").glob("*.mckp.bin")} == packed
     assert (out / "dense/layer_04.safetensors").is_file() and (out / "dense/global.safetensors").is_file()

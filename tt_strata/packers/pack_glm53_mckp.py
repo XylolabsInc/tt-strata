@@ -331,6 +331,9 @@ def main(argv: list[str] | None = None):
 
     store = Path(args.out_store)
     dl_tmp = Path(args.dl_tmp)
+    state_path = store / "pack_state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+    check_state_repo(state, args.repo, store)
     (store / "dense").mkdir(parents=True, exist_ok=True)
     (store / "experts").mkdir(parents=True, exist_ok=True)
     if local_dir is None:
@@ -355,9 +358,6 @@ def main(argv: list[str] | None = None):
                     pass
     idx = json.loads((store / "model.safetensors.index.json").read_text())["weight_map"]
 
-    state_path = store / "pack_state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
-    check_state_repo(state, args.repo, store)
     dense_only = bool(state.get("calib_codes"))
     if dense_only:
         if args.experts_only:
