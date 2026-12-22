@@ -115,6 +115,9 @@ Defaults apply on four chips; set a variable to `0` to turn it off. The packed g
 
 Each bundle ships `install.sh` and `run.sh`. For the generic runner, `--help` lists the ten model names.
 
+The NemoChonk-Flash packer requires `--rtn` to pack experts from upstream weights or `--calib-codes DIR` to use
+calibrated experts. [Calibration guide](docs/calibration.md)
+
 ### NemoChonk request limits
 
 The Nano and Flash DSA prefill takes 1 to 2,048 tokens, up to the configured `--max-seq`.
@@ -164,7 +167,7 @@ Host tests (the `*_device.py` files skip unless `TENSIX_RUN_SILICON=1`):
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 pytest -q
-# 127 passed, 35 skipped, 8 subtests passed in ...
+# 190 passed, 35 skipped, 8 subtests passed
 ```
 
 Needs the device: the QuietBox 2 host, with SFPI 7.96.0 in `ttnn`'s `runtime/` directory. Install the `tensix` extra, point `TENSIX_KERNELS` at a [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) checkout, then pack NemoChonk-Nano-95B (Mistral 5) from the upstream weights and benchmark it on the four chips:

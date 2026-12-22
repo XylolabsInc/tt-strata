@@ -178,12 +178,6 @@ def read_tokens(paths: list[Path], tokenizer: Path | None, count: int, length: i
         from tt_strata.runners.nemochonk_runner import TekkenV15Tokenizer
 
         tok = TekkenV15Tokenizer(tokenizer)
-        try:
-            import regex
-
-            regex.compile(tok.pattern_str)
-        except Exception as err:  # without it the tokenizer falls back to a rough pattern, and the ids are wrong
-            raise RuntimeError("tokenizing text needs the regex package: pip install regex") from err
         ids = [i for p in paths for i in tok.encode(p.read_text(encoding="utf-8"))]
         rows = [ids[i : i + length] for i in range(0, len(ids) - length + 1, length)]
         if len(rows) > count:  # spread over the whole text
