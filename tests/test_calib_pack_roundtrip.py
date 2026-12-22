@@ -280,7 +280,7 @@ def _decode_packed_sublayer(
         tensors = ep_meta["tensors"]
         assert raw_bin.size == sum(int(t["nbytes"]) for t in tensors.values())
 
-        def _slice_tensor(name: str) -> np.ndarray:
+        def _slice_tensor(name: str, tensors: dict = tensors, raw_bin: np.ndarray = raw_bin) -> np.ndarray:
             info = tensors[name]
             assert info["dtype"] == "uint8"
             off, nbytes = int(info["off"]), int(info["nbytes"])
