@@ -107,6 +107,14 @@ def pack_expert_codes_bytes(w_gu: torch.Tensor, w_dn: torch.Tensor, codec: int) 
     w_dn_r = sf.fwht128(w_dn.float())
     q_gu, sc_gu = sf.quantize_to_strata_codes(w_gu_r, codec)  # q: uint8 [2I, H], sc: bf16 [2I, H//64]
     q_dn, sc_dn = sf.quantize_to_strata_codes(w_dn_r, codec)  # q: uint8 [H, I],  sc: bf16 [H, I//64]
+    return codes_to_bytes(q_gu, sc_gu, q_dn, sc_dn, codec)
+
+
+def codes_to_bytes(
+    q_gu: torch.Tensor, sc_gu: torch.Tensor, q_dn: torch.Tensor, sc_dn: torch.Tensor, codec: int
+) -> tuple[bytes, bytes, bytes, bytes]:
+    """Codes and scales of one expert -> the four byte strings of a `.mckp.bin` record."""
+    sf = _sf()
 
     def _bitpack(q_u8: torch.Tensor, c: int) -> bytes:
         arr = q_u8.to(torch.uint8).numpy().reshape(-1)
@@ -171,18 +179,61 @@ def save_layer_mckp_pack(out_dir: Path, layer_id: int, experts_raw: dict[int, tu
         w_gu = torch.cat([wg, wu], dim=0).contiguous()
         return e, codecs[e], pack_expert_codes_bytes(w_gu, wd, codecs[e])
 
+    cur = _write_layer(out_dir, layer_id, pool.map(_one, range(E_MOE)), len(s3_set))
+    return len(s3_set), cur
+
+
+def check_state_repo(state: dict, repo: str, store: Path) -> None:
+    """GLM-5.3-Flash and hydra-1-flash share one geometry, so only the recorded repo tells their stores apart."""
+    if state.get("repo") not in (None, repo):
+        raise ValueError(f"{store} was packed from {state['repo']}, not {repo}; use another --out-store or pass --repo")
+
+
+def check_calib_store(layer_id: int, calib: dict) -> set[int]:
+    """Experts in S3_K; raises unless the store fits this geometry and holds every expert in one codec."""
+    sf = _sf()
+    shapes = tuple(calib["w1"]["shape"]), tuple(calib["w2"]["shape"])
+    if shapes != ((2 * I_MOE, H), (H, I_MOE)):
+        raise ValueError(f"layer {layer_id}: store shapes {shapes} do not fit H={H}, I={I_MOE}")
+    s2, s3 = ({p: set(calib[p][c]["experts"].tolist()) for p in ("w1", "w2")} for c in (sf.CODEC_S2K, sf.CODEC_S3K))
+    if s2["w1"] != s2["w2"] or s3["w1"] != s3["w2"] or s2["w1"] & s3["w1"] or s2["w1"] | s3["w1"] != set(range(E_MOE)):
+        raise ValueError(f"layer {layer_id}: the store must hold every expert in exactly one codec, the same for w1 and w2")
+    return s3["w1"]
+
+
+def save_layer_calib_pack(out_dir: Path, layer_id: int, calib: dict, pool: ThreadPoolExecutor):
+    """Write layer_XX.mckp.bin + .json from a calibrated code store; each expert keeps the codec it was calibrated in."""
+    from tt_strata.format.strata_calib import calib_expert_codes
+
+    sf = _sf()
+    s3 = check_calib_store(layer_id, calib)
+
+    def _one(e: int):
+        codec = sf.CODEC_S3K if e in s3 else sf.CODEC_S2K
+        return e, codec, codes_to_bytes(*calib_expert_codes(calib, "w1", codec, e), *calib_expert_codes(calib, "w2", codec, e), codec)
+
+    return len(s3), _write_layer(out_dir, layer_id, pool.map(_one, range(E_MOE)), len(s3), calibrated=True, source=calib.get("source"))
+
+
+def _write_layer(out_dir: Path, layer_id: int, packed, s3_count: int, **extra) -> int:
     records = []
     bin_path = out_dir / f"layer_{layer_id:02d}.mckp.bin"
     meta_path = out_dir / f"layer_{layer_id:02d}.mckp.json"
     cur = 0
-    with open(bin_path, "wb") as fb:
-        for e, c_id, (qgu, sgu, qdn, sdn) in pool.map(_one, range(E_MOE)):
+    # The runner prefers the prepacked image over these files and the prepacker skips a layer that has one: drop it.
+    for old in out_dir.glob(f"layer_{layer_id:02d}.mckp.bh_ep*"):
+        old.unlink()
+    meta_path.unlink(missing_ok=True)
+    tmp = bin_path.with_suffix(".bin.part")
+    with open(tmp, "wb") as fb:
+        for e, c_id, (qgu, sgu, qdn, sdn) in packed:
             rec = {"e": e, "codec": c_id, "off": cur, "lens": [len(qgu), len(sgu), len(qdn), len(sdn)]}
             fb.write(qgu); fb.write(sgu); fb.write(qdn); fb.write(sdn)
             cur += sum(rec["lens"])
             records.append(rec)
-    meta_path.write_text(json.dumps({"layer": layer_id, "H": H, "I": I_MOE, "E": E_MOE, "s3_count": len(s3_set), "bytes": cur, "records": records}))
-    return len(s3_set), cur
+    os.replace(tmp, bin_path)
+    meta_path.write_text(json.dumps({"layer": layer_id, "H": H, "I": I_MOE, "E": E_MOE, "s3_count": s3_count, "bytes": cur, "records": records, **extra}))
+    return cur
 
 
 def download_file(url: str, dst: Path, retries: int = 5):
@@ -229,6 +280,7 @@ def main(argv: list[str] | None = None):
     ap.add_argument("--dl-tmp", default=_paths.default_cache_dir("glm53_dl_tmp"))
     ap.add_argument("--s3-frac", type=float, default=0.30, help="Global S3_K fraction (0.30=MCKP_2.55 -> 27.8 GiB/chip; 0.62=MCKP_2.87 -> 30.7 GiB/chip)")
     ap.add_argument("--experts-only", action="store_true", help="Skip dense layer extraction when dense/ is already packed")
+    ap.add_argument("--calib-codes", type=Path, help="Write the expert files from calibrated stores (codes_sNN.pt); reads no upstream shard")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -251,8 +303,37 @@ def main(argv: list[str] | None = None):
         }, indent=2))
         return
 
+    if args.calib_codes is not None:
+        from tt_strata.format.strata_calib import load_calib_store
+
+        exp_dir = Path(args.out_store) / "experts"
+        for lay in range(FIRST_MOE_LAYER, N_LAYERS):  # check every store before the first write
+            calib = load_calib_store(args.calib_codes, lay, repo=args.repo, mmap=True)
+            if calib is None:
+                raise FileNotFoundError(f"{args.calib_codes} has no store for layer {lay}")
+            if not calib.get("source"):  # GLM-5.3-Flash and hydra-1-flash share one geometry
+                raise ValueError(f"{args.calib_codes}: the store for layer {lay} does not name its source model")
+            check_calib_store(lay, calib)
+        state_path = Path(args.out_store) / "pack_state.json"
+        state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+        check_state_repo(state, args.repo, Path(args.out_store))
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps({**state, "repo": args.repo, "calib_codes": str(args.calib_codes)}, indent=2))
+        # Remove every old layer first, so that an interrupted run cannot be loaded as a mix of RTN and calibrated layers.
+        for old in exp_dir.glob("layer_*.mckp.*"):
+            old.unlink()
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for lay in range(FIRST_MOE_LAYER, N_LAYERS):
+                calib = load_calib_store(args.calib_codes, lay, repo=args.repo)
+                s3_cnt, n_bytes = save_layer_calib_pack(exp_dir, lay, calib, pool)
+                print(f"  [CALIB] L{lay:02d}: {s3_cnt} S3_K + {E_MOE - s3_cnt} S2_K = {n_bytes / 1e9:.2f} GB", flush=True)
+        return
+
     store = Path(args.out_store)
     dl_tmp = Path(args.dl_tmp)
+    state_path = store / "pack_state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+    check_state_repo(state, args.repo, store)
     (store / "dense").mkdir(parents=True, exist_ok=True)
     (store / "experts").mkdir(parents=True, exist_ok=True)
     if local_dir is None:
@@ -277,8 +358,11 @@ def main(argv: list[str] | None = None):
                     pass
     idx = json.loads((store / "model.safetensors.index.json").read_text())["weight_map"]
 
-    state_path = store / "pack_state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+    dense_only = bool(state.get("calib_codes"))
+    if dense_only:
+        if args.experts_only:
+            raise ValueError(f"{store} holds calibrated experts; pack RTN codes into another --out-store")
+        print(f"[GLM53] {store} holds calibrated experts: extracting the dense layers only", flush=True)
     state["repo"] = args.repo
     state["revision"] = args.revision
     state["s3_frac"] = args.s3_frac
@@ -360,6 +444,8 @@ def main(argv: list[str] | None = None):
                         continue
                     t = f.get_tensor(k)
                     me = RE_EXP.match(k)
+                    if me and dense_only:
+                        continue
                     if me:
                         lay, eid, proj, kind = int(me.group(1)), int(me.group(2)), me.group(3), me.group(4)
                         pending_exp[lay][eid][f"{proj}.{kind}"] = t
