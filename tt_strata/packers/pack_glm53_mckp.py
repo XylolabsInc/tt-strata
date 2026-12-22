@@ -183,6 +183,12 @@ def save_layer_mckp_pack(out_dir: Path, layer_id: int, experts_raw: dict[int, tu
     return len(s3_set), cur
 
 
+def check_state_repo(state: dict, repo: str, store: Path) -> None:
+    """GLM-5.3-Flash and hydra-1-flash share one geometry, so only the recorded repo tells their stores apart."""
+    if state.get("repo") not in (None, repo):
+        raise ValueError(f"{store} was packed from {state['repo']}, not {repo}; use another --out-store or pass --repo")
+
+
 def check_calib_store(layer_id: int, calib: dict) -> set[int]:
     """Experts in S3_K; raises unless the store fits this geometry and holds every expert in one codec."""
     sf = _sf()
@@ -308,10 +314,11 @@ def main(argv: list[str] | None = None):
             if not calib.get("source"):  # GLM-5.3-Flash and hydra-1-flash share one geometry
                 raise ValueError(f"{args.calib_codes}: the store for layer {lay} does not name its source model")
             check_calib_store(lay, calib)
-        exp_dir.mkdir(parents=True, exist_ok=True)
         state_path = Path(args.out_store) / "pack_state.json"
         state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
-        state_path.write_text(json.dumps({**state, "calib_codes": str(args.calib_codes)}, indent=2))
+        check_state_repo(state, args.repo, Path(args.out_store))
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps({**state, "repo": args.repo, "calib_codes": str(args.calib_codes)}, indent=2))
         # Remove every old layer first, so that an interrupted run cannot be loaded as a mix of RTN and calibrated layers.
         for old in exp_dir.glob("layer_*.mckp.*"):
             old.unlink()
@@ -350,6 +357,7 @@ def main(argv: list[str] | None = None):
 
     state_path = store / "pack_state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+    check_state_repo(state, args.repo, store)
     dense_only = bool(state.get("calib_codes"))
     if dense_only:
         if args.experts_only:

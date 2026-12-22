@@ -852,7 +852,9 @@ def main() -> None:
         for s in range(n_slices):
             stem = args.out_dir / "experts" / f"layer_{sub_id:02d}_s{s}.mckp"
             m = json.loads(Path(f"{stem}.bh_ep{chips}.json").read_text())
-            if "codecs" not in m:  # packs from before the image recorded it
+            if "codecs" not in m:  # packs from before the image recorded it: the shared manifest may describe another image
+                if args.calib_codes is not None:
+                    raise ValueError(f"{args.out_dir}: L{sub_id:02d} s{s} does not record its codes; use a new --out-dir or --no-resume")
                 m = json.loads(Path(f"{stem}.json").read_text())
             have_sha = m.get("calib_sha256") or ("unknown" if m.get("calibrated") else None)
             if "codecs" in m and (m["codecs"], m.get("codecs_dn", m["codecs"]), have_sha) != want:
@@ -860,8 +862,6 @@ def main() -> None:
                     f"{args.out_dir}: L{sub_id:02d} s{s} was packed from other codes or another codec plan; "
                     "use a new --out-dir, or --no-resume to repack"
                 )
-            if "codecs" not in m and args.calib_codes is not None:
-                raise ValueError(f"{args.out_dir}: L{sub_id:02d} s{s} does not record its codecs; use a new --out-dir")
         return True
 
     def _layer_files(sub_id: int) -> bool:

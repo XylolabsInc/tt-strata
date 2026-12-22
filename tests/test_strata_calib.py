@@ -375,6 +375,13 @@ def test_resume_refuses_layers_packed_from_other_codes(tmp_path, monkeypatch):
     assert run()["calibrated"] is False  # the same request resumes
     with pytest.raises(ValueError, match="other codes"):
         run("--calib-codes", str(codes))
+    image = out / "experts/layer_03_s0.mckp.bh_ep1.json"
+    new = image.read_text()
+    image.write_text(json.dumps({k: v for k, v in json.loads(new).items() if k != "codecs"}))
+    with pytest.raises(ValueError, match="does not record"):
+        run("--calib-codes", str(codes))
+    assert run()["calibrated"] is False  # an old RTN pack still resumes
+    image.write_text(new)
     first = run("--calib-codes", str(codes), "--no-resume")
     assert first["calibrated"] and first["calib_sha256"]
     assert run("--calib-codes", str(codes)) == first
