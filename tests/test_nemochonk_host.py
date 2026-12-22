@@ -98,7 +98,7 @@ def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, 
     from types import SimpleNamespace
 
     from tt_strata import kernels
-    from tt_strata.runners.nemochonk_runner import NemoChonkHost
+    from tt_strata.runners import nemochonk_runner
 
     class FirstWeightRead(Exception):
         pass
@@ -112,6 +112,7 @@ def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, 
         sys.modules, "tt_strata.kernels.bh_ep_remap_ids", SimpleNamespace(make_rank_tensor=lambda *_: None),
     )
     monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(fwht128_matrix=lambda _: None), raising=False)
+    monkeypatch.setattr(nemochonk_runner, "check_ep1_context", lambda *_: None)
     store = SimpleNamespace(
         params={"dim": 32, "vocab_size": 32, "norm_eps": 1e-5, "dsa": {"topk": 2048},
                 "residual": {"wide_residual": {"num_residuals": 3}}},
@@ -119,13 +120,51 @@ def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, 
         has_nano_ep4=lambda _: lossless,
         get_global=get_weight,
     )
-    host = NemoChonkHost.__new__(NemoChonkHost)
+    host = nemochonk_runner.NemoChonkHost.__new__(nemochonk_runner.NemoChonkHost)
     with pytest.raises(FirstWeightRead):
         host.__init__(store, None, chips=chips, trunk_profile=profile)
 
     assert host.moe_mode == ("nano_bfp8" if lossless else "strata")
     assert (host.gdp_default_fmt, host.shared_default_fmt) == (gdp, shared)
     assert (host.dsa_fmt, host.dense_fmt, host.latent_fmt) == ("bfp8",) * 3
+
+
+@pytest.mark.parametrize("max_seq", [0, 16385, 16416])
+def test_nemochonk_rejects_unsupported_context_in_cli(monkeypatch, capsys, max_seq):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata.runners import nemochonk_runner
+
+    store = SimpleNamespace(params={"dsa": {"topk": 2048}}, blocks=[{"has_indexer": True}])
+    monkeypatch.setattr(nemochonk_runner, "NemoChonkStore", lambda _: store)
+    monkeypatch.setattr(sys, "argv", ["nemochonk", "--store", "pack", "--max-seq", str(max_seq)])
+    with pytest.raises(SystemExit, match="2"):
+        nemochonk_runner.main()
+    assert "--max-seq" in capsys.readouterr().err
+
+
+def test_ep1_context_budget_rounds_caches_to_tiles(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata.runners import nemochonk_memory as memory
+
+    view = SimpleNamespace(total_bytes_free_per_bank=1_013_000)
+    ttnn = SimpleNamespace(BufferType=SimpleNamespace(DRAM=0), get_memory_view=lambda *_: view)
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(memory, "_expert_bytes", lambda *_: 500_000)
+    monkeypatch.setattr(memory, "_resident_bytes", lambda *_: 1_000_000)
+    host = SimpleNamespace(
+        device=SimpleNamespace(dram_grid_size=lambda: SimpleNamespace(x=8, y=1)),
+        store=SimpleNamespace(blocks=[{"mixer_type": "dsa", "has_indexer": True}]),
+        params={"head_dim": 256, "dsa": {"head_dim": 128}},
+        max_seq=96,
+    )
+    with pytest.raises(memory.ContextLimitError, match="Use --max-seq 64 or lower"):
+        memory.check_ep1_context(host, "bfp8")
+    host.max_seq = 64
+    memory.check_ep1_context(host, "bfp8")
 
 
 def test_fused_wide_decode_ownership_and_guards(monkeypatch):

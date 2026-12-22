@@ -37,6 +37,7 @@ from safetensors import safe_open
 
 from . import paths as _paths
 from .decode_options import enable_measured
+from .nemochonk_memory import ContextLimitError, check_ep1_context, validate_max_seq
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -474,6 +475,7 @@ class NemoChonkHost:
         self.max_seq = int(max_seq)
         self.use_trace = bool(use_trace)
         self.force_sparse_dsa = bool(force_sparse_dsa)
+        validate_max_seq(store, self.max_seq, force_sparse=self.force_sparse_dsa)
 
         if moe_mode == "auto":
             first_moe = next((b["mixer_idx"] for b in store.blocks if b["ffn_type"] == "moe"), None)
@@ -523,6 +525,8 @@ class NemoChonkHost:
 
         self.bfp8_gdp_blocks = set(bfp8_gdp_blocks or ())
         self.bfp8_shared_blocks = set(bfp8_shared_blocks or ())
+        if self.chips == 1 and self.moe_mode == "strata":
+            check_ep1_context(self, lm_head_fmt)
 
         self._traces: dict[bool, tuple[Any, list, Any]] = {}
         self._trace_failed = False
@@ -1182,13 +1186,18 @@ def main() -> None:
         os.environ.setdefault("STRATA_CCL_TOPO", "linear")
     enable_measured("nemochonk", chips=args.chips)
 
+    store = NemoChonkStore(args.store)
+    try:
+        validate_max_seq(store, args.max_seq)
+    except ContextLimitError as exc:
+        ap.error(str(exc))
+
     import ttnn
     from . import bh_tp4_ops as tp4
 
     bfp8_gdp = {int(x) for x in args.bfp8_gdp_blocks.split(",") if x.strip()}
     bfp8_sh = {int(x) for x in args.bfp8_shared_blocks.split(",") if x.strip()}
 
-    store = NemoChonkStore(args.store)
     tok = TekkenV15Tokenizer(args.store / "tekken.json")
     dev = tp4.open_mesh(chips=args.chips, trace_region_size=(96 << 20 if not args.no_trace else 0))
     host = None
@@ -1231,6 +1240,8 @@ def main() -> None:
             run_bar_kl(host, args.ref_kl_dir, args.out, max_chunks=args.max_chunks)
         elif args.mode == "serve":
             run_server(host, tok, args.model_name, args.host, args.port)
+    except ContextLimitError as exc:
+        ap.error(str(exc))
     finally:
         if host is not None:
             host.release_traces()
