@@ -4,8 +4,8 @@
 
 Inputs are the expert weights and the Hessians of their (unrotated) inputs, e.g. H = sum_t w_t^2 x_t x_t^T over the
 calibration tokens routed to each expert. The function rotates both with FWHT-128, runs `calibrate_strata_codes`
-and returns the store dict. A model-specific driver supplies the Hessians (for NemoChonk-Nano see
-`scripts/sota-quant/strata-calib/strata_calib_nano.py` in the Xylolabs robotics repo).
+and returns the store dict. The NemoChonk driver is
+`tt_strata/quant/calib_nemochonk.py`; this function serves models without one.
 """
 
 from __future__ import annotations
