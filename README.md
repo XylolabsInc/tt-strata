@@ -19,6 +19,28 @@
 
 tt-strata runs large language models, most of them mixture-of-experts models above 100B parameters, on the four Blackhole p300c chips of a TT-QuietBox 2. Routed experts are packed with mixed-precision Strata codecs to fit the chips' DRAM; attention is split across the chips and each chip holds a quarter of the experts (TP4+EP4).
 
+## How to start with agents
+
+Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/tt-strata for me.
+1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+2. Run the prerequisite checks and tell me what is missing before you install anything.
+3. Follow the quickstart with the release it names: use the CPU environment without ttnn.
+4. Run the smoke test. It should end with:
+   the SHA-256 of plan.json in the README's smoke test
+5. Show me the real output, say whether it matches, and list what you installed and where.
+Ask me before you use sudo, install or load a driver, or open a card.
+```
+
+Then ask for what you need, for example:
+
+- "Plan expert codecs for my model's layer and expert counts under a 100 GiB budget."
+- "Pack NemoChonk-Nano-95B and benchmark it on my QuietBox 2."
+
+Planning, packing and the host tests run on a CPU. The runners need all four chips of a TT-QuietBox 2 and large downloads, and the agent asks before either. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+
 ## Speedup over the first build
 
 Our first build (2026-12-12) ran each p300c board as a separate 2-chip mesh, passed activations between the boards through host shared memory and prefilled the MoE layers one token at a time. Since 2026-12-14 the runtime puts all four chips on one `1x4` ring, keeps activations on the device and batches prefill. Both builds use the same expert codecs on the same machine: 125 W per chip, traced decode, batch 1, MTP off.
