@@ -810,6 +810,8 @@ def main() -> None:
         missing = [s for s in target_subs if not (args.calib_codes / f"codes_s{s:02d}.pt").is_file()]
         if missing:  # before the dense store and the first expert layer are written
             raise FileNotFoundError(f"--calib-codes {args.calib_codes} has no store for MoE sublayers {missing}")
+        for s in target_subs:
+            load_calib_store(args.calib_codes, s, repo=args.source_model, n_slices=args.n_slices, mmap=True)
     if not args.skip_dense:
         pack_dense_store(src, params, blocks, args.out_dir, resume=resume)
     if args.only_dense:
@@ -896,7 +898,7 @@ def main() -> None:
         if args.calib_codes is None:
             return None
         sha = _calib_sha(sub_id)
-        return {**load_calib_store(args.calib_codes, sub_id, repo=args.source_model), "sha256": sha}
+        return {**load_calib_store(args.calib_codes, sub_id, repo=args.source_model, n_slices=n_slices), "sha256": sha}
 
     pending_subs = [s for s in target_subs if not (resume and _layer_done(s))]
     print(f"[pack] {len(target_subs) - len(pending_subs)} already packed, {len(pending_subs)} to pack", flush=True)

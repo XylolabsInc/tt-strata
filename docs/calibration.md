@@ -61,7 +61,7 @@ python -m tt_strata.packers.pack_nemochonk_flash \
 
 ### Mix S2_K and S3_K
 
-By default every expert uses S2_K. A codec plan is a JSON file with one entry per expert block, keyed by the block's sublayer number (the `NN` in `codes_sNN.pt`). Each entry lists one codec per expert: 2 for S2_K, 3 for S3_K. To choose the codec per matrix, give two lists: `{"5": {"w1": [2, 3, ...], "w2": [2, 2, ...]}, ...}`, where `w1` is gate/up and `w2` is down. Pass the same `--codec-plan` to both commands. If you change `--n-slices`, change it in both as well; the packer cannot detect a difference.
+By default every expert uses S2_K. A codec plan is a JSON file with one entry per expert block, keyed by the block's sublayer number (the `NN` in `codes_sNN.pt`). Each entry lists one codec per expert: 2 for S2_K, 3 for S3_K. To choose the codec per matrix, give two lists: `{"5": {"w1": [2, 3, ...], "w2": [2, 2, ...]}, ...}`, where `w1` is gate/up and `w2` is down. Pass the same `--codec-plan` to both commands. If you change `--n-slices`, change it in both as well; the packer stops if they differ.
 
 ## Read the output
 

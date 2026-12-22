@@ -436,10 +436,11 @@ def unpack_codes(p: torch.Tensor, code: int, shape) -> torch.Tensor:
     return out.reshape(shape)
 
 
-def load_calib_store(directory, mixer_sub: int, *, repo=None, mmap: bool = False):
+def load_calib_store(directory, mixer_sub: int, *, repo=None, n_slices=None, mmap: bool = False):
     """Load the calibrated code store of one MoE sublayer, or None when the directory has none for it.
 
-    A store may name its upstream weights in "source" ("repo@revision"); with `repo`, another repo is an error."""
+    A store may name its upstream weights in "source" ("repo@revision"); with `repo`, another repo is an error.
+    With `n_slices`, so is a store that records another slice count: its down codes were fitted per slice."""
     from pathlib import Path
 
     p = Path(directory) / f"codes_s{mixer_sub:02d}.pt"
@@ -450,6 +451,9 @@ def load_calib_store(directory, mixer_sub: int, *, repo=None, mmap: bool = False
         raise ValueError(f"{p}: not a {CALIB_STORE_FORMAT} store for sublayer {mixer_sub}")
     if repo and st.get("source") and st["source"].split("@")[0] != repo:
         raise ValueError(f"{p}: calibrated from {st['source']}, not {repo}")
+    have = st.get("calib", {}).get("n_slices")
+    if n_slices is not None and have is not None and int(have) != n_slices:
+        raise ValueError(f"{p}: calibrated with --n-slices {have}, not {n_slices}")
     return st
 
 

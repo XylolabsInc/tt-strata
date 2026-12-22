@@ -201,6 +201,13 @@ def test_text_to_packed_experts(model, tmp_path, monkeypatch):
             meta["calibrated"] and meta["codecs"] == plan[str(sub)]["w1"] and meta["codecs_dn"] == plan[str(sub)]["w2"]
         )
 
+    other = [str(tmp_path / "other") if a == str(packed) else a for a in packer]
+    other[other.index("--n-slices") + 1] = "1"
+    monkeypatch.setattr(sys, "argv", [*other, "--calib-codes", str(out), "--codec-plan", str(tmp_path / "plan.json")])
+    with pytest.raises(ValueError, match="calibrated with --n-slices 2, not 1"):
+        pk.main()
+    assert not (tmp_path / "other/experts").exists()
+
 
 def test_a_stopped_run_continues_to_the_same_codes(model, tmp_path, monkeypatch):
     calib.main(_args(model, tmp_path / "whole"))
