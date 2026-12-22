@@ -22,7 +22,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import statistics
 import struct
 import sys
@@ -58,7 +57,7 @@ from tt_strata.packers.pack_nemochonk_nano import load_nano_ep4_layer
 
 
 class TekkenV15Tokenizer:
-    """Zero-dependency Mistral Tekken v15 tokenizer directly reading `tekken.json`."""
+    """Mistral Tekken v15 tokenizer that reads `tekken.json` directly. Needs the `regex` package."""
 
     def __init__(self, tekken_path: str | Path):
         data = json.loads(Path(tekken_path).read_text())
@@ -89,12 +88,12 @@ class TekkenV15Tokenizer:
         self.sys_start = self.special_str_to_id.get("[SYSTEM_PROMPT]", 17)
         self.sys_end = self.special_str_to_id.get("[/SYSTEM_PROMPT]", 18)
 
-        self._re = None
+        # The standard `re` module cannot read this pattern (\p{L} classes), and any other split gives wrong tokens.
         try:
-            import regex as _regex
-            self._re = _regex.compile(self.pattern_str)
-        except Exception:
-            self._re = re.compile(r"\s+|[^\s\w]+|[A-Za-z]+|[0-9]{1,3}|.", re.UNICODE)
+            import regex
+        except ImportError as err:
+            raise RuntimeError("the NemoChonk tokenizer needs the regex package: pip install regex") from err
+        self._re = regex.compile(self.pattern_str)
 
     def _bpe_piece(self, piece: bytes) -> list[int]:
         if piece in self.bytes_to_rank:
