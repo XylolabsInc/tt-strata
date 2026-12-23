@@ -13,8 +13,8 @@ Start it in an empty folder. Codex and other coding agents take the same text.
 
 - Ask the user before you use sudo, install or load a driver, download a model or open a card.
 - Read [README.md](../README.md) and [AGENTS.md](../AGENTS.md) first. The steps below clone the repository themselves.
-- Run the prerequisite checks and tell the user what is missing before you install anything.
-- Follow [Steps](#steps) as far as the smoke test, in the CPU environment without `ttnn`. It should end with:
+- Run the prerequisite checks. If something is missing, tell the user and ask before you install it. If not, carry on without asking. Skip everything marked "needs the device" unless the user wants to use a card.
+- Follow [Steps](#steps) as far as the smoke test, in the CPU environment without `ttnn`. Stop there; the rest of the page is for later requests. The last output line should be:
 
   ```text
   0edfb3191a52101818055cf9f5edd907d119324944d0c5019e6a1ee22f6debe1  plan.json

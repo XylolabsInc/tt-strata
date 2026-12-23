@@ -17,7 +17,7 @@
   <a href="docs/"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-tt-strata runs large language models, most of them mixture-of-experts models above 100B parameters, on the four Blackhole p300c chips of Tenstorrent's TT-QuietBox 2. Routed experts are packed with mixed-precision Strata codecs to fit the chips' DRAM; attention is split across the chips and each chip holds a quarter of the experts (TP4+EP4).
+tt-strata runs large language models, most of them mixture-of-experts models above 100B parameters, on the four Blackhole p300c chips of Tenstorrent's TT-QuietBox 2. Routed experts are packed to a few bits per weight (the Strata codecs) to fit the chips' DRAM; attention is split across the chips and each chip holds a quarter of the experts (TP4+EP4).
 
 ## Quickstart with agents
 
@@ -32,6 +32,7 @@ Codex and other coding agents take the same text.
 The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning tool runs on any Linux PC. It decides how many bits each expert of a mixture-of-experts model gets so that the model fits the chips' memory. These steps install it with [uv](https://docs.astral.sh/uv/) and plan a small example model (8 layers with 16 experts each) for 10.12 GiB of memory:
 
 ```sh
+sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/tt-strata.git
@@ -57,11 +58,11 @@ tt-model serve Xylolabs/Ling-3.2-air-Strata-tt-model --port 20000
 tt-model check "Say hello in one sentence."
 ```
 
-The first start downloads the model and packs it; the packed copy takes about 260 GB of disk space. The [Models](#models) table lists the other bundles and, if you want to do these steps yourself, the packers and runners. Each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
+`pull` gets the scripts. The first `serve` downloads the model and packs it; the packed copy takes about 260 GB of disk space. The [Models](#models) table lists the other bundles and, if you want to do these steps yourself, the packers and runners. Each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
 
 ## Results
 
-TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the first six rows prefill a short prompt and move the position forward; the last ten prefill all 4,096 tokens. Energy comes from the chips' `hwmon` power sensors, read at 4 Hz and summed over all four, at the stock 125 W per-chip limit.
+TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the first six rows prefill a short prompt and move the position forward; the last ten prefill all 4,096 tokens. Energy comes from the chips' `hwmon` power sensors, summed over all four and read at 4 Hz (10 Hz for the last ten rows), at the stock 125 W per-chip limit.
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|
