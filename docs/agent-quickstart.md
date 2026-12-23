@@ -3,25 +3,31 @@
 
 # Set up tt-strata with a coding agent
 
-Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/tt-strata for me.
-1. Read its README.md, AGENTS.md and docs/agent-quickstart.md on GitHub first; the quickstart clones the repository itself.
-2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow the steps in docs/agent-quickstart.md with the release they name: use the CPU environment without ttnn.
-4. Run the smoke test. It should end with:
-   0edfb3191a52101818055cf9f5edd907d119324944d0c5019e6a1ee22f6debe1  plan.json
-5. Show me the real output, say whether it matches, and list what you installed and where.
-Ask me before you use sudo, install or load a driver, download a model or open a card.
+```sh
+claude "Set up https://github.com/XylolabsInc/tt-strata by following its docs/agent-quickstart.md"
 ```
 
-Then ask for what you need, for example:
+Start it in an empty folder. Codex and other coding agents take the same text.
+
+## For the agent
+
+- Ask the user before you use sudo, install or load a driver, download a model or open a card.
+- Read [README.md](../README.md) and [AGENTS.md](../AGENTS.md) first. The steps below clone the repository themselves.
+- Run the prerequisite checks and tell the user what is missing before you install anything.
+- Follow [Steps](#steps) as far as the smoke test, in the CPU environment without `ttnn`. It should end with:
+
+  ```text
+  0edfb3191a52101818055cf9f5edd907d119324944d0c5019e6a1ee22f6debe1  plan.json
+  ```
+
+- Show the user the real output, say whether it matches, and list what you installed and where.
+
+## What to ask for next
 
 - "Plan expert codecs for my model's layer and expert counts under a 100 GiB budget."
 - "Pack NemoChonk-Nano-95B and benchmark it on my QuietBox 2."
 
-Planning, packing and the host tests run on a CPU. The runners need all four chips of a TT-QuietBox 2 and large downloads, and the agent asks before either. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](../AGENTS.md) has the rules for working on the code.
+Planning, packing and the host tests run on a CPU. The runners need all four chips of a TT-QuietBox 2 and large downloads.
 
 ## Steps
 

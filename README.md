@@ -14,12 +14,20 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-Python-007ec6" alt="Language Python">
   <a href="https://huggingface.co/collections/Xylolabs/strata-quants-6b13c94c33d79537dc9e2c7d"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="#quickstart-for-humans"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="docs/"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
 tt-strata runs large language models, most of them mixture-of-experts models above 100B parameters, on the four Blackhole p300c chips of Tenstorrent's TT-QuietBox 2. Routed experts are packed with mixed-precision Strata codecs to fit the chips' DRAM; attention is split across the chips and each chip holds a quarter of the experts (TP4+EP4).
 
-## Quickstart for humans
+## Quickstart with agents
+
+```sh
+claude "Set up https://github.com/XylolabsInc/tt-strata by following its docs/agent-quickstart.md"
+```
+
+Codex and other coding agents take the same text.
+
+## Slowstart for humans
 
 The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning tool runs on any Linux PC. It decides how many bits each expert of a mixture-of-experts model gets so that the model fits the chips' memory. These steps install it with [uv](https://docs.astral.sh/uv/) and plan a small example model (8 layers with 16 experts each) for 10.12 GiB of memory:
 
@@ -49,33 +57,7 @@ tt-model serve Xylolabs/Ling-3.2-air-Strata-tt-model --port 20000
 tt-model check "Say hello in one sentence."
 ```
 
-The first start downloads the model and packs it, and the packed copy takes about 260 GB of disk space. The [Models](#models) table has the other bundles, and the packers and runners if you want to do these steps yourself; each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
-
-## Quickstart for agents
-
-Start Claude Code, Codex or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/tt-strata for me.
-Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
-docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
-0edfb3191a52101818055cf9f5edd907d119324944d0c5019e6a1ee22f6debe1  plan.json
-Ask me before you use sudo, download a model or open a card.
-```
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
-
-## Speedup over the first build
-
-Our first build (2026-12-12) ran each p300c board as a separate 2-chip mesh, passed activations between the boards through host shared memory and prefilled the MoE layers one token at a time. Since 2026-12-14 the runtime puts all four chips on one `1x4` ring, keeps activations on the device and batches prefill. Both builds use the same expert codecs on the same machine: 125 W per chip, traced decode, batch 1, MTP off.
-
-| Model | Decode, empty context (tok/s) | Decode at 4,096 tokens (tok/s) | Prefill, 512 tokens (tok/s) | Decode energy, empty context (J/token) |
-|---|---:|---:|---:|---:|
-| Ling-3.2-air | 13.63 → 86.45 (6.34×) | 13.63 → 84.52 (6.20×) | 5.27 → 578.46 (110×) | 11.86 → 2.19 |
-| GLM-5.3-Flash | 6.29 → 27.18 (4.32×) | 6.26 → 26.64 (4.26×) | not measured → 220.23 | 26.28 → 7.22 |
-| Qwen3.8-Flash-Next | 30.40 → 61.34 (2.02×) | 30.01 → 60.07 (2.00×) | 6.73 → 444.76 (66×) | 5.64 → 3.20 |
-
-The other models below have no baseline measured: their first runs already used the current runtime.
+The first start downloads the model and packs it; the packed copy takes about 260 GB of disk space. The [Models](#models) table lists the other bundles and, if you want to do these steps yourself, the packers and runners. Each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
 
 ## Results
 
@@ -96,21 +78,15 @@ TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), 
 | Solar-Open2-250B | 250B | MCKP 3.10 | 24.50 | 221.35 | 17.00 | 16.94 | 10.17 |
 | NVIDIA-Nemotron-3-Super-120B-A12B | 120B | BFP4_R | 17.70 | 328.51 | 14.65 | 14.57 | 11.98 |
 | NVIDIA-Nemotron-3.5-Super-VL-120B-A12B (text) | 120B | BFP4_R | 17.70 | 325.02 | 14.62 | 14.58 | 11.63 |
+| Devstral-2-123B-Instruct-2512 (dense, TP4) | 123B | BFP4 | 17.61 | 671.33 | 13.34 | 12.81 | 18.90 |
 | Qwen3-235B-A22B-Instruct-2507 | 235B | MCKP 3.25 | 24.11 | 140.80 | 10.96 | 10.65 | 15.36 |
-| Devstral-2-123B-Instruct-2512 (dense, TP4) | 123B | BFP4 | 17.61 | 288.30 | 8.92 | 8.69 | 24.75 |
 | K-EXAONE-236B-A23B | 236B | MCKP 3.25 | 23.99 | 197.73 | 7.01 | 7.05 | 24.33 |
 
 In MCKP rows each expert gets its own codec (S3_K, S2_K or BFP4_R), chosen to fit a DRAM budget; the number is the average expert bit width. The last ten rows use the generic runner with `max_seq` 8192.
 
 ### Decode options
 
-These options shorten a decode step without changing its output. We ran each model with them off, on, on and off again in one process at 125 W per chip. All four runs produced the same 128 tokens at each depth, and layer outputs and logits for a short fixed prompt matched bit for bit.
-
-| Model | Decode d0, off → on (tok/s) | Decode d4096, off → on (tok/s) | J/token d0, off → on |
-|---|---:|---:|---:|
-| NemoChonk-Nano-95B-A7B-Preview | 26.36 → 33.33 (+26.5%) | 21.57 → 28.06 (+30.1%) | 6.32 → 5.06 |
-| NemoChonk-Flash-422B-A24B-Preview | 11.78 → 14.12 (+19.9%) | 10.31 → 12.68 (+23.0%) | 14.87 → 12.50 |
-| Devstral-2-123B-Instruct-2512 | 11.74 → 13.34 (+13.6%) | 11.34 → 12.81 (+12.9%) | 20.72 → 18.90 |
+These options shorten a decode step; the output tokens stay the same. Together they make decode up to 30% faster (NemoChonk-Nano at 4,096 tokens).
 
 | Variable | What it does | On by default for |
 |---|---|---|
@@ -120,7 +96,7 @@ These options shorten a decode step without changing its output. We ran each mod
 | `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash |
 | `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |
 
-Defaults apply on four chips. Set a toggle in the table to `0` to turn it off. Packed gather requires `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`, which the NemoChonk and Devstral-2 runners both set by default. The Devstral-2 runner also defaults to `STRATA_CCL_LINKS=2` and `TENSIX_DECODE_PROGRAM=fast`. Its row in the main results table is from 2026-12-14.
+The defaults apply on four chips. Set a variable to `0` to turn its option off. Packed gather requires `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`, which the NemoChonk and Devstral-2 runners both set by default. The Devstral-2 runner also defaults to `STRATA_CCL_LINKS=2` and `TENSIX_DECODE_PROGRAM=fast`.
 
 ## Models
 
