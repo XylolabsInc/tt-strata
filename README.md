@@ -14,10 +14,56 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-Python-007ec6" alt="Language Python">
   <a href="https://huggingface.co/collections/Xylolabs/strata-quants-6b13c94c33d79537dc9e2c7d"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="#quickstart"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="#quickstart-for-humans"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-tt-strata runs large language models, most of them mixture-of-experts models above 100B parameters, on the four Blackhole p300c chips of a TT-QuietBox 2. Routed experts are packed with mixed-precision Strata codecs to fit the chips' DRAM; attention is split across the chips and each chip holds a quarter of the experts (TP4+EP4).
+tt-strata runs large language models, most of them mixture-of-experts models above 100B parameters, on the four Blackhole p300c chips of Tenstorrent's TT-QuietBox 2. Routed experts are packed with mixed-precision Strata codecs to fit the chips' DRAM; attention is split across the chips and each chip holds a quarter of the experts (TP4+EP4).
+
+## Quickstart for humans
+
+The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning tool runs on any Linux PC. It decides how many bits each expert of a mixture-of-experts model gets so that the model fits the chips' memory. These steps install it with [uv](https://docs.astral.sh/uv/) and plan a small example model (8 layers with 16 experts each) for 10.12 GiB of memory:
+
+```sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+cd tt-strata
+uv venv --python 3.12 .venv && source .venv/bin/activate
+uv pip install --torch-backend cpu -e ".[quant]"
+tt-strata-mckp --dram-budget-gib 10.12 --layers 8 --experts 16 --out plan.json
+```
+
+The report includes these lines, and `plan.json` holds the choice for every expert:
+
+```text
+  "total_gib": 10.12,
+  "budget_gib": 10.12,
+  "fits_budget": true,
+```
+
+On a QuietBox 2, the quickest way to a running model is a ready-made bundle. Install Tenstorrent's [tt-model](https://github.com/tenstorrent/tt-model-manager), then:
+
+```sh
+tt-model pull Xylolabs/Ling-3.2-air-Strata-tt-model
+tt-model serve Xylolabs/Ling-3.2-air-Strata-tt-model --port 20000
+tt-model check "Say hello in one sentence."
+```
+
+The first start downloads the model and packs it, and the packed copy takes about 260 GB of disk space. The [Models](#models) table has the other bundles, and the packers and runners if you want to do these steps yourself; each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
+
+## Quickstart for agents
+
+Start Claude Code, Codex or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/tt-strata for me.
+Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
+docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
+0edfb3191a52101818055cf9f5edd907d119324944d0c5019e6a1ee22f6debe1  plan.json
+Ask me before you use sudo, download a model or open a card.
+```
+
+[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
 
 ## Speedup over the first build
 
@@ -108,18 +154,6 @@ payload. The estimate covers resident buffers. Prefill and decode can also alloc
 On four Blackhole chips the runner rejects Flash Strata's BF16 trunk at `--max-seq 4224` and above.
 This is a guard for that profile. Other multi-chip profiles and the lossless Nano pack do not have a full
 resident DRAM estimate.
-
-## Quickstart
-
-tt-strata packs the routed experts of large MoE models into Strata codecs sized to the p300c chips' DRAM, then runs the models on a QuietBox 2: attention is split over the four chips and each chip holds a quarter of the experts.
-
-1. On the QuietBox 2 host, clone this repo and [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) side by side, `pip install -e "./tt-strata[tensix]"` (installs `ttnn` 0.83.0) and `export TENSIX_KERNELS=$PWD/tensix-kernels`. SFPI 7.96.0 goes in `ttnn`'s `runtime/` directory.
-2. Pack a model with its packer from the [Models](#models) table, or download its bundle from Hugging Face. Packers also run on any CPU host with the `quant` extra.
-3. Run it with the matching runner; each runner's `--help` lists its modes and flags.
-
-Code lives under `tt_strata/`: `format/` (the `.strata` container and codecs), `quant/` (the DRAM-budget planner `tt-strata-mckp` and builders), `kernels/` (Blackhole C++ kernels), `packers/` and `runners/` (one per model), `wave2/` (the generic packer and runner) and `verify/` (layer-by-layer checks against PyTorch FP32). Host tests and code conventions are in [DEVELOPMENT.md](DEVELOPMENT.md).
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
 
 ## Links
 

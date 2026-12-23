@@ -13,7 +13,7 @@ Set up https://github.com/XylolabsInc/tt-strata for me.
 4. Run the smoke test. It should end with:
    0edfb3191a52101818055cf9f5edd907d119324944d0c5019e6a1ee22f6debe1  plan.json
 5. Show me the real output, say whether it matches, and list what you installed and where.
-Ask me before you use sudo, install or load a driver, or open a card.
+Ask me before you use sudo, install or load a driver, download a model or open a card.
 ```
 
 Then ask for what you need, for example:
