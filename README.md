@@ -21,11 +21,11 @@ tt-strata runs large language models, most of them mixture-of-experts models abo
 
 ## Quickstart with agents
 
-```sh
-claude "Set up https://github.com/XylolabsInc/tt-strata by following its docs/agent-quickstart.md"
-```
+Give your coding agent this prompt:
 
-Codex and other coding agents take the same text.
+```text
+Set up https://github.com/XylolabsInc/tt-strata by following its docs/agent-quickstart.md
+```
 
 ## Slowstart for humans
 
