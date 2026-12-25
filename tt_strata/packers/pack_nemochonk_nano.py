@@ -365,6 +365,7 @@ def main() -> None:
     ap.add_argument("--only-dense", action="store_true")
     ap.add_argument("--skip-dense", action="store_true")
     ap.add_argument("--no-resume", action="store_true")
+    ap.add_argument("--min-free-gib", type=float, default=10.0, help="Stop before a layer when less disk space is free")
     args = ap.parse_args()
 
     src_dir = args.src_dir
@@ -411,8 +412,8 @@ def main() -> None:
     t_all = time.time()
     for idx, sub in enumerate(pending):
         free_gib = shutil.disk_usage(args.out_dir).free / (1024**3)
-        if free_gib < 200.0:
-            raise OSError(f"Disk floor guard triggered: {free_gib:.1f} GiB free < 200 GiB before L{sub:02d}")
+        if free_gib < args.min_free_gib:
+            raise OSError(f"{free_gib:.1f} GiB free before layer {sub}, --min-free-gib is {args.min_free_gib:g}")
         res = pack_nano_moe_layer_ep4(
             args.src_dir,
             wm,
