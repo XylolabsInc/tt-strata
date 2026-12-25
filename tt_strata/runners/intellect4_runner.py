@@ -25,7 +25,7 @@ import time
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths
+from . import paths as _paths, server_stop
 
 _paths.ensure_kernels_on_path()
 
@@ -1007,7 +1007,7 @@ class Intellect4StrataHost:
         pos = len(prompt_ids)
         t_dec0 = time.perf_counter()
         for _ in range(max_new_tokens - 1):
-            if nxt in eos:
+            if nxt in eos or server_stop.requested():
                 break
             nxt = self.decode_step(nxt, pos)
             gen.append(nxt)
@@ -1053,6 +1053,7 @@ def main() -> None:
     store = Intellect4Store(args.store, dense_dir=args.dense_dir)
     tok = AutoTokenizer.from_pretrained(str(args.store))
     eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
+    server_stop.exit_on_sigterm()
     dev = tp4.open_mesh(chips=args.chips, trace_region_size=0)
     try:
         host = Intellect4StrataHost(store, dev, chips=args.chips, max_seq=args.max_seq, max_layers=args.max_layers)
@@ -1115,7 +1116,7 @@ def main() -> None:
 
             srv = HTTPServer((args.host, args.port), _Handler)
             print(f"[intellect4-strata] Listening on http://{args.host}:{args.port} ({args.model_id})", flush=True)
-            srv.serve_forever()
+            server_stop.serve(srv, _lock)
         else:
             pp_ids = ([1] + list(range(100, 611)))[:512]
             t_w0 = time.perf_counter()

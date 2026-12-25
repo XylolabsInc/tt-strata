@@ -28,7 +28,7 @@ import time
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths
+from . import paths as _paths, server_stop
 from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
@@ -704,6 +704,7 @@ def main():
     from . import bh_tp4_ops as tp4
 
     t_load0 = time.perf_counter()
+    server_stop.exit_on_sigterm()
     dev = tp4.open_mesh(chips=4, trace_region_size=(96 * 1024 * 1024 if args.trace else 0), fabric=args.fabric)
     host = None
     try:
@@ -744,7 +745,7 @@ def main():
             gen = [nxt]
             ms = []
             for s in range(max_new - 1):
-                if nxt in eos_ids:
+                if nxt in eos_ids or server_stop.requested():
                     break
                 ts = time.perf_counter()
                 nxt = host.decode(nxt, len(prompt_ids) + s)
@@ -800,7 +801,7 @@ def main():
 
             srv = ThreadingHTTPServer((args.host, args.port), Handler)
             print(f"[ling32_flash_strata] Serving {model_name} on http://{args.host}:{args.port}", flush=True)
-            srv.serve_forever()
+            server_stop.serve(srv, srv_lock)
             return
 
         prompt_ids = _chat_ids(args.prompt)

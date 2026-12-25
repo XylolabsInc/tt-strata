@@ -34,7 +34,7 @@ import torch
 from safetensors import safe_open
 
 from ..format.tensix_format import check_s15_5trit_layout
-from . import paths as _paths
+from . import paths as _paths, server_stop
 
 _paths.ensure_kernels_on_path()
 
@@ -1465,7 +1465,7 @@ class DeepSeekV41StrataHost:
         t_dec0 = time.perf_counter()
         pos = len(prompt_ids)
         while len(out) < max_new:
-            if nxt in stops:
+            if nxt in stops or server_stop.requested():
                 break
             nxt = self._decode_step(nxt, pos)
             out.append(nxt)
@@ -1594,7 +1594,7 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
 
     srv = ThreadingHTTPServer((host, port), Handler)
     print(f"[dsv41_strata] Serving {model_name} on http://{host}:{port}", flush=True)
-    srv.serve_forever()
+    server_stop.serve(srv, lock)
 
 
 def main() -> None:
@@ -1626,6 +1626,7 @@ def main() -> None:
     stop_ids = {int(tok.eos_token_id)} if tok.eos_token_id is not None else set()
     engram_prov = HostMmapEngramProvider(store.cfg, tok, args.engram_dir, max_seq=args.max_seq) if args.engram_dir else None
 
+    server_stop.exit_on_sigterm()
     dev, is_mesh = _open_mesh(args.chips)
     try:
         runner = DeepSeekV41StrataHost(

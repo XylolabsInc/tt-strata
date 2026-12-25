@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""Stop a runner's server so that the runner still closes its chips.
+
+`tt-model stop` sends SIGTERM. Python's default action ends the process at once, without the `finally` block that
+releases the traces and closes the mesh.
+"""
+
+import signal
+import threading
+
+_stopping = threading.Event()
+
+
+def exit_on_sigterm() -> None:
+    """Turn SIGTERM into SystemExit in the main thread. Call it before opening the device."""
+    def stop(_signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one must not interrupt the closing
+        _stopping.set()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+
+
+def requested() -> bool:
+    """True once the server stops. Token loops check it between two steps."""
+    return _stopping.is_set()
+
+
+def serve(server, lock) -> None:
+    """Serve until SIGTERM or Ctrl-C, then wait until no request uses the device."""
+    try:
+        server.serve_forever()
+    except BaseException:
+        _stopping.set()
+        lock.acquire()  # held by the request that is running; never released, so no other one starts
+        raise

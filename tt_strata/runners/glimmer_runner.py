@@ -28,7 +28,7 @@ import time
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths
+from . import paths as _paths, server_stop
 
 _paths.ensure_kernels_on_path()
 
@@ -718,7 +718,7 @@ class GlimmerStrataHost:
         pos = len(prompt_ids)
         t_dec0 = time.perf_counter()
         for _ in range(max_new_tokens - 1):
-            if nxt in eos:
+            if nxt in eos or server_stop.requested():
                 break
             nxt, _ = self.decode_step(nxt, pos)
             gen.append(nxt)
@@ -783,7 +783,7 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
 
     srv = ThreadingHTTPServer((bind_host, port), Handler)
     print(f"[glimmer_strata] Listening on http://{bind_host}:{port} ({model_name})", flush=True)
-    srv.serve_forever()
+    server_stop.serve(srv, lock)
 
 
 def main() -> None:
@@ -820,6 +820,7 @@ def main() -> None:
     tok_src = args.upstream_dir if (args.upstream_dir and (args.upstream_dir / "tokenizer.json").is_file()) else args.store
     tok = AutoTokenizer.from_pretrained(str(tok_src))
     eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
+    server_stop.exit_on_sigterm()
     dev = tp4.open_mesh(chips=args.chips, trace_region_size=0)
     try:
         host = GlimmerStrataHost(

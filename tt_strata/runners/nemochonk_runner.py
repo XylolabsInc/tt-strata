@@ -34,7 +34,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from . import paths as _paths
+from . import paths as _paths, server_stop
 from .decode_options import enable_measured
 from .nemochonk_memory import (
     ContextLimitError,
@@ -852,7 +852,7 @@ class NemoChonkHost:
         t_dec0 = time.perf_counter()
         step_times: list[float] = []
         for _ in range(max_new_tokens - 1):
-            if nxt in stops or pos >= self.max_seq - 1:
+            if nxt in stops or pos >= self.max_seq - 1 or server_stop.requested():
                 break
             ts = time.perf_counter()
             nxt, _ = self.step(nxt, pos)
@@ -1073,7 +1073,7 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
 
     srv = ThreadingHTTPServer((bind_host, port), Handler)
     print(f"[NemoChonk Server] listening on http://{bind_host}:{port} (model={model_name})", flush=True)
-    srv.serve_forever()
+    server_stop.serve(srv, lock)
 
 
 def _read_bar_header(file, path: Path) -> tuple[int, int, int]:
@@ -1255,6 +1255,7 @@ def main() -> None:
     bfp8_gdp = {int(x) for x in args.bfp8_gdp_blocks.split(",") if x.strip()}
     bfp8_sh = {int(x) for x in args.bfp8_shared_blocks.split(",") if x.strip()}
 
+    server_stop.exit_on_sigterm()
     dev = tp4.open_mesh(chips=args.chips, trace_region_size=(96 << 20 if not args.no_trace else 0))
     host = None
     try:
