@@ -62,7 +62,7 @@ tt-model check "Say hello in one sentence."
 
 ## Results
 
-TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the first six rows prefill a short prompt and move the position forward; the last ten prefill all 4,096 tokens. Energy comes from the chips' `hwmon` power sensors, summed over all four and read at 4 Hz (10 Hz for the last ten rows), at the stock 125 W per-chip limit.
+TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the first six rows prefill a short prompt and move the position forward; the last ten prefill all 4,096 tokens. Energy comes from the chips' `hwmon` power sensors, summed over all four and read at 4 Hz (10 Hz for the last ten rows), at the stock 125 W per-chip limit. The two NemoChonk rows and Devstral-2 ran with the [decode options](#decode-options) below, which are on `main` but not in v0.1.1. The NemoChonk bundles on Hugging Face install older revisions without them and decode at 26.12 (Nano) and 11.74 tok/s (Flash).
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|
