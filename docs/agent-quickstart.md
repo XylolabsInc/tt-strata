@@ -67,7 +67,7 @@ Host tests (the `*_device.py` files skip unless `TENSIX_RUN_SILICON=1`):
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 pytest -q
-# 200 passed, 35 skipped, 8 subtests passed
+# 218 passed, 45 skipped, 8 subtests passed
 ```
 
 Needs the device: the QuietBox 2 host, with SFPI 7.96.0 in `ttnn`'s `runtime/` directory. Install the `tensix` extra, point `TENSIX_KERNELS` at a [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) checkout, then pack NemoChonk-Nano-95B (Mistral 5) from the upstream weights and benchmark it on the four chips:
@@ -83,7 +83,7 @@ python -m tt_strata.runners.nemochonk_runner --store /data/nemochonk-nano \
 TENSIX_RUN_SILICON=1 pytest -s tests/test_group_router_device.py
 ```
 
-`--mode serve` starts an OpenAI-compatible server instead of the benchmark.
+`--mode serve` starts an OpenAI-compatible server instead of the benchmark. It first runs every prompt length once. On an empty kernel cache that takes many minutes and prints progress; later starts reuse the kernels.
 
 Common failures:
 
