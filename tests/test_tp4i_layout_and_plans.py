@@ -341,7 +341,7 @@ def test_bank_blob_lengths_match_tensix_format_packers(k_tiles: int, bnc: int, c
     assert (hb.numel() if hb is not None else 0) == exp_h
 
 
-@pytest.mark.parametrize("w0", [4096, 16384, 65536, 193536, 33088])
+@pytest.mark.parametrize("w0", [4096, 16384, 65536, 193536, 33088, 246976, 127680])
 def test_small_page_sharded_layout_preserves_every_bank_byte(w0: int):
     chips, banks, r0_small = 4, 8, 16
     rng = np.random.default_rng(w0)

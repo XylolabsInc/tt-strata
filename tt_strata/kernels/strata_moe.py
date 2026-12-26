@@ -1430,8 +1430,11 @@ def pack_layer_from_bfp4_store(
                         if w0 % (cand * 64) == 0 and (w0 // cand) <= 32768:
                             sub = cand
                             break
-                if sub == 1:
-                    return torch.from_numpy(arr_np), r0, w0
+                if sub == 1:  # this width doesn't divide: cut the bank's bytes into 16 KiB pages instead
+                    from tt_strata.kernels.strata_moe_tp4i import small_page_sharded_layout
+
+                    re, r2, w2 = small_page_sharded_layout(arr_np, r0, w0, banks)
+                    return torch.from_numpy(re), r2, w2
                 w2 = w0 // sub
                 r2 = r0 * sub
                 re = np.ascontiguousarray(
@@ -1888,8 +1891,11 @@ def pack_layer_from_mixed_store(
                     if w0 % (cand * 64) == 0 and (w0 // cand) <= 32768:
                         sub = cand
                         break
-                if sub == 1:
-                    return torch.from_numpy(arr_np), r0, w0
+                if sub == 1:  # this width doesn't divide: cut the bank's bytes into 16 KiB pages instead
+                    from tt_strata.kernels.strata_moe_tp4i import small_page_sharded_layout
+
+                    re, r2, w2 = small_page_sharded_layout(arr_np, r0, w0, banks)
+                    return torch.from_numpy(re), r2, w2
                 w2 = w0 // sub
                 r2 = r0 * sub
                 re = np.ascontiguousarray(
