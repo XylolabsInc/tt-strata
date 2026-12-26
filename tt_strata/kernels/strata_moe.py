@@ -1857,8 +1857,9 @@ def pack_layer_from_mixed_store(
     pref = str(mckp_prefix)
     bin_path = Path(pref if pref.endswith(".bin") else f"{pref}.bin")
     meta_path = Path(pref[:-4] + ".json" if pref.endswith(".bin") else f"{pref}.json")
-    manifest = _json.loads(meta_path.read_text())
-    assert int(manifest["H"]) == H and int(manifest["I"]) == I and int(manifest["E"]) == E
+    manifest = _json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+    if manifest:
+        assert int(manifest["H"]) == H and int(manifest["I"]) == I and int(manifest["E"]) == E
     mode = act_mode or str(manifest.get("act_mode", "swiglu"))
     assert mode in ("swiglu", "clamped_relu2"), f"Unsupported act_mode={mode!r}"
     it = I // TILE
@@ -1868,8 +1869,22 @@ def pack_layer_from_mixed_store(
     banks = _dram_banks(device, max_banks)
     bank_cols = _dn_bank_cols(H, banks)
     dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
-    if use_ep_sidecar and chips in (1, 2, 4) and bh_ep_json.exists() and bh_ep_bin.exists():
-        epm = _json.loads(bh_ep_json.read_text())
+    epm = None
+    if use_ep_sidecar and chips in (1, 2, 4) and bh_ep_json.is_file() and bh_ep_bin.is_file():
+        from tt_strata.kernels.strata_moe_tp4i import check_sidecar_size
+        from tt_strata.packers.prepack_glm53_bh_ep4 import sidecar_matches_mckp
+
+        try:
+            meta = _json.loads(bh_ep_json.read_text())
+            if not sidecar_matches_mckp(meta_path.with_suffix(""), meta):
+                raise ValueError("packed image is from different or unverified MCKP codes")
+            check_sidecar_size(bh_ep_bin, meta)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            if not bin_path.is_file():
+                raise ValueError(f"{bh_ep_json}: {exc}") from exc
+        else:
+            epm = meta
+    if epm is not None:
         stored_cpb = int(epm.get("dn_cpb", dn_cpb))
         if (
             int(epm["banks"]) == banks
@@ -1974,7 +1989,11 @@ def pack_layer_from_mixed_store(
     gu_r = 256
     dn_r = 256
 
+    if not manifest:
+        raise FileNotFoundError(f"{meta_path}: required when no matching EP{chips} image is available")
     raw_bytes = bin_path.read_bytes()
+    if "bytes" in manifest and len(raw_bytes) != int(manifest["bytes"]):
+        raise ValueError(f"{bin_path}: binary size differs from manifest")
     recs_by_e = {int(r["e"]): r for r in manifest["records"]}
 
     def _unbitpack(buf: memoryview, n_elems: int, codec: int) -> torch.Tensor:

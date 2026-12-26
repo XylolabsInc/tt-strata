@@ -35,6 +35,17 @@ def sidecar_matches_mckp(prefix, sidecar) -> bool:
     return want is None or sidecar.get("mckp_sha256") == want
 
 
+def _resumable_sidecar(prefix, json_path, bin_path):
+    from tt_strata.kernels.strata_moe_tp4i import check_sidecar_size
+
+    try:
+        meta = json.loads(json_path.read_text())
+        check_sidecar_size(bin_path, meta)
+        return meta if sidecar_matches_mckp(prefix, meta) else None
+    except (KeyError, OSError, TypeError, ValueError):
+        return None
+
+
 def _align64(n: int) -> int:
     return (n + 63) & ~63
 
@@ -106,7 +117,7 @@ def prepack_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool = True
     stem = str(mckp_json)[:-5]
     out_json = Path(f"{stem}.bh_ep4.json")
     out_bin = Path(f"{stem}.bh_ep4.bin")
-    if resume and out_json.exists() and out_bin.exists() and sidecar_matches_mckp(stem, json.loads(out_json.read_text())):
+    if resume and _resumable_sidecar(stem, out_json, out_bin) is not None:
         return False
 
     t0 = time.perf_counter()
@@ -336,14 +347,14 @@ def prepack_tp4i_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool =
     meta = json.loads(mckp_json.read_text())
     dn_cpb = int(os.environ.get("STRATA_DN_CPB", "10"))
     out_json, out_bin = Path(f"{prefix}.bh_tp4i.json"), Path(f"{prefix}.bh_tp4i.bin")
-    if resume and out_json.is_file() and out_bin.is_file():
-        existing = json.loads(out_json.read_text())
+    existing = _resumable_sidecar(prefix, out_json, out_bin) if resume else None
+    if existing is not None:
         codecs = [r["codec"] for r in sorted(meta["records"], key=lambda r: r["e"])]
         if (existing["H"], existing["I_full"], existing["E"], existing["codecs"]) != (
             meta["H"], meta["I"], meta["E"], codecs,
         ):
             raise ValueError(f"{out_json}: TP4_I image uses another shape or codec plan. Use --no-resume to rebuild.")
-        if existing.get("dn_cpb") == dn_cpb and sidecar_matches_mckp(prefix, existing):
+        if existing.get("dn_cpb") == dn_cpb:
             return False
 
     t0 = time.perf_counter()

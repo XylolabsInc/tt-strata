@@ -13,7 +13,9 @@ TILE = 32
 PROMPT_LENGTHS = (32, 128, 512)
 
 
-def prompt_pieces(length: int, max_seq: int, lengths: tuple[int, ...] | None = None) -> list[tuple[int, int, int]]:
+def prompt_pieces(
+    length: int, max_seq: int, lengths: tuple[int, ...] | None = None, *, trim_to_limit: bool = True,
+) -> list[tuple[int, int, int]]:
     """Split a prompt into (first position, tokens, padded rows). `lengths` are the padded rows a runner uses."""
     lengths = lengths or PROMPT_LENGTHS
     if not 0 < length <= max_seq:
@@ -22,7 +24,9 @@ def prompt_pieces(length: int, max_seq: int, lengths: tuple[int, ...] | None = N
     for start in range(0, length, longest):
         tokens = min(longest, length - start)
         rows = next(rows for rows in lengths if rows >= tokens)
-        pieces.append((start, tokens, min(rows, (max_seq + TILE - 1) // TILE * TILE - start)))
+        if trim_to_limit:
+            rows = min(rows, (max_seq + TILE - 1) // TILE * TILE - start)
+        pieces.append((start, tokens, rows))
     return pieces
 
 

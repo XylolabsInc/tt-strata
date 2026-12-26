@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+import hashlib
 import json
 import sys
 from types import SimpleNamespace
@@ -71,9 +72,43 @@ def test_three_sources_have_identical_mixed_codes(tmp_path):
     sidecar_bin.unlink()
     assert prepack.prepack_tp4i_one_layer(manifest, workers=2)
     assert prepack.prepack_one_layer(manifest, workers=2)
+    ep_bin = prefix.with_suffix(".mckp.bh_ep4.bin")
+    ep_meta = prefix.with_suffix(".mckp.bh_ep4.json")
+    tp_meta = prefix.with_suffix(".mckp.bh_tp4i.json")
+    old_manifest = json.loads(manifest.read_text())
+    old_tp4i = json.loads(tp_meta.read_text())
+    old_ep4 = json.loads(ep_meta.read_text())
+    assert old_tp4i["mckp_sha256"] == old_ep4["mckp_sha256"] == old_manifest["codes_sha256"]
+    assert glm._tp4i_source(prefix, shape) == "bh_tp4i"
+
+    # A new code pack, even with the same codec plan, invalidates both images.
+    codes_path = prefix.with_suffix(".mckp.bin")
+    with codes_path.open("r+b") as f:
+        first_byte = f.read(1)
+        f.seek(0)
+        f.write(bytes([first_byte[0] ^ 1]))
+        f.seek(0)
+        checksum = hashlib.file_digest(f, "sha256").hexdigest()
+    manifest.write_text(json.dumps({**old_manifest, "codes_sha256": checksum}))
+    assert glm._tp4i_source(prefix, shape) == "mckp"
+    current = store.pack_tp4i(0, shape)
+    assert not np.array_equal(current["gu"], sidecar["gu"])
+    with codes_path.open("r+b") as f:
+        f.write(first_byte)
+    manifest.write_text(json.dumps(old_manifest))
+    for path, fallback in ((sidecar_bin, "bh_ep4"), (ep_bin, "mckp")):
+        with path.open("r+b") as f:
+            f.truncate(path.stat().st_size - 1)
+        assert glm._tp4i_source(prefix, shape) == fallback
+    assert prepack.prepack_one_layer(manifest, workers=2)
+    assert prepack.prepack_tp4i_one_layer(manifest, workers=2)
+
+    # A legacy pair still works, including with the code manifest absent.
     sidecar_bin.unlink()
     prefix.with_suffix(".mckp.bin").unlink()
     manifest.unlink()
+    old_ep4.pop("mckp_sha256")
+    ep_meta.write_text(json.dumps(old_ep4))
     transcoded = store.pack_tp4i(0, shape)
     for key in ("gu", "gu_meta", "dn", "dn_meta"):
         np.testing.assert_array_equal(transcoded[key], reference[key])

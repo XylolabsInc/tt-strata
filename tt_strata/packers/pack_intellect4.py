@@ -10,14 +10,14 @@ shared-KV single-KV-head attention (`sliding`/`CSA`/`HCA`).
 
 **100% compatible with stock `tt-strata` `strata_moe` (`H=4096, I=2048`, ZERO C++ kernel changes!)**:
   - Streams upstream ModelOpt MXFP8 shards (or reads `--local-dir`), dequantizes block-32 UE8M0 FP8 -> FP32,
-  - Applies FWHT-128 + Strata `S3_K`/`S2_K` MCKP (`--s3-frac 0.75` -> `2.94 bpw`, `23.7 GiB/chip` experts + `~2.1 GiB/chip`
-    TP4 dense + `~1.3 GiB/chip` 64K FP8 KV = `~27.1 GiB/chip` 100% on-chip across QuietBox 2 4x Blackhole `P300x2`!),
-  - Writes exact `experts/layer_{00..42}.mckp.{bin,json}` directly loadable by `strata_moe.pack_layer_from_mixed_store()`!
+  - Applies FWHT-128 and mixed Strata `S3_K`/`S2_K` quantization,
+  - Writes layout-independent `experts/layer_{00..42}.mckp.{bin,json}` for EP4 and TP4_I.
 """
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import shutil
 import sys
@@ -193,16 +193,29 @@ def pack_store(src_dir: Path, out_dir: Path, *, s3_frac: float = 0.70, workers: 
 
             cur = 0
             records = []
-            with open(bin_p, "wb") as fb:
+            digest = hashlib.sha256()
+            tmp_bin = bin_p.with_suffix(".bin.part")
+            with tmp_bin.open("wb") as fb:
                 for e, c_id, (qgu, sgu, qdn, sdn) in pool.map(_job, range(E_MOE)):
                     rec = {"e": e, "codec": c_id, "off": cur, "lens": [len(qgu), len(sgu), len(qdn), len(sdn)]}
-                    fb.write(qgu); fb.write(sgu); fb.write(qdn); fb.write(sdn)
+                    for data in (qgu, sgu, qdn, sdn):
+                        fb.write(data)
+                        digest.update(data)
                     cur += sum(rec["lens"])
                     records.append(rec)
-            meta_p.write_text(json.dumps({
+            tmp_meta = meta_p.with_suffix(".json.part")
+            tmp_meta.write_text(json.dumps({
                 "layer": lid, "H": H, "I": I_MOE, "E": E_MOE,
                 "s3_count": len(s3_set), "bytes": cur, "records": records,
+                "codes_sha256": digest.hexdigest(),
             }))
+            prefix = meta_p.with_suffix("")
+            for layout in ("bh_ep1", "bh_ep2", "bh_ep4", "bh_tp4i"):
+                for ext in ("json", "bin"):
+                    Path(f"{prefix}.{layout}.{ext}").unlink(missing_ok=True)
+            meta_p.unlink(missing_ok=True)
+            tmp_bin.replace(bin_p)
+            tmp_meta.replace(meta_p)
             total_exp_bytes += cur
             total_s3 += len(s3_set)
             del experts_raw

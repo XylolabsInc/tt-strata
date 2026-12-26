@@ -7,7 +7,7 @@
 ZERO host compute: embedding, 4-stream Sinkhorn-20 mHC (`BlackholeSinkhornMHC`), shared-KV single-KV-head
 attention (16Q/chip TP4, `D=512`, trailing-64 interleaved RoPE via `J_64` + inverse output RoPE, exact
 `attn_sink` softmax, sliding_window=128 + CSA/HCA compressor, 8-group `wo_a` + `wo_b`), `L0..2` hash router
-& `L3..42` `sqrtsoftplus` top-6 router, stock `strata_moe` EP4 (`MCKP_2.95`, 64 experts/chip, `swiglu_limit=10.0`,
+& `L3..42` `sqrtsoftplus` top-6 router, stock `strata_moe` EP4 or TP4_I (`MCKP_2.95`, `swiglu_limit=10.0`,
 ZERO C++ kernel changes!), TP4 Megatron `BlackholeSwiGLUClamped` shared expert, HyperHead collapse, final
 RMSNorm, and TP4 `lm_head_fast_top1` argmax ALL run on Blackhole silicon (~26.6 GiB/chip resident).
 """
@@ -29,6 +29,7 @@ from .compressed_decode import (
     CompressedDecode, CompressedTail, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
 )
+from .expert_sharding import mckp_tp4i_shape, pack_tp4i, resolve_expert_sharding, tp4i_source
 from .prompt_pieces import PROMPT_LENGTHS, groups_capacity, groups_mask, groups_starts, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
@@ -285,7 +286,8 @@ class BlackholeDeepseekV4Attention:
             )
 
         # O(1) Paged LatentCache in TILE_LAYOUT (+1 spare page so slice never aliases pages!)
-        self.n_kv_pages = window_pages(max_seq, self.window, trace_decode)
+        prefill_limit = int(self.cos_tile.shape[-2])
+        self.n_kv_pages = window_pages(prefill_limit, self.window, trace_decode)
         self.kv_table = _to_dev_rep(
             dev, torch.arange(self.n_kv_pages, dtype=torch.int32)[None], chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
         )
@@ -308,7 +310,9 @@ class BlackholeDeepseekV4Attention:
             self.comp_ape_dev = _to_dev_rep(dev, ape_t.reshape(1, 1, self.comp_rate, -1).contiguous(), chips)
             self.comp_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.compressor.norm.weight"), offset=0.0)
             self.max_comp = max(TILE, ((max_seq // self.comp_rate) + TILE - 1) // TILE * TILE)
-            self.n_comp_pages = self.max_comp // TILE + 1
+            # The last prompt piece can write padded groups beyond the decode limit.
+            cache_groups = max(self.max_comp, prefill_limit // self.comp_rate)
+            self.n_comp_pages = (cache_groups + TILE - 1) // TILE + 1
             self.comp_table = _to_dev_rep(
                 dev, torch.arange(self.n_comp_pages, dtype=torch.int32)[None], chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
@@ -711,9 +715,9 @@ class BlackholeDeepseekV4Attention:
 
 
 class BlackholeDeepseekV4MoE:
-    """100% on-NPU DeepseekV4MoE: on-NPU router + stock `strata_moe` EP4 + TP4 `BlackholeSwiGLUClamped`."""
+    """On-NPU routing, EP or TP4_I routed experts, and a TP shared expert."""
 
-    def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, h128):
+    def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, h128, *, expert_sharding: str = "ep"):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
         from .bh_kda_mla import BlackholeSwiGLUClamped
@@ -727,6 +731,7 @@ class BlackholeDeepseekV4MoE:
         self.I = int(c["moe_intermediate_size"])
         self.E = int(c["n_routed_experts"])
         self.k = int(c["num_experts_per_tok"])
+        self.tp4i = expert_sharding == "tp4_i"
         self.scale = float(c["routed_scaling_factor"])
         self.limit = float(c.get("swiglu_limit", 10.0))
         self.is_hash = lid < int(c.get("num_hash_layers", 3))
@@ -757,16 +762,17 @@ class BlackholeDeepseekV4MoE:
             swiglu_limit=self.limit,
             chips=chips,
         )
-        self.P = sm.pack_layer_from_mixed_store(
-            dev,
-            store.expert_prefix(lid),
-            H=self.H,
-            I=self.I,
-            E=self.E,
-            chips=chips,
-            act_mode="swiglu",
-            alloc_inv_sxd=False,
-        )
+        prefix = store.expert_prefix(lid)
+        if self.tp4i:
+            from tt_strata.kernels.strata_moe_tp4i import upload_packed_layer
+
+            shape = mckp_tp4i_shape(c)
+            self.P = upload_packed_layer(dev, pack_tp4i(prefix, shape), dn_cpb_override=shape["dn_cpb"])
+        else:
+            self.P = sm.pack_layer_from_mixed_store(
+                dev, prefix, H=self.H, I=self.I, E=self.E, chips=chips,
+                act_mode="swiglu", alloc_inv_sxd=False,
+            )
 
     def _route_npu(self, x_dev, real_n: int, tok_ids_dev):
         """100% on-NPU `sqrtsoftplus` + `tid2eid` / `noaux_tc` top-6 router -> `(ids_rm [1,1,real_n,32] u16, w_rm bf16)`."""
@@ -831,6 +837,7 @@ class BlackholeDeepseekV4MoE:
         ids_d, w_d = self._route_npu(x_row, 1, tok_ids_dev)
         yr_loc = sm.moe_layer_ep(
             x_row, self.P, ids_d, w_d, self.k, self.h128,
+            gu_exp_cpb=self.k if self.tp4i else 10,
             swiglu_limit=self.limit, act_mode="swiglu", reduce=False, memory_config=ttnn.L1_MEMORY_CONFIG,
         )
         ttnn.deallocate(ids_d); ttnn.deallocate(w_d)
@@ -849,7 +856,7 @@ class BlackholeDeepseekV4MoE:
         ids_rm, w_rm = self._route_npu(x_tile, t_pad, tok_ids_dev)
         yr_loc = smp.moe_prefill_mckp_ep(
             x_tile, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.h128,
-            gu_exp_cpb=3, swiglu_limit=self.limit, act_mode="swiglu", reduce=False,
+            gu_exp_cpb=8 if self.tp4i else 3, swiglu_limit=self.limit, act_mode="swiglu", reduce=False,
         )
         ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
         ys_loc = self.shared_mlp.forward_partial(x_tile, rows=t_pad)
@@ -858,12 +865,24 @@ class BlackholeDeepseekV4MoE:
         return ops.rows(y, t_pad)
 
 
+def validate_expert_sharding(store: Intellect4Store, chips: int, sharding: str, n_layers: int) -> None:
+    if sharding == "ep":
+        return
+    if sharding != "tp4_i":
+        raise ValueError(f"Unknown --expert-sharding {sharding!r}. Use ep or tp4_i.")
+    if chips != 4:
+        raise ValueError("--expert-sharding tp4_i requires --chips 4")
+    shape = mckp_tp4i_shape(store.cfg)
+    for lid in range(n_layers):
+        tp4i_source(store.expert_prefix(lid), shape)
+
+
 class Intellect4StrataHost:
     TRACE_NAME = "intellect4_strata"
 
     def __init__(
         self, store: Intellect4Store, dev, *, chips: int = 4, max_seq: int = 4096, attn_fmt: str = "bfp8",
-        max_layers: int | None = None, use_trace: bool = False,
+        max_layers: int | None = None, use_trace: bool = False, expert_sharding: str | None = None,
     ):
         import ttnn
         from tensix_runner import ops
@@ -883,6 +902,8 @@ class Intellect4StrataHost:
         self.eps = float(self.cfg["rms_norm_eps"])
         self.vocab = int(self.cfg["vocab_size"])
         self.n_layers = min(int(self.cfg["num_hidden_layers"]), max_layers) if max_layers else int(self.cfg["num_hidden_layers"])
+        self.expert_sharding = resolve_expert_sharding(expert_sharding)
+        validate_expert_sharding(store, chips, self.expert_sharding, self.n_layers)
 
         t0 = time.perf_counter()
         self.embed_w = ttnn.as_tensor(
@@ -911,7 +932,8 @@ class Intellect4StrataHost:
         hh_mask[0, 0, 0, : self.hc_mult] = 1.0
         self.hc_head_mask = _to_dev_rep(dev, hh_mask, chips)
 
-        rope_dev = _build_dsv4_rope_dev(dev, chips, self.cfg, max_seq)
+        start, _, rows = prompt_pieces(max_seq, max_seq, trim_to_limit=False)[-1]
+        rope_dev = _build_dsv4_rope_dev(dev, chips, self.cfg, start + rows)
         j64 = _make_j64_dev(dev, chips, int(self.cfg["qk_rope_head_dim"]))
         self.h128 = sm.fwht128_matrix(dev)
 
@@ -940,7 +962,7 @@ class Intellect4StrataHost:
                     dev, chips, store, l, max_seq=max_seq, rope_dev=rope_dev, j64=j64,
                     attn_fmt=attn_fmt, trace_decode=use_trace,
                 ),
-                "moe": BlackholeDeepseekV4MoE(dev, chips, store, l, self.h128),
+                "moe": BlackholeDeepseekV4MoE(dev, chips, store, l, self.h128, expert_sharding=self.expert_sharding),
             })
             if (l + 1) % 8 == 0 or l == self.n_layers - 1:
                 print(f"[intellect4_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
@@ -1067,7 +1089,7 @@ class Intellect4StrataHost:
 
         self._decode_trace.begin_prompt()
         self.reset_states()
-        *earlier, (start, real_n, t_pad) = prompt_pieces(len(ids), self.max_seq)
+        *earlier, (start, real_n, t_pad) = prompt_pieces(len(ids), self.max_seq, trim_to_limit=False)
         for first, count, rows in earlier:
             for s in self._prefill_piece(ids[first:first + count], first, rows):
                 ttnn.deallocate(s)
@@ -1174,6 +1196,8 @@ def main() -> None:
     ap.add_argument("--store", type=Path, required=True)
     ap.add_argument("--dense-dir", type=Path, default=None)
     ap.add_argument("--chips", type=int, default=4)
+    ap.add_argument("--expert-sharding", choices=("ep", "tp4_i"),
+                    help="Routed expert layout (default: STRATA_MOE_SHARDING or ep)")
     ap.add_argument("--max-seq", type=int, default=4096)
     ap.add_argument("--max-layers", type=int, default=None)
     ap.add_argument("--no-trace", action="store_true")
@@ -1185,6 +1209,11 @@ def main() -> None:
     ap.add_argument("--max-new-tokens", type=int, default=128)
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
+    args.expert_sharding = resolve_expert_sharding(args.expert_sharding)
+    if args.expert_sharding not in ("ep", "tp4_i"):
+        ap.error(f"Unknown --expert-sharding {args.expert_sharding!r}. Use ep or tp4_i.")
+    if args.expert_sharding == "tp4_i" and args.chips != 4:
+        ap.error("--expert-sharding tp4_i requires --chips 4")
 
     os.environ.setdefault("STRATA_FAST_LINEAR", "1")
     os.environ.setdefault("STRATA_FAST_RMSNORM", "1")
@@ -1197,6 +1226,12 @@ def main() -> None:
     from .ling32_runner import PowerSampler, dram_usage_summary
 
     store = Intellect4Store(args.store, dense_dir=args.dense_dir)
+    if args.expert_sharding == "tp4_i":
+        n_layers = int(store.cfg["num_hidden_layers"])
+        try:
+            validate_expert_sharding(store, args.chips, args.expert_sharding, min(n_layers, args.max_layers or n_layers))
+        except ValueError as exc:
+            ap.error(str(exc))
     tok = AutoTokenizer.from_pretrained(str(args.store))
     eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
     server_stop.exit_on_sigterm()
@@ -1204,6 +1239,7 @@ def main() -> None:
     def load(dev, trace):
         return Intellect4StrataHost(
             store, dev, chips=args.chips, max_seq=args.max_seq, max_layers=args.max_layers, use_trace=trace,
+            expert_sharding=args.expert_sharding,
         )
 
     def open_device(region):
@@ -1283,7 +1319,7 @@ def main() -> None:
             pwr = PowerSampler(4.0)
             pwr.start()
             t0 = time.perf_counter()
-            _, st_bench = host.generate(pp_ids, max_new_tokens=128, eos_ids=set())
+            bench_ids, st_bench = host.generate(pp_ids, max_new_tokens=128, eos_ids=set())
             t1 = time.perf_counter()
             p_res = pwr.stop_and_summarize(t0, t1, st_bench["gen_tokens"])
             print(f"[intellect4_strata] Bench pp512+tg128 done: {st_bench} | {p_res}", flush=True)
@@ -1302,8 +1338,10 @@ def main() -> None:
                 "model": "PrimeIntellect/INTELLECT-4",
                 "revision": "05bf9276cb6d",
                 "codec": "MCKP_2.95",
+                "expert_sharding": args.expert_sharding,
                 "chips": args.chips,
                 "bench_pp512_tg128": st_bench,
+                "bench_token_ids": bench_ids,
                 "power": p_res,
                 "dram": dram_usage_summary(host.dev),
                 "ans7": f"{passed}/{len(ANS7)}",

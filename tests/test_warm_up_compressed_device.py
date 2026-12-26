@@ -32,7 +32,7 @@ class Store(TinyStore):
 class Matrix:
     """Stands in for the experts, whose packed file a test cannot make up."""
 
-    def __init__(self, dev, chips, store, lid, h128):
+    def __init__(self, dev, chips, store, lid, h128, *, expert_sharding="ep"):
         import ttnn
 
         weight = torch.randn(1, 1, H, H, generator=torch.Generator().manual_seed(lid)) / H ** 0.5
