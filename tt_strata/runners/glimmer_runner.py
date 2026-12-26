@@ -1012,27 +1012,22 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(str(tok_src))
     eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
     server_stop.exit_on_sigterm()
-    if not args.no_trace:
-        try:
-            _run(args, store, tok, eos, trace=True)
-            return
-        except _DecodeTraceError:
-            if server_stop.requested():
-                raise
+    if not args.no_trace and _run(args, store, tok, eos, trace=True):
+        return
     _run(args, store, tok, eos, trace=False)
 
 
-def _run(args, store, tok, eos, *, trace: bool) -> None:
+def _run(args, store, tok, eos, *, trace: bool) -> bool:
     import ttnn
     from . import bh_tp4_ops as tp4
     from .ling32_runner import PowerSampler, dram_usage_summary
 
-    dev = tp4.open_mesh(chips=args.chips, trace_region_size=TRACE_REGION_SIZE if trace else 0)
-    host = None
+    dev = host = None
     try:
-        if trace:
-            dev.enable_program_cache()
         try:
+            dev = tp4.open_mesh(chips=args.chips, trace_region_size=TRACE_REGION_SIZE if trace else 0)
+            if trace:
+                dev.enable_program_cache()
             host = GlimmerStrataHost(
                 store,
                 dev,
@@ -1048,10 +1043,17 @@ def _run(args, store, tok, eos, *, trace: bool) -> None:
             if args.mode == "serve" or host.use_trace:
                 server_warmup.warm_up(host.warm_up_steps())
         except RuntimeError as exc:
-            if not trace or not out_of_dram(exc):
+            if not trace or not (isinstance(exc, _DecodeTraceError) or out_of_dram(exc)):
                 raise
-            print(f"[glimmer_strata] TRACE FALLBACK -> EAGER: {str(exc).splitlines()[0]}", flush=True)
-            raise _DecodeTraceError from exc
+            if dev is not None:
+                failed_device, dev = dev, None
+                if not tp4.close_device(failed_device, args.chips):
+                    raise
+            if server_stop.requested():
+                raise
+            if not isinstance(exc, _DecodeTraceError):
+                print(f"[glimmer_strata] TRACE FALLBACK -> EAGER: {str(exc).splitlines()[0]}", flush=True)
+            return False
         if args.mode == "serve":
             run_server(host, tok, eos, args.model_name, args.host, args.port)
         elif args.mode == "generate":
@@ -1099,14 +1101,13 @@ def _run(args, store, tok, eos, *, trace: bool) -> None:
         host = None  # Closing the unusable queue also discards its trace.
         raise
     finally:
-        try:
-            if host is not None and not ttnn.is_trace_capture_active(dev):
-                host.release_trace()
-        finally:
-            if args.chips > 1:
-                ttnn.close_mesh_device(dev)
-            else:
-                ttnn.close_device(dev)
+        if dev is not None:
+            def release():
+                if host is not None and not ttnn.is_trace_capture_active(dev):
+                    host.release_trace()
+
+            tp4.close_device(dev, args.chips, release)
+    return True
 
 
 if __name__ == "__main__":

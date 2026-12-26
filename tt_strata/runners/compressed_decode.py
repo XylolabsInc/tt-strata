@@ -434,26 +434,34 @@ class CompressedDecode:
 @contextmanager
 def warmed_model(load, open_device, *, chips, trace_region, requested, warm):
     import ttnn
+    from .bh_tp4_ops import close_device
 
     for record in (True, False) if requested else (False,):
-        dev = open_device(trace_region if record else 0)
-        host = None
+        dev = host = None
+
+        def release():
+            if host is not None and record and not ttnn.is_trace_capture_active(dev):
+                host._decode_trace.release()
+
         try:
-            if record:
-                dev.enable_program_cache()
             try:
+                dev = open_device(trace_region if record else 0)
+                if record:
+                    dev.enable_program_cache()
                 host = load(dev, record)
                 host.use_trace = requested
                 host._decode_trace._trace_failed = requested and not record
                 if warm or record:
                     server_warmup.warm_up(host.warm_up_steps())
-            except DecodeTraceError:
-                host = None
-                continue
             except RuntimeError as exc:
-                if not record or not out_of_dram(exc):
+                if not record or not (isinstance(exc, DecodeTraceError) or out_of_dram(exc)):
                     raise
-                _log_fallback("trace", exc)  # The model needs the memory reserved for the trace.
+                if dev is not None:
+                    failed_device, dev = dev, None
+                    if not close_device(failed_device, chips):
+                        raise
+                if not isinstance(exc, DecodeTraceError):
+                    _log_fallback("trace", exc)
                 continue
             try:
                 yield host
@@ -462,9 +470,5 @@ def warmed_model(load, open_device, *, chips, trace_region, requested, warm):
                 raise
             return
         finally:
-            try:
-                if host is not None and record and not ttnn.is_trace_capture_active(dev):
-                    host._decode_trace.release()
-            finally:
-                close = ttnn.close_mesh_device if chips > 1 else ttnn.close_device
-                close(dev)
+            if dev is not None:
+                close_device(dev, chips, release)

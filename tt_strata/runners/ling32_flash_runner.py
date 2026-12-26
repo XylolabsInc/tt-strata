@@ -766,8 +766,8 @@ def main():
     dev = host = None
     try:
         for region in (TRACE_REGION_SIZE, 0) if args.trace else (0,):
-            dev = tp4.open_mesh(chips=4, trace_region_size=region, fabric=args.fabric)
             try:
+                dev = tp4.open_mesh(chips=4, trace_region_size=region, fabric=args.fabric)
                 host = Ling32FlashHost(
                     model_store,
                     dev,
@@ -784,10 +784,12 @@ def main():
             except RuntimeError as exc:
                 if not region or not (isinstance(exc, DecodeTraceError) or out_of_dram(exc)):
                     raise
+                if dev is not None:
+                    failed_device, dev = dev, None
+                    if not tp4.close_device(failed_device, 4):
+                        raise
+                host = None
                 print(f"[ling32_flash_strata] TRACE FALLBACK -> EAGER: {str(exc).splitlines()[0]}", flush=True)
-            host = None
-            ttnn.close_mesh_device(dev)
-            dev = None
         load_s = time.perf_counter() - t_load0
         dram_info = dram_usage_summary(dev)
 
@@ -964,8 +966,11 @@ def main():
         raise
     finally:
         if dev is not None:
-            stage = host if host is not None and not ttnn.is_trace_capture_active(dev) else None
-            tp4.close_stage(dev, 4, stage)
+            def release():
+                if host is not None and not ttnn.is_trace_capture_active(dev):
+                    host.release_trace()
+
+            tp4.close_device(dev, 4, release)
 
 
 if __name__ == "__main__":
