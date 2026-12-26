@@ -94,7 +94,7 @@ These options shorten a decode step; the output tokens stay the same. Together t
 | `STRATA_PACK_DECODE_CCL` | sends only the valid row of each tile in the all-gather | the runners for Ling-3.2-air, Qwen3.8-Flash-Next (with `--fast-kernels`), GLM-5.3-Flash, hydra-1-flash and NemoChonk; Devstral-2 |
 | `STRATA_REUSE_TRACE_INPUTS` | reuses the host input buffers between traced steps | the same runners, without Devstral-2 |
 | `STRATA_TILE_GDP`, `STRATA_DSA_ROW_IO`, `STRATA_FUSED_WIDE` | keep GDP heads in tiles, read only the score rows for the sparse mask, and fuse the three-stream residual | NemoChonk |
-| `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash |
+| `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash with `STRATA_MOE_SHARDING=ep` |
 | `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |
 
 The defaults apply on four chips. Set a variable to `0` to turn its option off. Packed gather requires `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`, which the NemoChonk and Devstral-2 runners both set by default, along with `STRATA_CCL_LINKS=2` (on four chips) and `TENSIX_DECODE_PROGRAM=fast`.
