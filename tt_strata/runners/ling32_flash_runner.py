@@ -45,6 +45,8 @@ from .bh_kda_mla import (
     _rep_kw,
 )
 
+PIECES = (32, 128, 256)  # the model leaves 0.17 GiB per chip free, too little for the experts' buffers of 512 rows
+
 
 def chip_sensors() -> dict[int, str]:
     out = {}
@@ -535,7 +537,7 @@ class Ling32FlashHost:
             self._trace_out = None
 
     def warm_up_steps(self):
-        return warm_up_steps(reset=self.reset, prefill=lambda ids: self.prefill(ids)[0], decode=self.decode, limit=self.max_seq - 1)
+        return warm_up_steps(reset=self.reset, prefill=lambda ids: self.prefill(ids)[0], decode=self.decode, limit=self.max_seq - 1, lengths=PIECES)
 
     def _prefill_layers(self, x, n: int, start: int, t_pad: int, dump_layers=None, dumps=None):
         """Run one piece of a prompt through the layers. States and caches carry over to the next piece."""
@@ -565,7 +567,7 @@ class Ling32FlashHost:
         from . import bh_tp4_ops as tp4
 
         self.release_trace()
-        *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq)
+        *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq, PIECES)
         for first, count, rows in earlier:
             ttnn.deallocate(self._prefill_layers(self._embed_piece(tokens[first:first + count], rows), count, first, rows))
         dumps: dict[str, torch.Tensor] = {}

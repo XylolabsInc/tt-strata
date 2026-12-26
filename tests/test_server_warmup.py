@@ -62,6 +62,21 @@ def test_warm_up_runs_every_shape_a_request_can_use(max_seq):
     assert (max(h.positions) >= 2048 + 2) == (max_seq == 4224)
 
 
+def test_a_runner_with_shorter_pieces_is_warm_for_every_length():
+    lengths, ran = (32, 128, 256), set()
+
+    def prefill(tokens):
+        ran.update((start > 0, rows) for start, _, rows in prompt_pieces(len(tokens), 4224, lengths))
+        return 5
+
+    for _, run in warm_up_steps(reset=lambda: None, prefill=prefill, decode=lambda *_: 5, limit=4223, lengths=lengths):
+        run()
+    warm = set(ran)
+    for length in range(1, 4224):
+        prefill([1] * length)
+    assert ran == warm and max(rows for _, rows in ran) == 256
+
+
 @pytest.mark.parametrize("max_seq", [1280, 2080, 4096, 4224])
 @pytest.mark.parametrize("rates", [(1, 2), (4, 128)])
 def test_warm_up_runs_every_step_of_a_compressed_cache(rates, max_seq):

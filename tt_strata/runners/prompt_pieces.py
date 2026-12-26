@@ -13,14 +13,15 @@ TILE = 32
 PROMPT_LENGTHS = (32, 128, 512)
 
 
-def prompt_pieces(length: int, max_seq: int) -> list[tuple[int, int, int]]:
-    """Split a prompt into (first position, tokens, padded rows)."""
+def prompt_pieces(length: int, max_seq: int, lengths: tuple[int, ...] | None = None) -> list[tuple[int, int, int]]:
+    """Split a prompt into (first position, tokens, padded rows). `lengths` are the padded rows a runner uses."""
+    lengths = lengths or PROMPT_LENGTHS
     if not 0 < length <= max_seq:
         raise ValueError(f"A prompt of {length} tokens does not fit into {max_seq} positions")
-    longest, pieces = PROMPT_LENGTHS[-1], []
+    longest, pieces = lengths[-1], []
     for start in range(0, length, longest):
         tokens = min(longest, length - start)
-        rows = next(rows for rows in PROMPT_LENGTHS if rows >= tokens)
+        rows = next(rows for rows in lengths if rows >= tokens)
         pieces.append((start, tokens, min(rows, (max_seq + TILE - 1) // TILE * TILE - start)))
     return pieces
 
@@ -80,7 +81,7 @@ def one_row(x, row: int):
     return out
 
 
-def warm_up_steps(*, reset, prefill, decode, limit: int, far: int | None = None, starts=(PROMPT_LENGTHS[-1],), vocab: int = 1000):
+def warm_up_steps(*, reset, prefill, decode, limit: int, far: int | None = None, starts=None, vocab: int = 1000, lengths=None):
     """Every shape a request can use, as (what, function) for server_warmup.warm_up.
 
     prefill(tokens) and decode(token, position) return the next token. `limit` is the longest prompt. `starts` are the
@@ -93,18 +94,19 @@ def warm_up_steps(*, reset, prefill, decode, limit: int, far: int | None = None,
         for pos in range(length, min(length + 4, limit)) if positions is None else positions:
             token = decode(token, pos)
 
-    first, *others = PROMPT_LENGTHS
+    lengths = lengths or PROMPT_LENGTHS
+    first, *others = lengths
     yield "a first answer", lambda: answer(min(first, limit) - 1)
     # Two tokens: whatever pools groups of tokens completes its first group while decoding.
-    lengths = [2] + [rows - 1 for rows in others]
-    starts = [start for start in sorted(starts) if start < limit]
+    prompts = [2] + [rows - 1 for rows in others]
+    starts = [start for start in sorted(starts or lengths[-1:]) if start < limit]
     for start in starts:
         # A prompt that goes on to the next start has a whole piece at this one.
-        rows_here = PROMPT_LENGTHS if start == starts[-1] else PROMPT_LENGTHS[:-1]
-        lengths += [min(start + rows - 1, limit) for rows in rows_here]
-    if limit % PROMPT_LENGTHS[-1] and (limit + 1) % PROMPT_LENGTHS[-1] not in (0, *PROMPT_LENGTHS):
-        lengths.append(limit)  # the end of the cache cuts the last piece to a size of its own
-    for length in dict.fromkeys(lengths):
+        rows_here = lengths if start == starts[-1] else lengths[:-1]
+        prompts += [min(start + rows - 1, limit) for rows in rows_here]
+    if limit % lengths[-1] and (limit + 1) % lengths[-1] not in (0, *lengths):
+        prompts.append(limit)  # the end of the cache cuts the last piece to a size of its own
+    for length in dict.fromkeys(prompts):
         if length <= limit:
             yield f"a prompt of {length} tokens", lambda length=length: answer(length)
     if far is not None:
