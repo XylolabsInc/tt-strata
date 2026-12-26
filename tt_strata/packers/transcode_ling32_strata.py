@@ -46,7 +46,8 @@ from safetensors.torch import save_file
 from tt_strata.format.tensix_format import bfp4_tiles_bytes
 from tt_strata.runners import paths as _paths
 
-BASE_URL = "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"
+REVISION = "d19a803a0d8edcc790151d26cad558a73b6dc556"
+BASE_URL = f"https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/{REVISION}"
 PART_NAMES = [
     "Ling-3.2-Air-SQ-96.strata.part-aa",
     "Ling-3.2-Air-SQ-96.strata.part-ab",

@@ -44,7 +44,8 @@ def _sf():
     return sf
 
 REPO = "zai-org/GLM-5.3-Flash"
-BASE_URL = f"https://huggingface.co/{REPO}/resolve/main"
+REVISION = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"  # of REPO
+BASE_URL = f"https://huggingface.co/{REPO}/resolve/{REVISION}"
 PREFIX = "model.language_model."
 
 
@@ -273,7 +274,7 @@ def _wait_for_local_file(path: Path, poll_s: float = 2.0, timeout_s: float = 144
 def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default=REPO, help="Hugging Face repo ID (e.g. zai-org/GLM-5.3-Flash or perplexity-ai/hydra-1-flash)")
-    ap.add_argument("--revision", default="main", help="Hugging Face revision / commit SHA")
+    ap.add_argument("--revision", default="", help=f"Hugging Face revision; default {REVISION[:12]} for {REPO}, main for another --repo")
     ap.add_argument("--local-dir", default="", help="Optional local directory with downloaded FP8 shards (read in place, never deleted)")
     ap.add_argument("--wait-local", action="store_true", help="Wait for each shard to appear in --local-dir during concurrent downloads")
     ap.add_argument("--out-store", default=_paths.default_store_dir("glm53_store"))
@@ -285,6 +286,7 @@ def main(argv: list[str] | None = None):
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
+    args.revision = args.revision or (REVISION if args.repo == REPO else "main")
     base_url = resolve_base_url(args.repo, args.revision)
     local_dir = Path(args.local_dir) if args.local_dir else None
 
