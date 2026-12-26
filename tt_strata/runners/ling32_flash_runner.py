@@ -6,7 +6,7 @@
 I_moe=1280, E=512 top-8, 63 KDA + 9 Absorbed MLA with q_lora=1536 & head-wise sigmoid gate).
 
 100% on-NPU compute across 4-chip QuietBox 2 Blackhole (`MeshShape(1, 4)` TP4+EP4):
-  - TP4 column-sharded `word_embeddings` (`0.300 GiB/chip`)
+  - TP4 column-sharded `word_embeddings` (Q8_G32 when available)
   - 63x KDA (`STRATA_KDA_FUSE_ALL=1`, `STRATA_KDA_FMT=bfp4`, `1.661 GiB/chip`)
   - 9x Absorbed MLA (`q_lora=1536`, `kv_lora=512`, `qk_nope=128`, `qk_rope=64`, `v=128`,
     interleaved RoPE folded at load time, head-wise sigmoid `g_proj`)
@@ -16,6 +16,7 @@ I_moe=1280, E=512 top-8, 63 KDA + 9 Absorbed MLA with q_lora=1536 & head-wise si
 from __future__ import annotations
 
 import argparse
+from functools import cached_property
 import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -28,6 +29,7 @@ import time
 import torch
 from safetensors import safe_open
 
+from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair
 from . import paths as _paths, server_stop, server_warmup
 from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_stats import out_of_dram, trace_stats
@@ -46,7 +48,8 @@ from .bh_kda_mla import (
 )
 
 TRACE_REGION_SIZE = 24 << 20  # per chip; the recorded step takes 15 MiB
-PIECES = (32, 128, 256)  # the model leaves 0.17 GiB per chip free, too little for the experts' buffers of 512 rows
+PIECES = (32, 128, 512)
+BF16_PIECES = (32, 128, 256)  # the wider table leaves too little for the experts' buffers of 512 rows
 
 
 def chip_sensors() -> dict[int, str]:
@@ -144,6 +147,13 @@ class Ling32FlashStore:
             sh = q.shape
             return (q.float().reshape(*sh[:-1], sh[-1] // 32, 32) * sc.float().unsqueeze(-1)).reshape(sh).to(torch.bfloat16).contiguous()
         return h.get_tensor(key)
+
+    @cached_property
+    def packed_embedding(self):
+        h, keys = self._open(self.root / "dense_q8/global.safetensors")
+        return packed_embedding_pair(
+            h, keys, "model.word_embeddings.weight", (int(self.cfg["vocab_size"]), int(self.cfg["hidden_size"])),
+        )
 
     def expert_prefix(self, layer: int) -> Path:
         return self.root / f"experts/layer_{layer:02d}.mckp"
@@ -429,6 +439,7 @@ class Ling32FlashHost:
         max_layers: int | None = None,
         max_seq: int = 4224,
         use_trace: bool = False,
+        use_packed_embedding: bool = True,
     ):
         import ttnn
         from tensix_runner import ops
@@ -457,13 +468,16 @@ class Ling32FlashHost:
         self.mask_tab = _make_causal_mask_tile(dev, chips, max_seq)
 
         t0 = time.perf_counter()
-        ew = store.get("model.word_embeddings.weight").to(torch.bfloat16)
-        self.embedding = ttnn.as_tensor(
-            ew, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            **({"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=-1)} if chips > 1 else {}),
-        )
-        del ew
+        pair = getattr(store, "packed_embedding", None) if use_packed_embedding and self.dim % (128 * chips) == 0 else None
+        self.packed_embedding = PackedEmbedding(dev, pair, chips=chips, shard_dim=1) if pair is not None else None
+        self.pieces = PIECES if self.packed_embedding is not None else BF16_PIECES
+        if self.packed_embedding is None:
+            self.embedding = ttnn.as_tensor(
+                store.get("model.word_embeddings.weight").to(torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                **({"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=-1)} if chips > 1 else {}),
+            )
 
         self.layers: dict[int, Ling32FlashDecoderLayer] = {}
         for idx_l, lid in enumerate(self.layer_ids):
@@ -508,8 +522,11 @@ class Ling32FlashHost:
     def _embed(self, tok_t, rows: int):
         import ttnn
         from tensix_runner import ops
-        e = ttnn.embedding(tok_t, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
+        if self.packed_embedding is not None:
+            e4 = self.packed_embedding.lookup(tok_t, rows=rows, output_rows=int(tok_t.shape[-1]))
+        else:
+            e = ttnn.embedding(tok_t, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
         if self.chips > 1:
             ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(e4)
@@ -538,7 +555,7 @@ class Ling32FlashHost:
             self._trace_out = None
 
     def warm_up_steps(self):
-        return warm_up_steps(reset=self.reset, prefill=lambda ids: self.prefill(ids)[0], decode=self.decode, limit=self.max_seq - 1, lengths=PIECES)
+        return warm_up_steps(reset=self.reset, prefill=lambda ids: self.prefill(ids)[0], decode=self.decode, limit=self.max_seq - 1, lengths=self.pieces)
 
     def _prefill_layers(self, x, n: int, start: int, t_pad: int, dump_layers=None, dumps=None):
         """Run one piece of a prompt through the layers. States and caches carry over to the next piece."""
@@ -568,7 +585,7 @@ class Ling32FlashHost:
         from . import bh_tp4_ops as tp4
 
         self.release_trace()
-        *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq, PIECES)
+        *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq, self.pieces)
         for first, count, rows in earlier:
             ttnn.deallocate(self._prefill_layers(self._embed_piece(tokens[first:first + count], rows), count, first, rows))
         dumps: dict[str, torch.Tensor] = {}
@@ -694,6 +711,7 @@ def main():
     ap.add_argument("--prompt", default="Explain what a mixture-of-experts transformer is in two sentences.")
     ap.add_argument("--max-new-tokens", type=int, default=64)
     ap.add_argument("--trace", action=argparse.BooleanOptionalAction, default=True, help="Decode by replaying a recorded trace")
+    ap.add_argument("--bf16-embedding", action="store_true", help="Keep the embedding table in BF16; prompts then run in pieces of 256")
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--ans7", action="store_true")
     ap.add_argument("--serve", action="store_true")
@@ -729,18 +747,22 @@ def main():
 
     t_load0 = time.perf_counter()
     server_stop.exit_on_sigterm()
+    model_store = Ling32FlashStore(store)
+    if not args.bf16_embedding:
+        _ = model_store.packed_embedding
     dev = host = None
     try:
         for region in (TRACE_REGION_SIZE, 0) if args.trace else (0,):
             dev = tp4.open_mesh(chips=4, trace_region_size=region, fabric=args.fabric)
             try:
                 host = Ling32FlashHost(
-                    Ling32FlashStore(store),
+                    model_store,
                     dev,
                     chips=4,
                     max_layers=(args.max_layers or None),
                     max_seq=args.max_seq,
                     use_trace=args.trace,
+                    use_packed_embedding=not args.bf16_embedding,
                 )
                 host._trace_failed = args.trace and not region
                 if args.serve:

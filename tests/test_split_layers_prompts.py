@@ -150,7 +150,7 @@ def test_ling_flash_records_a_trace_unless_it_does_not_fit(monkeypatch, tmp_path
     monkeypatch.setattr(bh_tp4_ops, "open_mesh", lambda **kw: opened.append(kw["trace_region_size"]) or kw["trace_region_size"])
     monkeypatch.setattr(server_stop, "exit_on_sigterm", lambda: None)
     monkeypatch.setattr(ling32_flash_runner, "Ling32FlashHost", Host)
-    monkeypatch.setattr(ling32_flash_runner, "Ling32FlashStore", lambda path: None)
+    monkeypatch.setattr(ling32_flash_runner, "Ling32FlashStore", lambda path: SimpleNamespace(packed_embedding=None))
     for name in ("TT_VISIBLE_DEVICES", "TT_MESH_GRAPH_DESC_PATH", "TENSIX_DECODE_PROGRAM", "STRATA_FABRIC"):
         monkeypatch.setenv(name, "")
     monkeypatch.setenv("TT_METAL_CACHE", str(tmp_path / "bundle"))

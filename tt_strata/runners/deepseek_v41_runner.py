@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -35,6 +36,7 @@ import torch
 from safetensors import safe_open
 
 from ..format.tensix_format import check_s15_5trit_layout
+from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair
 from . import paths as _paths, server_stop
 from .compressed_decode import (
     CompressedDecode, CompressedTail, free_head, head_output, pool_group, prepare_tables,
@@ -44,7 +46,8 @@ from .prompt_pieces import groups_capacity, groups_mask, groups_starts, pages_fr
 
 _paths.ensure_kernels_on_path()
 
-PIECES = (32, 128, 256)  # with 512 rows the experts' buffers don't fit beside the recorded traces
+PIECES = (32, 128, 512)
+BF16_PIECES = (32, 128, 256)
 
 TILE = 32
 ANS7 = [
@@ -320,6 +323,16 @@ class DeepSeekV41Store:
 
     def get_global(self, key: str) -> torch.Tensor:
         return self._get_from_st(self.dense_dir / "global.safetensors", key)
+
+    @cached_property
+    def packed_embedding(self):
+        h = self._open(self.dense_dir / "global.safetensors")
+        keys = h.keys()
+        if "embed.weight" in keys:
+            return None
+        return packed_embedding_pair(
+            h, keys, "embed.weight", (int(self.cfg["vocab_size"]), int(self.cfg["hidden_size"])),
+        )
 
     def get_layer(self, lid: int, key: str) -> torch.Tensor:
         return self._get_from_st(self.dense_dir / f"layer_{lid:02d}.safetensors", key)
@@ -1236,6 +1249,7 @@ class DeepSeekV41StrataHost:
         engram_provider: HostMmapEngramProvider | None = None,
         max_layers: int | None = None,
         use_trace: bool = False,
+        use_packed_embedding: bool = True,
     ):
         import ttnn
         from tensix_runner import ops
@@ -1259,25 +1273,23 @@ class DeepSeekV41StrataHost:
         self.engram_idx_map = {int(lid): idx for idx, lid in enumerate(self.cfg.get("engram_layer_ids", []))}
 
         t0 = time.perf_counter()
-        ew_full = store.get_global("embed.weight").to(torch.bfloat16).contiguous()
-        if chips > 1 and (ew_full.shape[0] % chips == 0):
-            self.embed_sharded = True
-            self.embed_part_v = ew_full.shape[0] // chips
-            self.embed_w = ttnn.as_tensor(
-                ew_full,
-                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=0),
-            )
+        pair = getattr(store, "packed_embedding", None) if use_packed_embedding and self.H % 128 == 0 else None
+        if pair is not None:
+            self.embed_sharded = chips > 1 and self.vocab % chips == 0
+            self.embed_part_v = self.vocab // chips if self.embed_sharded else self.vocab
+            self.packed_embedding = PackedEmbedding(dev, pair, chips=chips, shard_dim=0 if self.embed_sharded else None)
         else:
-            self.embed_sharded = False
-            self.embed_part_v = ew_full.shape[0]
+            self.packed_embedding = None
+            ew_full = store.get_global("embed.weight").to(torch.bfloat16).contiguous()
+            self.embed_sharded = chips > 1 and ew_full.shape[0] % chips == 0
+            self.embed_part_v = ew_full.shape[0] // chips if self.embed_sharded else ew_full.shape[0]
+            mapper = {"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=0)} if self.embed_sharded else tp4.rep_kw(dev, chips)
             self.embed_w = ttnn.as_tensor(
-                ew_full,
-                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG, **tp4.rep_kw(dev, chips),
+                ew_full, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG, **mapper,
             )
-        del ew_full
+            del ew_full
+        self.pieces = PIECES if self.packed_embedding is not None else BF16_PIECES
         self.final_norm_w = ops.norm_weight(dev, store.get_global("norm.weight"), offset=0.0)
         hw = store.get_global("head.weight").to(torch.bfloat16)
         v_pad = ((self.vocab + chips * TILE - 1) // (chips * TILE)) * (chips * TILE)
@@ -1347,7 +1359,7 @@ class DeepSeekV41StrataHost:
 
     def _prepare_decode(self):
         for _, _, _, attn, _, _, _ in self.layers:
-            prepare_tables(attn, attn.comp_ratio if attn.is_kv_src else 0, piece=PIECES[-1])
+            prepare_tables(attn, attn.comp_ratio if attn.is_kv_src else 0, piece=self.pieces[-1])
             if attn.is_kv_src and attn.comp_ratio > 1:
                 attn.decode_tail = CompressedTail(attn, attn.comp_ratio, attn.D)
 
@@ -1405,7 +1417,10 @@ class DeepSeekV41StrataHost:
         import ttnn
         from . import bh_tp4_ops as tp4
 
-        emb = ttnn.unsqueeze_to_4D(ttnn.embedding(ids, self.embed_w, layout=ttnn.TILE_LAYOUT))
+        if self.packed_embedding is not None:
+            emb = self.packed_embedding.lookup(ids)
+        else:
+            emb = ttnn.unsqueeze_to_4D(ttnn.embedding(ids, self.embed_w, layout=ttnn.TILE_LAYOUT))
         if mask is None:
             return emb
         masked = ttnn.multiply(emb, mask); ttnn.deallocate(emb)
@@ -1436,7 +1451,7 @@ class DeepSeekV41StrataHost:
         starts = {p for rate in rates for p in groups_starts(rate, self.max_seq)}
         steps = warm_up_steps(
             reset=self.reset, prefill=self._prefill, decode=self._decode_eager, limit=self.max_seq, vocab=self.vocab,
-            starts=sorted(starts | {PIECES[-1]}), lengths=PIECES,
+            starts=sorted(starts | {self.pieces[-1]}), lengths=self.pieces,
         )
         yield from self._decode_trace.warm_eager(steps)
         if self.use_trace and not self._decode_trace._trace_failed:
@@ -1446,7 +1461,7 @@ class DeepSeekV41StrataHost:
 
     def _prefill(self, token_ids: list[int]) -> int:
         self._decode_trace.begin_prompt()
-        *earlier, (start, _, rows) = prompt_pieces(len(token_ids), self.max_seq, PIECES)
+        *earlier, (start, _, rows) = prompt_pieces(len(token_ids), self.max_seq, self.pieces)
         for first, count, piece_rows in earlier:
             self._prefill_step(token_ids[first:first + count], first, piece_rows, last=False)
         token = self._prefill_step(token_ids[start:], start, rows)
@@ -1722,6 +1737,7 @@ def main() -> None:
     ap.add_argument("--max-seq", type=int, default=2048)
     ap.add_argument("--max-layers", type=int, default=None)
     ap.add_argument("--no-trace", action="store_true")
+    ap.add_argument("--bf16-embedding", action="store_true")
     ap.add_argument("--prompt", type=str, default=None)
     ap.add_argument("--max-new", type=int, default=64)
     ap.add_argument("--bench", action="store_true")
@@ -1733,6 +1749,8 @@ def main() -> None:
     args = ap.parse_args()
 
     store = DeepSeekV41Store(args.store)
+    if not args.bf16_embedding:
+        _ = store.packed_embedding
     tok = AutoTokenizer.from_pretrained(str(args.store), trust_remote_code=False)
     stop_ids = {int(tok.eos_token_id)} if tok.eos_token_id is not None else set()
     engram_prov = HostMmapEngramProvider(store.cfg, tok, args.engram_dir, max_seq=args.max_seq) if args.engram_dir else None
@@ -1742,7 +1760,7 @@ def main() -> None:
     def load(dev, trace):
         return DeepSeekV41StrataHost(
             store, dev, chips=args.chips, max_seq=args.max_seq, engram_provider=engram_prov,
-            max_layers=args.max_layers, use_trace=trace,
+            max_layers=args.max_layers, use_trace=trace, use_packed_embedding=not args.bf16_embedding,
         )
 
     def open_device(region):

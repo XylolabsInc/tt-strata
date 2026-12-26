@@ -9,13 +9,13 @@ _CACHE: dict[tuple[str, str], str] = {}
 
 
 def load_cpp(name: str, role_define: str | None = None) -> str:
-    """Read a kernel source from `cpp/` and inline `strata_compat.h` and `dense_ops.h`."""
+    """Read a kernel source from `cpp/` and inline its local headers."""
     key = (name, role_define or "")
     if key not in _CACHE:
         txt = (CPP_DIR / name).read_text()
-        if '#include "strata_compat.h"' in txt:
-            txt = txt.replace('#include "strata_compat.h"', (CPP_DIR / "strata_compat.h").read_text())
-        if '#include "dense_ops.h"' in txt:
-            txt = txt.replace('#include "dense_ops.h"', (CPP_DIR / "dense_ops.h").read_text())
+        for header in ("strata_compat.h", "dense_ops.h", "q8_embedding.h"):
+            include = f'#include "{header}"'
+            if include in txt:
+                txt = txt.replace(include, (CPP_DIR / header).read_text())
         _CACHE[key] = f"#define {role_define} 1\n{txt}" if role_define else txt
     return _CACHE[key]
