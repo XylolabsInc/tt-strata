@@ -29,11 +29,13 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
-from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
+from .prompt_pieces import PROMPT_LENGTHS, attend_paged, one_row, paged_prefill_tables, prefill_rope, prompt_pieces, warm_up_steps
+from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
 
 TILE = 32
+TRACE_REGION_SIZE = 96 << 20
 ANS7 = [
     ("capital_france", "What is the capital of France? Answer with the city name only.", ("paris",)),
     ("mul_17_23", "What is 17 * 23? Answer with the integer only.", ("391",)),
@@ -43,6 +45,10 @@ ANS7 = [
     ("python_sq", "Write a one-line Python expression for the sum of squares from 1 to 10 (no explanation).", ("sum(", "range(", "385")),
     ("bool_logic", "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Answer Yes or No.", ("yes",)),
 ]
+
+
+class _DecodeTraceError(RuntimeError):
+    pass
 
 
 class GlimmerStore:
@@ -466,6 +472,7 @@ class GlimmerStrataHost:
         lm_head_fmt: str = "bfp8",
         prefill_mode: str = "batch",
         max_layers: int | None = None,
+        use_trace: bool = False,
     ):
         import ttnn
         from tensix_runner import ops
@@ -488,6 +495,11 @@ class GlimmerStrataHost:
         self.out_mult = float(self.cfg.get("output_multiplier", 0.19611613513818404))
         self.softcap = float(self.cfg.get("final_logit_softcapping", 20.0))
         self.prefill_mode = prefill_mode
+        self.use_trace = use_trace
+        self._trace = self._trace_out = None
+        self._trace_in = ()
+        self._trace_failed = False
+        self._trace_replays = 0
 
         t0 = time.perf_counter()
         self.embed_w = ttnn.as_tensor(
@@ -560,12 +572,12 @@ class GlimmerStrataHost:
                 print(f"[glimmer_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
     def reset_states(self) -> None:
+        # Reset and prefill overwrite the KV caches at the addresses used by the trace.
         for lay in self.layers:
             lay["attn"].reset()
 
     def _embed_normed(self, ids: list[int], *, pad_to_tile: bool = True, rows: int = TILE):
         import ttnn
-        from tensix_runner import ops
 
         real_n = len(ids)
         raw_ids = list(ids)
@@ -581,42 +593,126 @@ class GlimmerStrataHost:
         )
         e = ttnn.embedding(t_ids, self.embed_w, layout=ttnn.TILE_LAYOUT)
         ttnn.deallocate(t_ids)
-        if pad_to_tile:
+        return self._norm_embedding(e, t_pad, t_pad if pad_to_tile else real_n)
+
+    def _norm_embedding(self, e, t_pad: int, rows: int):
+        import ttnn
+        from tensix_runner import ops
+
+        if rows == t_pad:
             e4 = ttnn.reshape(e, (1, 1, t_pad, self.H))
         else:
-            e4 = ttnn.reshape(e, (1, 1, real_n, self.H), (1, 1, t_pad, self.H))
+            e4 = ttnn.reshape(e, (1, 1, rows, self.H), (1, 1, t_pad, self.H))
         out = ops.rms_norm(e4, None, self.eps)
         ttnn.deallocate(e4)
         return out
 
-    def _lm_head_next(self, h_row, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+    def _lm_head_output(self, h_row, *, return_logits: bool = False):
         import ttnn
         from . import bh_tp4_ops as tp4
 
         hn = tp4.fast_rms_norm(h_row, self.final_norm_w, self.eps)
         if not return_logits and os.environ.get("STRATA_FAST_HEAD", "1") != "0":
-            max16, v_loc = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
+            max16, _ = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
             if max16 is not None:
                 ttnn.deallocate(hn)
-                tok_id = tp4.read_picked_token(max16, self.chips)
-                ttnn.deallocate(max16)
-                if 0 <= tok_id < self.vocab:
-                    return int(tok_id), None
-                hn = tp4.fast_rms_norm(h_row, self.final_norm_w, self.eps)
+                return max16, True
 
         lg_dev = tp4.lm_head_linear(hn, self.lm_head, self.chips, fidelity="hifi4")
         ttnn.deallocate(hn)
+        return lg_dev, False
+
+    def _read_lm_head(self, h_row, lg_dev, picked: bool, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        if picked:
+            tok_id = tp4.read_picked_token(lg_dev, self.chips)
+            if 0 <= tok_id < self.vocab:
+                return tok_id, None
+            return self._lm_head_next(h_row, return_logits=True)[0], None
         c0 = ttnn.get_device_tensors(lg_dev)[0] if self.chips > 1 else lg_dev
         lg = ttnn.to_torch(c0).float()[0, 0, 0, : self.vocab]
-        ttnn.deallocate(lg_dev)
         lg = self.softcap * torch.tanh((lg * self.out_mult) / self.softcap)
         return int(lg.argmax().item()), (lg if return_logits else None)
 
+    def _lm_head_next(self, h_row, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+        import ttnn
+
+        out, picked = self._lm_head_output(h_row, return_logits=return_logits)
+        try:
+            return self._read_lm_head(h_row, out, picked, return_logits=return_logits)
+        finally:
+            ttnn.deallocate(out)
+
     def warm_up_steps(self):
-        return warm_up_steps(
+        if self._trace is not None:
+            yield "releasing the previous decode trace", self.release_trace
+        yield from warm_up_steps(
             reset=self.reset_states, prefill=lambda ids: self.prefill(ids)[0],
-            decode=lambda tok, pos: self.decode_step(tok, pos)[0], limit=self.max_seq - 1,
+            decode=lambda tok, pos: self.decode_step(tok, pos)[0], limit=self.max_seq - 1, vocab=self.vocab,
         )
+        if self.use_trace and not self._trace_failed:
+            yield "recording the decode trace", self._capture_decode
+
+    def _capture_decode(self) -> None:
+        import ttnn
+
+        try:
+            # Later prefill pieces retain these tables. Allocate them before recording decode scratch addresses.
+            piece = PROMPT_LENGTHS[-1]
+            for start in range(piece, self.max_seq, piece):
+                for lay in self.layers:
+                    paged_prefill_tables(lay["attn"].kv, start)
+
+            token, _ = self.prefill([1])
+            self._trace_in = self._decode_inputs(token, 1, device=True)
+            h, out, picked = self._decode_body(*self._trace_in)
+            try:
+                expected, _ = self._read_lm_head(h, out, picked)
+                if picked:
+                    self._lm_head_next(h, return_logits=True)  # The padded-vocabulary fallback uses the full head.
+            finally:
+                ttnn.deallocate(out)
+                ttnn.deallocate(h)
+            ttnn.synchronize_device(self.dev, cq_id=0)
+
+            self._trace = ttnn.begin_trace_capture(self.dev, cq_id=0)
+            try:
+                self._trace_out = self._decode_body(*self._trace_in)
+            finally:
+                ttnn.end_trace_capture(self.dev, self._trace, cq_id=0)
+
+            token, _ = self.prefill([1])
+            if self._replay_decode(token, 1)[0] != expected:
+                raise RuntimeError("decode trace disagrees with eager warm-up")
+        except Exception as exc:
+            self._trace_failed = True
+            message = str(exc).split("\n", 1)[0] or type(exc).__name__
+            print(f"[glimmer_strata] TRACE FALLBACK -> EAGER: {message}", flush=True)
+            # Recording can fail before Metal leaves capture mode. Such a queue needs to be reopened.
+            if ttnn.is_trace_capture_active(self.dev):
+                raise _DecodeTraceError from exc
+            try:
+                self.release_trace()
+            except Exception as cleanup_error:
+                raise _DecodeTraceError from cleanup_error
+        self.reset_states()
+
+    def release_trace(self) -> None:
+        import ttnn
+
+        if self._trace is not None:
+            ttnn.synchronize_device(self.dev, cq_id=0)
+            ttnn.release_trace(self.dev, self._trace)
+            self._trace = None
+        for t in self._trace_in:
+            ttnn.deallocate(t)
+        self._trace_in = ()
+        if self._trace_out is not None:
+            ttnn.deallocate(self._trace_out[0])
+            ttnn.deallocate(self._trace_out[1])
+            self._trace_out = None
 
     def _prefill_piece(self, ids: list[int], start: int, t_pad: int):
         """Run one piece of a prompt through the layers. The caches carry over to the next piece."""
@@ -676,19 +772,45 @@ class GlimmerStrataHost:
         ttnn.deallocate(last)
         return nxt, logits
 
-    def decode_step(self, tok_id: int, pos_int: int, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+    def _decode_tensor(self, data, dtype, *, device: bool):
         import ttnn
         from . import bh_tp4_ops as tp4
 
-        h = self._embed_normed([tok_id], pad_to_tile=False)
-        cur_pos_i32 = _to_dev_rep(
-            self.dev, torch.tensor([pos_int], dtype=torch.int32), self.chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
+        kw = {"device": self.dev, "memory_config": ttnn.DRAM_MEMORY_CONFIG} if device else {}
+        return ttnn.from_torch(data, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, **tp4.rep_kw(self.dev, self.chips), **kw)
+
+    def _decode_positions(self, pos_int: int, *, device: bool):
+        import ttnn
+
+        pos = torch.tensor([pos_int], dtype=torch.int32)
+        return (
+            self._decode_tensor(pos, ttnn.int32, device=device),
+            self._decode_tensor(pos.reshape(1, 1).to(torch.uint32), ttnn.uint32, device=device),
         )
-        pos_u32 = _to_dev_rep(
-            self.dev, torch.tensor([[pos_int]], dtype=torch.int32).to(torch.uint32), self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
-        )
+
+    def _decode_inputs(self, tok_id: int, pos_int: int, *, device: bool):
+        import ttnn
+
+        ids = torch.zeros((1, TILE), dtype=torch.uint32)
+        ids[0, 0] = tok_id
+        return (self._decode_tensor(ids, ttnn.uint32, device=device), *self._decode_positions(pos_int, device=device))
+
+    def _decode_body(self, ids, cur_pos_i32, pos_u32, *, return_logits: bool = False):
+        import ttnn
+
+        e = ttnn.embedding(ids, self.embed_w, layout=ttnn.TILE_LAYOUT)
+        h = self._norm_embedding(e, TILE, 1)
+        h = self._decode_layers(h, cur_pos_i32, pos_u32)
+        out, picked = self._lm_head_output(h, return_logits=return_logits)
+        return h, out, picked
+
+    def _decode_layers(self, h, cur_pos_i32, pos_u32, *, consume_pos: bool = False):
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
         cos_dec, sin_dec = self.rope.decode(pos_u32, self.mcs["rope"])
-        ttnn.deallocate(pos_u32)
+        if consume_pos:
+            ttnn.deallocate(pos_u32)
 
         for lay in self.layers:
             xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
@@ -711,9 +833,31 @@ class GlimmerStrataHost:
             ttnn.deallocate(mn)
             h = h2
 
-        ttnn.deallocate(cur_pos_i32)
+        if consume_pos:
+            ttnn.deallocate(cur_pos_i32)
         ttnn.deallocate(cos_dec)
         ttnn.deallocate(sin_dec)
+        return h
+
+    def _replay_decode(self, tok_id: int, pos_int: int) -> tuple[int, torch.Tensor | None]:
+        import ttnn
+
+        for src, dst in zip(self._decode_inputs(tok_id, pos_int, device=False), self._trace_in):
+            ttnn.copy_host_to_device_tensor(src, dst, cq_id=0)
+        ttnn.execute_trace(self.dev, self._trace, cq_id=0, blocking=False)
+        return self._read_lm_head(*self._trace_out)
+
+    def decode_step(self, tok_id: int, pos_int: int, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+        import ttnn
+
+        if self._trace is not None and not return_logits:
+            result = self._replay_decode(tok_id, pos_int)
+            self._trace_replays += 1
+            return result
+
+        h = self._embed_normed([tok_id], pad_to_tile=False)
+        cur_pos_i32, pos_u32 = self._decode_positions(pos_int, device=True)
+        h = self._decode_layers(h, cur_pos_i32, pos_u32, consume_pos=True)
         nxt, logits = self._lm_head_next(h, return_logits=return_logits)
         ttnn.deallocate(h)
         return nxt, logits
@@ -725,6 +869,7 @@ class GlimmerStrataHost:
         t_pp = time.perf_counter() - t0
         gen = [nxt]
         pos = len(prompt_ids)
+        replays_before = self._trace_replays
         t_dec0 = time.perf_counter()
         for _ in range(max_new_tokens - 1):
             if nxt in eos or pos >= self.max_seq or server_stop.requested():
@@ -733,6 +878,9 @@ class GlimmerStrataHost:
             gen.append(nxt)
             pos += 1
         t_dec = time.perf_counter() - t_dec0
+        trace = trace_stats(self, self.use_trace)
+        trace["trace_replays"] -= replays_before
+        trace["trace"] = trace["trace"] and trace["trace_replays"] > 0
         return gen, {
             "prompt_tokens": len(prompt_ids),
             "gen_tokens": len(gen),
@@ -740,6 +888,7 @@ class GlimmerStrataHost:
             "pp_tok_s": round(len(prompt_ids) / max(t_pp, 1e-6), 2),
             "tg_tok_s": round(max(len(gen) - 1, 0) / max(t_dec, 1e-6), 2),
             "dec_s": round(t_dec, 3),
+            **trace,
         }
 
 
@@ -805,6 +954,7 @@ def main() -> None:
     ap.add_argument("--lm-head-fmt", default="bfp8")
     ap.add_argument("--prefill-mode", choices=("batch", "row"), default="batch")
     ap.add_argument("--max-layers", type=int, default=None)
+    ap.add_argument("--no-trace", action="store_true")
     ap.add_argument("--mode", choices=("bench", "generate", "serve"), default="bench")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=20000)
@@ -820,18 +970,32 @@ def main() -> None:
     os.environ.setdefault("STRATA_CCL_MODE", "ag_r4")
     os.environ.setdefault("STRATA_CCL_L1", "1")
 
-    import ttnn
     from transformers import AutoTokenizer
-    from . import bh_tp4_ops as tp4
-    from .ling32_runner import PowerSampler, dram_usage_summary
 
     store = GlimmerStore(args.store, upstream_dir=args.upstream_dir)
     tok_src = args.upstream_dir if (args.upstream_dir and (args.upstream_dir / "tokenizer.json").is_file()) else args.store
     tok = AutoTokenizer.from_pretrained(str(tok_src))
     eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
     server_stop.exit_on_sigterm()
-    dev = tp4.open_mesh(chips=args.chips, trace_region_size=0)
+    if not args.no_trace:
+        try:
+            _run(args, store, tok, eos, trace=True)
+            return
+        except _DecodeTraceError:
+            pass
+    _run(args, store, tok, eos, trace=False)
+
+
+def _run(args, store, tok, eos, *, trace: bool) -> None:
+    import ttnn
+    from . import bh_tp4_ops as tp4
+    from .ling32_runner import PowerSampler, dram_usage_summary
+
+    dev = tp4.open_mesh(chips=args.chips, trace_region_size=TRACE_REGION_SIZE if trace else 0)
+    host = None
     try:
+        if trace:
+            dev.enable_program_cache()
         host = GlimmerStrataHost(
             store,
             dev,
@@ -841,9 +1005,12 @@ def main() -> None:
             lm_head_fmt=args.lm_head_fmt,
             prefill_mode=args.prefill_mode,
             max_layers=args.max_layers,
+            use_trace=not args.no_trace,
         )
-        if args.mode == "serve":
+        host._trace_failed = host.use_trace and not trace
+        if args.mode == "serve" or host.use_trace:
             server_warmup.warm_up(host.warm_up_steps())
+        if args.mode == "serve":
             run_server(host, tok, eos, args.model_name, args.host, args.port)
         elif args.mode == "generate":
             ids = _chat_ids(tok, [{"role": "user", "content": args.prompt}])
@@ -886,11 +1053,18 @@ def main() -> None:
             if args.out:
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 args.out.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
+    except _DecodeTraceError:
+        host = None  # Closing the unusable queue also discards its trace.
+        raise
     finally:
-        if args.chips > 1:
-            ttnn.close_mesh_device(dev)
-        else:
-            ttnn.close_device(dev)
+        try:
+            if host is not None and not ttnn.is_trace_capture_active(dev):
+                host.release_trace()
+        finally:
+            if args.chips > 1:
+                ttnn.close_mesh_device(dev)
+            else:
+                ttnn.close_device(dev)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 
 import glob
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -129,7 +130,6 @@ def glimmer(device):
 
         get_global = TinyStore.get
 
-    r.BlackholeGlimmerStrataMLP = Matrix
     cfg = dict(
         hidden_size=DIM, vocab_size=VOCAB, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=HD,
         layer_types=["sliding_attention", "full_attention"], sliding_window=100, qk_scale_factor=2.0,
@@ -141,13 +141,41 @@ def glimmer(device):
     }
     store = Store(cfg, shapes)
     store.cache["norm.weight"] = torch.ones(DIM)
-    host = r.GlimmerStrataHost(store, device, chips=1, max_seq=768, attn_fmt="bf16")
+    with patch.object(r, "BlackholeGlimmerStrataMLP", Matrix):
+        host = r.GlimmerStrataHost(store, device, chips=1, max_seq=768, attn_fmt="bf16")
 
     def prefill(ids):
         token, logits = host.prefill(ids, return_logits=True)
         return token, {"logits": logits}
 
     return host, prefill, lambda tok, pos: host.decode_step(tok, pos)[0]
+
+
+def test_glimmer_decode_body_matches_eager(device):
+    import ttnn
+
+    host, prefill, _ = glimmer(device)
+    inputs = host._decode_inputs(0, 0, device=True)
+    ids = torch.randint(1, VOCAB, (513,), generator=torch.Generator().manual_seed(12)).tolist()
+    try:
+        for length in (1, 31, 33, 512, 513):
+            token, _ = prefill(ids[:length])
+            for pos in range(length, length + 2):
+                expected, old_logits = host.decode_step(token, pos, return_logits=True)
+                for src, dst in zip(host._decode_inputs(token, pos, device=False), inputs):
+                    ttnn.copy_host_to_device_tensor(src, dst, cq_id=0)
+                h, out, picked = host._decode_body(*inputs, return_logits=True)
+                # Each path overwrites the same KV row from the same token and preceding rows.
+                actual, logits = host._read_lm_head(h, out, picked, return_logits=True)
+                ttnn.deallocate(out)
+                ttnn.deallocate(h)
+                assert actual == expected, (length, pos, actual, expected)
+                assert torch.equal(logits.view(torch.int32), old_logits.view(torch.int32)), (length, pos)
+                token = actual
+            print(f"glimmer: {length} prompt tokens, two identical decode tokens and logits", flush=True)
+    finally:
+        for t in inputs:
+            ttnn.deallocate(t)
 
 
 @pytest.mark.parametrize("model", [ling, glm, ling_flash, glimmer])

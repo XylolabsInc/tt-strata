@@ -122,18 +122,10 @@ def warm_up_steps(*, reset, prefill, decode, limit: int, far: int | None = None,
         yield f"decoding past {far} tokens", lambda: answer(8, range(far, far + 3))
 
 
-def attend_paged(kv, q, k, v, pos_start: int, *, fill=None, **kw):
-    """Write a piece's keys and values [1, heads, rows, dim] to a PagedKV cache and attend from q.
-
-    The first piece attends to itself, later ones to the cache. `fill` replaces (k, v) in the cache when its format
-    differs. Frees nothing.
-    """
+def paged_prefill_tables(kv, pos_start: int):
+    """Keep the page tables and offset for a later prompt piece on the device."""
     import ttnn
 
-    k_cache, v_cache = fill or (k, v)
-    if pos_start == 0:
-        kv.fill(k_cache, v_cache)
-        return ttnn.transformer.scaled_dot_product_attention(q, k, v, is_causal=True, **kw)
     block = int(kv.k.shape[2])
     pages = kv.__dict__.setdefault("piece_pages", {})
     if pos_start not in pages:
@@ -148,7 +140,22 @@ def attend_paged(kv, q, k, v, pos_start: int, *, fill=None, **kw):
             ttnn.from_torch(whole, **rm, **dev_kw),
             ttnn.from_torch(torch.tensor([pos_start], dtype=torch.int32), **rm, **dev_kw),
         )
-    table, whole, start = pages[pos_start]
+    return pages[pos_start]
+
+
+def attend_paged(kv, q, k, v, pos_start: int, *, fill=None, **kw):
+    """Write a piece's keys and values [1, heads, rows, dim] to a PagedKV cache and attend from q.
+
+    The first piece attends to itself, later ones to the cache. `fill` replaces (k, v) in the cache when its format
+    differs. Frees nothing.
+    """
+    import ttnn
+
+    k_cache, v_cache = fill or (k, v)
+    if pos_start == 0:
+        kv.fill(k_cache, v_cache)
+        return ttnn.transformer.scaled_dot_product_attention(q, k, v, is_causal=True, **kw)
+    table, whole, start = paged_prefill_tables(kv, pos_start)
     kv.fill(k_cache, v_cache, page_table=table)
     return ttnn.transformer.chunked_scaled_dot_product_attention(
         q, kv.k, kv.v, whole, chunk_start_idx_tensor=start, **kw
