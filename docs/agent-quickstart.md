@@ -44,10 +44,10 @@ ls /dev/tenstorrent                    # needs the device: 0 1 2 3 by-id
 cat /sys/module/tenstorrent/version    # needs the device: 2.12.0 on our QuietBox 2
 ```
 
-Install `main` with pinned host dependencies (CPU build of PyTorch, no `ttnn`):
+Install the `v0.1.4` tag with pinned host dependencies (CPU build of PyTorch, no `ttnn`):
 
 ```sh
-git clone --depth 1 https://github.com/XylolabsInc/tt-strata
+git clone --branch v0.1.4 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python --torch-backend cpu -e ".[dev,quant]" \
@@ -67,13 +67,13 @@ Host tests (the `*_device.py` files skip unless `TENSIX_RUN_SILICON=1`):
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 pytest -q
-# 218 passed, 45 skipped, 8 subtests passed
+# 452 passed, 89 skipped, 8 subtests passed
 ```
 
 Needs the device: the QuietBox 2 host, with SFPI 7.96.0 in `ttnn`'s `runtime/` directory. Install the `tensix` extra, point `TENSIX_KERNELS` at a [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) checkout, then pack NemoChonk-Nano-95B (Mistral 5) from the upstream weights and benchmark it on the four chips:
 
 ```bash
-git clone https://github.com/XylolabsInc/tensix-kernels ../tensix-kernels
+git clone --branch v0.3.0 --depth 1 https://github.com/XylolabsInc/tensix-kernels.git ../tensix-kernels
 uv pip install -e ".[tensix]"    # installs ttnn 0.83.0
 export TENSIX_KERNELS=$(cd ../tensix-kernels && pwd)
 python -m tt_strata.packers.pack_nemochonk_nano \
