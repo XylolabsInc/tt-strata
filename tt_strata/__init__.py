@@ -2,4 +2,4 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """tt-strata: Strata v1.2 mixed-precision quantization, Tensix Blackhole kernels, and 4-chip runners."""
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
