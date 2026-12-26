@@ -35,7 +35,7 @@ The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning 
 sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.3 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --torch-backend cpu -e ".[quant]"
@@ -62,7 +62,7 @@ tt-model check "Say hello in one sentence."
 
 ## Results
 
-TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the first six rows prefill a short prompt and move the position forward; the last ten prefill all 4,096 tokens. Energy comes from the chips' `hwmon` power sensors, summed over all four and read at 4 Hz (10 Hz for the last ten rows), at the stock 125 W per-chip limit. The two NemoChonk rows and Devstral-2 ran with the [decode options](#decode-options) below.
+TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the first six rows prefill a short prompt and move the position forward; the last ten prefill all 4,096 tokens. Energy comes from the chips' `hwmon` power sensors, summed over all four and read at 4 Hz (10 Hz for the last ten rows), at the stock 125 W per-chip limit unless the row names another. The two NemoChonk rows and Devstral-2 ran with the [decode options](#decode-options) below.
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|
@@ -71,7 +71,7 @@ TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), 
 | GLM-5.3-Flash | 320B | MCKP 2.60 | 28.19 | 220.23 | 27.18 | 26.64 | 7.22 |
 | hydra-1-flash | 321B | MCKP 2.87 | 30.25 | 216.26 | 25.65 | 25.51 | 7.78 |
 | NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8, lossless from MXFP4 | 24.96 | 552.17 | 33.33 | 28.06 | 5.06 |
-| NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K | 31.40 | 168.37 | 14.12 | 12.68 | 12.50 |
+| NemoChonk-Flash-422B-A24B-Preview, 180 W per chip | 422B | S2_K, split over the chips | 31.35 | 221.20 | 18.00 | 15.62 | 10.24 |
 | Qwen3.5-122B-A10B | 122B | BFP4_R | 17.12 | 457.86 | 34.89 | 34.66 | 4.95 |
 | Solar-Open-100B | 100B | BFP4_R | 14.68 | 419.29 | 32.35 | 31.12 | 5.47 |
 | GLM-4.5-Air | 106B | BFP4_R | 15.29 | 464.80 | 31.84 | 30.36 | 5.49 |
@@ -98,6 +98,8 @@ These options shorten a decode step; the output tokens stay the same. Together t
 | `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |
 
 The defaults apply on four chips. Set a variable to `0` to turn its option off. Packed gather requires `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`, which the NemoChonk and Devstral-2 runners both set by default, along with `STRATA_CCL_LINKS=2` (on four chips) and `TENSIX_DECODE_PROGRAM=fast`.
+
+NemoChonk-Flash splits every expert over the four chips, so all four work on each expert. With `STRATA_MOE_SHARDING=ep` each expert sits whole on one chip, as in v0.1.2. Stores packed with v0.1.2 load in both layouts; the split takes 80 to 105 seconds longer to load from them, and `pack_nemochonk_flash --sharding tp4_i` packs a store that is already split.
 
 ## Models
 
