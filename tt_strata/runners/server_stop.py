@@ -48,6 +48,37 @@ def requested() -> bool:
     return _stopping.is_set()
 
 
+def report_worker_error(queue, stage, error):
+    try:
+        queue.put(("ERR", stage, repr(error)))
+    except Exception as exc:
+        error.add_note(f"Failed to report stage {stage} error: {exc!r}")
+
+
+def stop_workers(queues, workers, *, grace=15):
+    error = sys.exception()
+    for queue in queues:
+        try:
+            queue.put(None)
+        except Exception:
+            pass
+    cleanup_error = None
+    for worker in workers:
+        try:
+            worker.join(timeout=grace)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    raise RuntimeError(f"stage worker {worker.pid} is still running after SIGTERM")
+        except Exception as exc:
+            cleanup_error = cleanup_error or exc
+    if cleanup_error is not None:
+        if error is None:
+            raise cleanup_error
+        error.add_note(f"Worker cleanup failed: {cleanup_error!r}")
+
+
 def serve(server, lock) -> None:
     """Serve until SIGTERM or Ctrl-C, then wait until no request uses the device."""
     try:

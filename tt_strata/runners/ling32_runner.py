@@ -31,7 +31,7 @@ import time
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths
+from . import paths as _paths, server_stop
 from .decode_options import enable_measured
 from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
@@ -735,6 +735,7 @@ def _stage_worker(sid: int, spec: dict, store_dir: str, max_seq: int, use_trace:
     from . import bh_tp4_ops as tp4
 
     chips = len(spec["visible"].split(","))
+    server_stop.exit_on_sigterm()
     dev = stage = None
     try:
         dev = tp4.open_mesh(chips=chips, trace_region_size=(96 * 1024 * 1024 if use_trace else 0))
@@ -758,7 +759,7 @@ def _stage_worker(sid: int, spec: dict, store_dir: str, max_seq: int, use_trace:
     except Exception as exc:
         import traceback
         traceback.print_exc()
-        cmd_q.put(("ERR", sid, repr(exc)))
+        server_stop.report_worker_error(cmd_q, sid, exc)
         raise
     finally:
         if dev is not None:
@@ -1000,14 +1001,7 @@ def main():
     finally:
         if direct_dev is not None:
             tp4.close_stage(direct_dev, 4, direct_stage)
-        for q in in_qs:
-            try: q.put(None)
-            except Exception: pass
-        for p in procs:
-            p.join(timeout=15)
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=5)
+        server_stop.stop_workers(in_qs, procs)
 
 
 if __name__ == "__main__":

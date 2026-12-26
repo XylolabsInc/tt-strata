@@ -31,7 +31,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths
+from . import paths as _paths, server_stop
 from .decode_options import enable_measured
 from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
@@ -1798,6 +1798,7 @@ def _stage_worker(stage_id: int, spec: dict, store_dir: str, max_seq: int, use_t
 
     chips = len(spec["visible"].split(","))
     trace_bytes = 96 * 1024 * 1024 if use_trace else 0
+    server_stop.exit_on_sigterm()
     dev = stage = None
     ready = False
     try:
@@ -1827,7 +1828,7 @@ def _stage_worker(stage_id: int, spec: dict, store_dir: str, max_seq: int, use_t
                 out_q.put(("DECODE_RES", res))
     except Exception as exc:
         if not ready:
-            cmd_q.put(("ERR", stage_id, repr(exc)))
+            server_stop.report_worker_error(cmd_q, stage_id, exc)
         raise
     finally:
         if dev is not None:
@@ -2134,13 +2135,7 @@ def run_4chip(args):
     finally:
         if direct_dev is not None:
             tp4.close_stage(direct_dev, 4, direct_stage)
-        for q in in_qs:
-            try:
-                q.put(None)
-            except Exception:
-                pass
-        for p in procs:
-            p.join(timeout=30)
+        server_stop.stop_workers(in_qs, procs, grace=30)
 
 
 def main():
