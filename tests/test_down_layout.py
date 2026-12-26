@@ -52,8 +52,10 @@ def test_prepack_checks_effective_worker_count(monkeypatch, tmp_path, stored, re
     header = dict(banks=8, H=2560, I=768, E=4, chips=4, dn_cpb=stored, gu_r=1, dn_r=1, gu_wrow=1, dn_wrow=1)
     (tmp_path / "x.bh_ep4.json").write_text(json.dumps(header))
     (tmp_path / "x.bh_ep4.bin").touch()
-    monkeypatch.setattr(np, "fromfile", MagicMock(side_effect=RuntimeError("prepacked")))
-    monkeypatch.setattr(np, "memmap", MagicMock(side_effect=RuntimeError("raw")))
+    def load_file(path, *, mode, **kwargs):
+        raise RuntimeError("prepacked" if mode == "c" else "raw")
+
+    monkeypatch.setattr(np, "memmap", load_file)
     with pytest.raises(RuntimeError, match="prepacked" if fast else "raw"):
         sm.pack_layer_from_bfp4_store(None, tmp_path / "x", H=2560, I=768, E=4, chips=4, gu_ps=1)
 

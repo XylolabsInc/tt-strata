@@ -6,10 +6,13 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+import torch
 
 from tests.test_wave2_cpu import upstream_loader
 from tt_strata.kernels.strata_moe_tp4i import check_sidecar_size, validate_tp4i_shape
+from tt_strata.packers.pack_glm53_mckp import codes_to_bytes
 from tt_strata.runners import expert_sharding, glm53_runner
 
 
@@ -85,3 +88,58 @@ def test_ep_loader_reports_rejected_images_before_using_codes(tmp_path, capsys):
     assert packed["chips"] == 4 and tt.from_torch.call_count == 4
     message = capsys.readouterr().out
     assert "unverified MCKP codes" in message and "packing MCKP codes on the host" in message
+
+
+@pytest.mark.parametrize("chips", (1, 4))
+def test_bfp4_rank_selection_uses_a_view(tmp_path, monkeypatch, chips):
+    slices = []
+
+    class Experts(np.ndarray):
+        def __getitem__(self, index):
+            slices.append(index)
+            return np.asarray(super().__getitem__(index))
+
+    experts = np.zeros((4, 3 * 8 * 8 * 576), dtype=np.uint8).view(Experts)
+    monkeypatch.setattr(np, "memmap", lambda *a, **kw: experts)
+    with upstream_loader() as (sm, dev, _):
+        sm.pack_layer_from_bfp4_store(dev, tmp_path / "layer.bfp4.bin", H=256, I=256, E=4, chips=chips)
+    assert slices == [slice(chip, None, chips) for chip in range(chips)]
+
+
+def test_mixed_codes_loader_maps_the_file(tmp_path, monkeypatch):
+    prefix = tmp_path / "layer.mckp"
+    _mixed_codes(prefix)
+    read_bytes = Path.read_bytes
+
+    def reject_full_layer_read(path):
+        assert path != Path(f"{prefix}.bin")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", reject_full_layer_read)
+    with upstream_loader() as (sm, dev, _):
+        packed = sm.pack_layer_from_mixed_store(dev, prefix, H=256, I=256, E=4, chips=4)
+    assert packed["gu"].numel() > 0
+
+
+def test_in_memory_and_file_packing_put_the_same_bytes_in_each_bank(tmp_path):
+    h = i = 256
+    rng = torch.Generator().manual_seed(12)
+    gate_up, down, records = [], [], []
+    prefix = tmp_path / "layer.mckp"
+    with Path(f"{prefix}.bin").open("wb") as file:
+        for e, codec in enumerate((2, 3, 2, 3)):
+            gu = dict(codec=codec, q=torch.randint(1 << codec, (2 * i, h), generator=rng, dtype=torch.uint8),
+                      scales=torch.rand(2 * i, h // 64, generator=rng).bfloat16())
+            dn = dict(codec=codec, q=torch.randint(1 << codec, (h, i), generator=rng, dtype=torch.uint8),
+                      scales=torch.rand(h, i // 64, generator=rng).bfloat16())
+            gate_up.append(gu)
+            down.append(dn)
+            blobs = codes_to_bytes(gu["q"], gu["scales"], dn["q"], dn["scales"], codec)
+            records.append(dict(e=e, codec=codec, off=file.tell(), lens=list(map(len, blobs))))
+            file.write(b"".join(blobs))
+    Path(f"{prefix}.json").write_text(json.dumps(dict(H=h, I=i, E=4, records=records)))
+    with upstream_loader() as (sm, dev, _):
+        host_packed = sm.pack_layer(dev, gate_up, down, torch.ones((4, i)), H=h, I=i, dn_cpb=10)
+        file_packed = sm.pack_layer_from_mixed_store(dev, prefix, H=h, I=i, E=4, chips=1)
+    for part in ("gu", "gu_meta", "dn", "dn_meta"):
+        assert torch.equal(host_packed[part], file_packed[part]), part

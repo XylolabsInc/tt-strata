@@ -9,6 +9,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -131,7 +132,7 @@ def test_repacking_intellect4_records_source_checksum(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("truncated", (False, True))
-def test_ep_uses_codes_when_image_is_stale_or_short(monkeypatch, tmp_path, truncated):
+def test_ep_uses_codes_when_image_is_stale_or_short(monkeypatch, tmp_path, capsys, truncated):
     monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
     spec = importlib.util.spec_from_file_location("ep_loader_under_test", Path(kernels.__file__).with_name("strata_moe.py"))
     sm = importlib.util.module_from_spec(spec)
@@ -139,20 +140,23 @@ def test_ep_uses_codes_when_image_is_stale_or_short(monkeypatch, tmp_path, trunc
     prefix = tmp_path / "layer.mckp"
     raw = Path(f"{prefix}.bin")
     raw.touch()
-    Path(f"{prefix}.json").write_text(json.dumps(dict(H=4096, I=2048, E=256, codes_sha256="current")))
-    Path(f"{prefix}.bh_ep4.bin").write_bytes(b"" if truncated else b"image")
+    Path(f"{prefix}.json").write_text(json.dumps(dict(H=4096, I=2048, E=256, codes_sha256="current", records=[])))
+    Path(f"{prefix}.bh_ep4.bin").write_bytes(bytes(19 if truncated else 20))
     Path(f"{prefix}.bh_ep4.json").write_text(json.dumps(dict(
         H=4096, I=2048, E=256, banks=8, chips=4, mckp_sha256="current" if truncated else "previous",
-        tensors={name: {"nbytes": 5, "off": 0, "shape": [5]} for name in ("gu", "gu_meta", "dn", "dn_meta")},
+        tensors={name: {"nbytes": 5, "off": i * 5, "shape": [5]}
+                 for i, name in enumerate(("gu", "gu_meta", "dn", "dn_meta"))},
     )))
-    read_bytes = Path.read_bytes
+    memmap = np.memmap
 
-    def read(path):
-        if path == raw:
+    def map_codes(path, *args, **kwargs):
+        if Path(path) == raw:
             raise RuntimeError("reading current codes")
-        return read_bytes(path)
+        return memmap(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(np, "memmap", map_codes)
     dev = SimpleNamespace(dram_grid_size=lambda: SimpleNamespace(x=8, y=1))
     with pytest.raises(RuntimeError, match="reading current codes"):
         sm.pack_layer_from_mixed_store(dev, prefix, H=4096, I=2048, E=256, chips=4)
+    cause = "expected 20 bytes, found 19" if truncated else "unverified MCKP codes"
+    assert cause in capsys.readouterr().out

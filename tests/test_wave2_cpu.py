@@ -104,12 +104,11 @@ def undo_upload_pages(value, image, part):
     if part.endswith("meta"):
         return arr
     rows, width = image.meta[part + "_r"], image.meta[part + "_wrow"]
-    sub = arr.shape[1] // rows
-    return (
-        arr.reshape(4, rows, sub, 8, width // sub)
-        .transpose(0, 1, 3, 2, 4)
-        .reshape(4, rows, 8 * width)
-    )
+    banks = image.meta["banks"]
+    ranks, page_rows, columns = arr.shape
+    linear = arr.reshape(ranks, page_rows, banks, columns // banks).transpose(0, 2, 1, 3).reshape(ranks, banks, -1)
+    assert not linear[..., rows * width:].any()
+    return linear[..., :rows * width].reshape(ranks, banks, rows, width).transpose(0, 2, 1, 3).reshape(ranks, rows, banks * width)
 
 
 def make_fixture(root):
@@ -432,6 +431,8 @@ int main(){emit<40>(5);emit<48>(5);emit<64>(5);}
                         image.write_projection(expert, "down", d)
                         image.write_projection(expert, "gate", g)
                         image.write_projection(expert, "up", u)
+                with upstream_loader() as (sm, device, _):
+                    direct = sm.pack_layer_from_bfp4_store(device, legacy, H=h, I=i, E=e, chips=4, gu_ps=ps)
                 prepack_one(legacy, H=h, I=i, E=e, gu_ps=ps)
                 suffix = "" if ps == 1 else f"_ps{ps}"
                 self.assertEqual(
@@ -446,9 +447,10 @@ int main(){emit<40>(5);emit<48>(5);emit<64>(5);}
                         device, image.prefix, H=h, I=i, E=e, chips=4, gu_ps=ps
                     )
                     for part in ("gu", "gu_meta", "dn", "dn_meta"):
+                        expected = image_array(image, part)
+                        np.testing.assert_array_equal(undo_upload_pages(direct[part], image, part), expected)
                         np.testing.assert_array_equal(
-                            undo_upload_pages(packed[part], image, part),
-                            image_array(image, part),
+                            undo_upload_pages(packed[part], image, part), expected,
                         )
 
     def test_mixed_loader_fallback_and_dma_agree_on_real_bytes(self):

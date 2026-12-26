@@ -1418,38 +1418,10 @@ def pack_layer_from_bfp4_store(
         ):
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
-            raw_ep = np.fromfile(str(bfp4_ep_bin), dtype=np.uint8)
+            raw_ep = np.memmap(bfp4_ep_bin, dtype=np.uint8, mode="c")
             def _sl_np(name):
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            def _sl(name):
-                return torch.from_numpy(_sl_np(name))
-            def _small_page_sharded(arr_np, r0: int, w0: int):
-                # Bit-identical per-bank DRAM layout using <= 16 KiB sharded pages so 4-chip
-                # FDMeshCommandQueue write_sharded_buffer_to_core never stalls fetch_queue_reserve_back.
-                sub = 1
-                for cand in (32, 16, 12, 10, 8, 6, 5, 4, 3, 2):
-                    if w0 % (cand * 64) == 0 and (w0 // cand) <= 16384:
-                        sub = cand
-                        break
-                if sub == 1:
-                    for cand in (16, 8, 4, 2):
-                        if w0 % (cand * 64) == 0 and (w0 // cand) <= 32768:
-                            sub = cand
-                            break
-                if sub == 1:  # this width doesn't divide: cut the bank's bytes into 16 KiB pages instead
-                    from tt_strata.kernels.strata_moe_tp4i import small_page_sharded_layout
-
-                    re, r2, w2 = small_page_sharded_layout(arr_np, r0, w0, banks)
-                    return torch.from_numpy(re), r2, w2
-                w2 = w0 // sub
-                r2 = r0 * sub
-                re = np.ascontiguousarray(
-                    arr_np.reshape(chips, r0, banks, sub, w2)
-                    .transpose(0, 1, 3, 2, 4)
-                    .reshape(chips, r2, banks * w2)
-                )
-                return torch.from_numpy(re), r2, w2
             gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
             E_tot = E
             if extra_bfp4_experts:
@@ -1457,17 +1429,14 @@ def pack_layer_from_bfp4_store(
                     gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, gu_wrow, dn_r, dn_wrow,
                     extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
                 )
-            grid = _bank_grid(banks)
             smap = ttnn.ShardTensorToMesh(device, dim=0)
             rmap = ttnn.ReplicateTensorToMesh(device)
-            gu_t, gu_r_up, gu_w_up = _small_page_sharded(gu_arr, gu_r, gu_wrow)
-            gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r_up, gu_w_up), ttnn.ShardOrientation.ROW_MAJOR))
+            gu_t, gu_mc = _bank_pages(gu_arr, gu_r, gu_wrow, banks)
             gu_dev = ttnn.from_torch(gu_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc, mesh_mapper=smap)
             ttnn.synchronize_device(device)
             del gu_t, gu_arr
             gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_arr), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
-            dn_t, dn_r_up, dn_w_up = _small_page_sharded(dn_arr, dn_r, dn_wrow)
-            dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r_up, dn_w_up), ttnn.ShardOrientation.ROW_MAJOR))
+            dn_t, dn_mc = _bank_pages(dn_arr, dn_r, dn_wrow, banks)
             dn_dev = ttnn.from_torch(dn_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc, mesh_mapper=smap)
             ttnn.synchronize_device(device)
             del dn_t, dn_arr
@@ -1491,7 +1460,7 @@ def pack_layer_from_bfp4_store(
 
     def _build_one_rank(rank_id: int):
         local_e = [e for e in range(E) if (e % chips) == rank_id]
-        raw = np.array(mm[local_e], copy=False)
+        raw = mm[rank_id::chips]
         gu_raw = raw[:, :gu_exp_b].reshape(E_loc, kt, 2 * pairs, BFP4_TB)
         dn_raw = raw[:, gu_exp_b:].reshape(E_loc, it, kt, BFP4_TB)
 
@@ -1902,33 +1871,10 @@ def pack_layer_from_mixed_store(
             core_slices = _dn_core_slices(bank_cols, dn_cpb)
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
-            raw_ep = np.fromfile(str(bh_ep_bin), dtype=np.uint8)
+            raw_ep = np.memmap(bh_ep_bin, dtype=np.uint8, mode="c")
             def _sl_np(name):
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            def _sl(name):
-                return torch.from_numpy(_sl_np(name))
-            def _small_page_sharded(arr_np, r0: int, w0: int):
-                # Bit-identical per-bank DRAM layout using <= 32 KiB sharded pages so 4-chip
-                # FDMeshCommandQueue write_sharded_buffer_to_core never stalls fetch_queue_reserve_back.
-                sub = 1
-                for cand in (16, 8, 4, 2):
-                    if w0 % (cand * 64) == 0 and (w0 // cand) <= 32768:
-                        sub = cand
-                        break
-                if sub == 1:  # this width doesn't divide: cut the bank's bytes into 16 KiB pages instead
-                    from tt_strata.kernels.strata_moe_tp4i import small_page_sharded_layout
-
-                    re, r2, w2 = small_page_sharded_layout(arr_np, r0, w0, banks)
-                    return torch.from_numpy(re), r2, w2
-                w2 = w0 // sub
-                r2 = r0 * sub
-                re = np.ascontiguousarray(
-                    arr_np.reshape(chips, r0, banks, sub, w2)
-                    .transpose(0, 1, 3, 2, 4)
-                    .reshape(chips, r2, banks * w2)
-                )
-                return torch.from_numpy(re), r2, w2
             gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
             E_tot = E
             if extra_bfp4_experts:
@@ -1939,7 +1885,6 @@ def pack_layer_from_mixed_store(
             pair_tail = H == 768 and np.isin(
                 gum_arr.view(np.uint32)[..., 0], (CODEC_S2K, CODEC_S3K, CODEC_SKIP)
             ).all()
-            grid = _bank_grid(banks)
             # The file always has a rank axis. A single device needs the
             # same 2-D bank and metadata tensors as the unpacked EP1 path.
             shard = {"mesh_mapper": ttnn.ShardTensorToMesh(device, dim=0)} if chips > 1 else {}
@@ -1951,14 +1896,12 @@ def pack_layer_from_mixed_store(
                     layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config, **shard,
                 )
 
-            gu_t, gu_r_up, gu_w_up = _small_page_sharded(gu_arr, gu_r, gu_wrow)
-            gu_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (gu_r_up, gu_w_up), ttnn.ShardOrientation.ROW_MAJOR))
+            gu_t, gu_mc = _bank_pages(gu_arr, gu_r, gu_wrow, banks)
             gu_dev = _upload(gu_t, gu_mc)
             ttnn.synchronize_device(device)
             del gu_t, gu_arr
             gu_meta_dev = _upload(torch.from_numpy(gum_arr), ttnn.DRAM_MEMORY_CONFIG)
-            dn_t, dn_r_up, dn_w_up = _small_page_sharded(dn_arr, dn_r, dn_wrow)
-            dn_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (dn_r_up, dn_w_up), ttnn.ShardOrientation.ROW_MAJOR))
+            dn_t, dn_mc = _bank_pages(dn_arr, dn_r, dn_wrow, banks)
             dn_dev = _upload(dn_t, dn_mc)
             ttnn.synchronize_device(device)
             del dn_t, dn_arr
@@ -1997,7 +1940,6 @@ def pack_layer_from_mixed_store(
         raise FileNotFoundError(f"{meta_path}: required when no matching EP{chips} image is available")
     if "bytes" in manifest and bin_path.stat().st_size < int(manifest["bytes"]):
         raise ValueError(f"{bin_path}: binary ends before the size declared in the manifest")
-    raw_bytes = bin_path.read_bytes()
     recs_by_e = {int(r["e"]): r for r in manifest["records"]}
 
     def _unbitpack(buf: memoryview, n_elems: int, codec: int) -> torch.Tensor:
@@ -2017,7 +1959,7 @@ def pack_layer_from_mixed_store(
             out[b::8] |= (((hi >> b) & 1) << 2).astype(np.uint8)
         return torch.from_numpy(out.copy())
 
-    mv = memoryview(raw_bytes)
+    mv = memoryview(np.memmap(bin_path, dtype=np.uint8, mode="r"))
     gu_rows = I if mode == "clamped_relu2" else 2 * I
 
     def _encode_one_expert(e: int):
