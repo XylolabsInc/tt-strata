@@ -560,7 +560,9 @@ class Ling32StageHost:
         self.release_trace()
         *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq)
         if earlier and not (self.has_embed and self.has_head):
-            raise ValueError("A prompt in several pieces needs all layers in one process")
+            start, n = 0, len(tokens)
+            t_pad = (n + TILE - 1) // TILE * TILE
+            earlier = []
         for first, count, rows in earlier:
             ttnn.deallocate(self._prefill_layers(self._embed_piece(tokens[first:first + count], rows), count, first, rows))
         dumps: dict[str, torch.Tensor] = {}

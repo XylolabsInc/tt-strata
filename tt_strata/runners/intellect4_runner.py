@@ -175,16 +175,17 @@ def _build_dsv4_rope_dev(dev, chips: int, cfg: dict, max_seq: int) -> dict[str, 
 
     c = DeepseekV4Config(**cfg)
     rot = DeepseekV4RotaryEmbedding(c)
-    pos = torch.arange(max_seq, dtype=torch.long).unsqueeze(0)
-    dummy = torch.zeros((1, max_seq, 1), dtype=torch.float32)
+    padded = (max_seq + TILE - 1) // TILE * TILE + TILE
+    pos = torch.arange(padded, dtype=torch.long).unsqueeze(0)
+    dummy = torch.zeros((1, padded, 1), dtype=torch.float32)
     out = {}
     for lt in ("main", "compress"):
         cos, sin = rot(dummy, position_ids=pos, layer_type=lt)
-        cos_bf = cos[0].to(torch.bfloat16).contiguous()  # [max_seq, 64]
+        cos_bf = cos[0].to(torch.bfloat16).contiguous()
         sin_bf = sin[0].to(torch.bfloat16).contiguous()
         out[lt] = (
-            _to_dev_rep(dev, cos_bf.reshape(1, 1, max_seq, 64), chips, layout=ttnn.TILE_LAYOUT),
-            _to_dev_rep(dev, sin_bf.reshape(1, 1, max_seq, 64), chips, layout=ttnn.TILE_LAYOUT),
+            _to_dev_rep(dev, cos_bf.reshape(1, 1, padded, 64), chips, layout=ttnn.TILE_LAYOUT),
+            _to_dev_rep(dev, sin_bf.reshape(1, 1, padded, 64), chips, layout=ttnn.TILE_LAYOUT),
             _to_dev_rep(dev, cos_bf, chips, layout=ttnn.ROW_MAJOR_LAYOUT),
             _to_dev_rep(dev, sin_bf, chips, layout=ttnn.ROW_MAJOR_LAYOUT),
         )

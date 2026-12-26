@@ -29,7 +29,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
-from .prompt_pieces import attend_paged, one_row, prompt_pieces, warm_up_steps
+from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
 
 _paths.ensure_kernels_on_path()
 
@@ -624,7 +624,7 @@ class GlimmerStrataHost:
         from . import bh_tp4_ops as tp4
 
         h = self._embed_normed(ids, pad_to_tile=True, rows=t_pad)
-        cos_p, sin_p = self.rope.prefill(start, t_pad)
+        cos_p, sin_p = prefill_rope(self.rope, start, t_pad)
 
         ids_rm = w_rm = None
         if self.prefill_mode == "batch":

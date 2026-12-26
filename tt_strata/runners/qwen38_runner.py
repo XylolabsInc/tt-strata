@@ -33,7 +33,7 @@ from safetensors import safe_open
 
 from . import paths as _paths
 from .decode_options import enable_measured
-from .prompt_pieces import attend_paged, one_row, prompt_pieces, warm_up_steps
+from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -1173,33 +1173,33 @@ class StrataBFP4MoELayer:
         ttnn.deallocate(y_routed); ttnn.deallocate(y_shared)
         return out
 
-    def _route_batch(self, x_tile, real_n: int):
+    def _route_batch(self, x_tile):
         """100% on-NPU batched softmax top-10 router for T tokens -> (ids_rm [1,1,T,32] u16, w_rm [1,1,T,32] bf16)."""
         import ttnn
         from tensix_runner import ops
 
         dev = self.model.device
-        x_real = ops.rows(x_tile, real_n)
+        rows = int(x_tile.shape[-2])
         if getattr(self, "router_sg_fl", None) is not None:
             from . import bh_tp4_ops as tp4
             from tt_strata.kernels import bh_fast_aux
-            lsg = tp4.local_linear(x_real, self.router_sg_fl, "hifi4", out32=True)
-            logits = ttnn.slice(lsg, [0, 0, 0, 0], [1, 1, real_n, self.model.cfg.moe.experts])
+            lsg = tp4.local_linear(x_tile, self.router_sg_fl, "hifi4", out32=True)
+            logits = ttnn.slice(lsg, [0, 0, 0, 0], [1, 1, rows, self.model.cfg.moe.experts])
             ttnn.deallocate(lsg)
-            ids_rm, w_rm = bh_fast_aux.softmax_topk_router(logits, E=self.model.cfg.moe.experts, top_k=self.k, real_n=real_n)
+            ids_rm, w_rm = bh_fast_aux.softmax_topk_router(logits, E=self.model.cfg.moe.experts, top_k=self.k, real_n=rows)
             ttnn.deallocate(logits)
             return ids_rm, w_rm
         if getattr(self, "router_fl", None) is not None:
             from . import bh_tp4_ops as tp4
             from tt_strata.kernels import bh_fast_aux
-            logits = tp4.local_linear(x_real, self.router_fl, "hifi4", out32=True)
+            logits = tp4.local_linear(x_tile, self.router_fl, "hifi4", out32=True)
             ids_rm, w_rm = bh_fast_aux.softmax_topk_router(
-                logits, E=self.model.cfg.moe.experts, top_k=self.k, real_n=real_n, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                logits, E=self.model.cfg.moe.experts, top_k=self.k, real_n=rows, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
             ttnn.deallocate(logits)
             return ids_rm, w_rm
         logits = ttnn.linear(
-            x_real, self.router, dtype=ttnn.float32,
+            x_tile, self.router, dtype=ttnn.float32,
             compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=dev),
         )
         probs = ttnn.softmax(logits, dim=-1, numeric_stable=True, compute_kernel_config=ops.compute_config("hifi4"))
@@ -1214,9 +1214,9 @@ class StrataBFP4MoELayer:
 
         ids_rm_raw = ttnn.to_layout(ids_u16, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(ids_u16)
         w_rm_raw = ttnn.to_layout(norm_p, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(norm_p)
-        if int(ids_rm_raw.shape[-2]) > real_n:
-            ids_r2 = ttnn.slice(ids_rm_raw, [0, 0, 0, 0], [1, 1, real_n, int(ids_rm_raw.shape[-1])])
-            w_r2 = ttnn.slice(w_rm_raw, [0, 0, 0, 0], [1, 1, real_n, int(w_rm_raw.shape[-1])])
+        if int(ids_rm_raw.shape[-2]) > rows:
+            ids_r2 = ttnn.slice(ids_rm_raw, [0, 0, 0, 0], [1, 1, rows, int(ids_rm_raw.shape[-1])])
+            w_r2 = ttnn.slice(w_rm_raw, [0, 0, 0, 0], [1, 1, rows, int(w_rm_raw.shape[-1])])
             ttnn.deallocate(ids_rm_raw); ttnn.deallocate(w_rm_raw)
             ids_rm_raw, w_rm_raw = ids_r2, w_r2
         if int(ids_rm_raw.shape[-1]) < 32:
@@ -1237,7 +1237,7 @@ class StrataBFP4MoELayer:
         real_n = max(real_n, 4)  # fewer rows would need kernels of their own
         if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             from tt_strata.kernels import strata_moe_prefill as smp
-            ids_rm, w_rm = self._route_batch(x, real_n)
+            ids_rm, w_rm = self._route_batch(x)
             if self.chips > 1 and self.megatron_shared:
                 yr_loc = smp.moe_prefill_bfp4_ep(
                     x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.model.h128,
@@ -1567,7 +1567,7 @@ class Qwen38StageHost:
         import ttnn
 
         n = len(tokens)
-        cos, sin = self.rope.prefill(start, t_pad)
+        cos, sin = prefill_rope(self.rope, start, t_pad)
         for lid in self.layer_ids:
             streams = self.layers[lid].prefill(streams, cos, sin, n, tokens, pos_start=start)
             if dump_layers and lid in dump_layers:
@@ -1590,8 +1590,13 @@ class Qwen38StageHost:
 
         self.release_trace()
         *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq)
-        if earlier and not (self.has_embed and self.has_head):
-            raise ValueError("A prompt in several pieces needs all layers in one process")
+        if earlier and (not (self.has_embed and self.has_head) or any(
+            not isinstance(layer.mixer, (BlackholeQwen38GDN, BlackholeQwen38GatedAttnTP4))
+            for layer in self.layers.values()
+        )):
+            start, n = 0, len(tokens)
+            t_pad = (n + TILE - 1) // TILE * TILE
+            earlier = []
         for first, count, rows in earlier:
             piece = tokens[first:first + count]
             for s in self._prefill_layers(self._embed_piece(piece, rows), piece, first, rows):

@@ -32,6 +32,15 @@ def _replicated(dev, chips: int) -> dict:
     return {"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if chips > 1 else {}
 
 
+def prefill_rope(rope, start: int, rows: int):
+    import ttnn
+
+    cos, sin = rope.prefill(start, rows)
+    if start == 0 and rows == rope.max_seq:
+        return ttnn.clone(cos), ttnn.clone(sin)
+    return cos, sin
+
+
 def later_piece_mask(dev, chips: int, pos_start: int, rows: int, max_seq: int, *, hidden_value: float = float("-inf")):
     """Causal mask of the prompt rows from pos_start on over the whole cache, so that its shape never depends on pos_start."""
     import ttnn
@@ -96,7 +105,7 @@ def warm_up_steps(*, reset, prefill, decode, limit: int, far: int | None = None,
 
     lengths = lengths or PROMPT_LENGTHS
     first, *others = lengths
-    yield "a first answer", lambda: answer(min(first, limit) - 1)
+    yield "a first answer", lambda: answer(max(1, min(first - 1, limit)))
     # Two tokens: whatever pools groups of tokens completes its first group while decoding.
     prompts = [2] + [rows - 1 for rows in others]
     starts = [start for start in sorted(starts or lengths[-1:]) if start < limit]
