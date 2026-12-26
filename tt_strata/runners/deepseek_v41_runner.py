@@ -18,6 +18,7 @@ on Blackhole silicon.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -34,8 +35,12 @@ import torch
 from safetensors import safe_open
 
 from ..format.tensix_format import check_s15_5trit_layout
-from . import paths as _paths, server_stop, server_warmup
-from .prompt_pieces import groups_capacity, groups_mask, groups_starts, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
+from . import paths as _paths, server_stop
+from .compressed_decode import (
+    CompressedDecode, CompressedTail, free_head, head_output, pool_group, prepare_tables,
+    read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
+)
+from .prompt_pieces import PROMPT_LENGTHS, groups_capacity, groups_mask, groups_starts, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
 
@@ -623,7 +628,7 @@ class SharedKVState:
 class BlackholeDeepSeekV41Attention:
     """100% on-NPU TP4 DeepSeek-V4.1 Attention: sliding window 128 + 4 shared compressed KV pools + on-NPU Indexer."""
 
-    def __init__(self, dev, chips: int, store: DeepSeekV41Store, lid: int, *, max_seq: int, rope_dev: dict, j64, attn_fmt: str = "bfp8"):
+    def __init__(self, dev, chips: int, store: DeepSeekV41Store, lid: int, *, max_seq: int, rope_dev: dict, j64, attn_fmt: str = "bfp8", trace_decode: bool = False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -681,7 +686,7 @@ class BlackholeDeepSeekV41Attention:
             self.sinks_dev = ttnn.from_torch(sinks_full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
         # Sliding-window paged LatentCache (+1 spare page so slice never aliases)
-        self.n_kv_pages = math.ceil(max_seq / TILE) + window_span(0, 1, self.window)[2] // TILE + 1
+        self.n_kv_pages = window_pages(max_seq, self.window, trace_decode)
         self.kv_table = _to_dev_rep(dev, torch.arange(self.n_kv_pages, dtype=torch.int32)[None], chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
         self.cache_shard = ttnn.create_sharded_memory_config(
             shape=(TILE, self.D), core_grid=ops.user_grid(dev, 1),
@@ -722,6 +727,7 @@ class BlackholeDeepSeekV41Attention:
                 wp_ranks.append(pad.contiguous())
             self.idx_wp = tp4.sharded_col_ranks(dev, wp_ranks, "bf16", chips)
         self._seen = 0
+        self.decode_tail = None
 
     def reset(self) -> None:
         import ttnn
@@ -738,9 +744,8 @@ class BlackholeDeepSeekV41Attention:
     def _update_paged_one(self, pages, table, shard_cfg, row_tile, idx: int) -> None:
         import ttnn
         pos_i32 = _to_dev_rep(self.dev, torch.tensor([idx], dtype=torch.int32), self.chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        sh = ttnn.interleaved_to_sharded(row_tile, shard_cfg)
-        ttnn.experimental.paged_update_cache(pages, sh, update_idxs_tensor=pos_i32, page_table=table)
-        ttnn.deallocate(sh); ttnn.deallocate(pos_i32)
+        write_row(pages, table, shard_cfg, row_tile, pos_i32)
+        ttnn.deallocate(pos_i32)
 
     def _compress_and_index_k_npu(self, x_dev, real_n: int, start_pos: int, shared: SharedKVState) -> None:
         """Runs on `kv_source_layer_ids = [2, 8, 14, 20]`: updates `comp_pages` and `idx_k_pages`."""
@@ -845,11 +850,7 @@ class BlackholeDeepSeekV41Attention:
                         self._tail_kv = []; self._tail_g = []
                         cur_k = ttnn.to_layout(cur_k_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(cur_k_rm)
                         cur_g = ttnn.to_layout(cur_g_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(cur_g_rm)
-                        gt = ttnn.transpose(cur_g, 2, 3); ttnn.deallocate(cur_g)
-                        wt = ttnn.softmax(gt, dim=3); ttnn.deallocate(gt)
-                        w = ttnn.transpose(wt, 2, 3); ttnn.deallocate(wt)
-                        prod = ttnn.multiply(cur_k, w); ttnn.deallocate(cur_k); ttnn.deallocate(w)
-                        pooled = ttnn.sum(prod, dim=2, keepdim=True); ttnn.deallocate(prod)
+                        pooled = pool_group(cur_k, cur_g)
                         latent = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
                         pos_u = _to_dev_rep(self.dev, torch.tensor([[grp_pos]], dtype=torch.int32).to(torch.uint32), self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
                         c_g = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.cos_c_rm, layout=ttnn.TILE_LAYOUT))
@@ -868,14 +869,44 @@ class BlackholeDeepSeekV41Attention:
                 if owned:
                     ttnn.deallocate(ckv_rm); ttnn.deallocate(cg_rm)
 
+        self._share_cache(shared, self._n_comp)
+
+    def _share_cache(self, shared, n_comp):
         shared.comp_pages = self.comp_pages
         shared.n_comp_pages = self.n_comp_pages
-        shared.n_comp = self._n_comp
+        shared.n_comp = n_comp
         shared.comp_ratio = self.comp_ratio
         shared.index_k_pages = self.idx_k_pages
         shared.n_idx_pages = self.n_comp_pages
 
-    def _compute_indexer_mask_npu(self, x_dev, qr, cos_q, sin_q, real_n: int, start_pos: int, c_pad: int, shared: SharedKVState):
+    def _compress_decode(self, x_dev, group, shared):
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        fid = ops.fidelity_for(self.fmt)
+        key = tp4.local_linear(x_dev, self.comp_wkv, fid)
+        if self.comp_ratio == 1:
+            pooled = key
+        else:
+            gate = tp4.local_linear(x_dev, self.comp_wgate, fid)
+            keys, gates = self.decode_tail.update(key, gate, group)
+            logical = (1, 1, self.comp_ratio, self.D)
+            padded = (1, 1, self.decode_tail.rows, self.D)
+            pooled = pool_group(*(ttnn.clone(ttnn.reshape(t, logical, padded)) for t in (keys, gates)))
+        latent = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
+        cos, sin = rope_rows(self.cos_c_rm, self.sin_c_rm, group.rope)
+        ik = tp4.local_linear(latent, self.idx_wk, fid)
+        ik_n = ops.rms_norm(ik, self.idx_k_norm_w, self.eps); ttnn.deallocate(ik)
+        ik_rot = _apply_trailing_rope_npu(ik_n, cos, sin, self.j64); ttnn.deallocate(ik_n)
+        kv_rot = _apply_trailing_rope_npu(latent, cos, sin, self.j64); ttnn.deallocate(latent)
+        ttnn.deallocate(cos); ttnn.deallocate(sin)
+        write_row(self.idx_k_pages, self.comp_table, self.idx_k_shard, ik_rot, group.row)
+        write_row(self.comp_pages, self.comp_table, self.cache_shard, kv_rot, group.row)
+        ttnn.deallocate(ik_rot); ttnn.deallocate(kv_rot)
+        self._share_cache(shared, 0)
+
+    def _compute_indexer_mask_npu(self, x_dev, qr, cos_q, sin_q, real_n, start_pos, c_pad, shared, *, mask=None):
         """100% on-NPU exact DSA Indexer top-512 mask when `shared.n_comp > index_topk`."""
         import ttnn
         from tensix_runner import ops
@@ -909,8 +940,10 @@ class BlackholeDeepSeekV41Attention:
         scores = tp4.reduce_sum_mesh(s_loc, self.chips) if self.chips > 1 else s_loc
 
         # Causal reachability mask + exact top-k threshold mask on NPU!
-        cm = groups_mask(start_pos, real_n, t_pad, shared.comp_ratio, shared.n_comp, c_pad)
-        cm_dev = _to_dev_rep(self.dev, cm, self.chips)
+        cm_dev = mask
+        if mask is None:
+            cm = groups_mask(start_pos, real_n, t_pad, shared.comp_ratio, shared.n_comp, c_pad)
+            cm_dev = _to_dev_rep(self.dev, cm, self.chips)
         sc_m = ttnn.add(scores, cm_dev); ttnn.deallocate(scores)
 
         # Top-k threshold on NPU: keep positions with score >= k-th largest score AND reachable (`cm_dev == 0`)!
@@ -923,7 +956,9 @@ class BlackholeDeepSeekV41Attention:
         # Map 1.0 -> 0.0, 0.0 -> -1e9, and re-apply `cm_dev` so unreachable slots stay <= -1e9 even if < topk reachable!
         drop = ttnn.subtract(keep_mask, 1.0); ttnn.deallocate(keep_mask)
         am0 = ttnn.multiply(drop, 1e9); ttnn.deallocate(drop)
-        add_mask = ttnn.add(am0, cm_dev); ttnn.deallocate(am0); ttnn.deallocate(cm_dev)
+        add_mask = ttnn.add(am0, cm_dev); ttnn.deallocate(am0)
+        if mask is None:
+            ttnn.deallocate(cm_dev)
         return add_mask
 
     def _sink_attn_npu(self, q_1htd, kv_11sd, mask_11ts):
@@ -971,7 +1006,7 @@ class BlackholeDeepSeekV41Attention:
         y = tp4.reduce_sum_mesh(y_part, self.chips) if self.chips > 1 else y_part
         return ops.rows(y, t_pad)
 
-    def forward(self, x_dev, real_n: int, start_pos: int, shared: SharedKVState):
+    def forward(self, x_dev, real_n: int, start_pos: int, shared: SharedKVState, *, decode=None):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -988,10 +1023,11 @@ class BlackholeDeepSeekV41Attention:
         qb_4 = ttnn.permute(ttnn.reshape(qb_rm, (1, t_pad, self.H_loc, self.D)), (0, 2, 1, 3)); ttnn.deallocate(qb_rm)
         q_t = ttnn.to_layout(qb_4, ttnn.TILE_LAYOUT); ttnn.deallocate(qb_4)
 
-        if t_pad == 1:
+        if decode is not None:
+            cos_q, sin_q = rope_rows(self.cos_rm, self.sin_rm, decode.pos)
+        elif t_pad == 1:
             pos_u = _to_dev_rep(self.dev, torch.tensor([[start_pos]], dtype=torch.int32).to(torch.uint32), self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-            cos_q = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.cos_rm, layout=ttnn.TILE_LAYOUT))
-            sin_q = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.sin_rm, layout=ttnn.TILE_LAYOUT))
+            cos_q, sin_q = rope_rows(self.cos_rm, self.sin_rm, pos_u)
             ttnn.deallocate(pos_u)
         else:
             cos_q = ttnn.slice(self.cos_tile, [0, 0, start_pos, 0], [1, 1, start_pos + t_pad, self.R])
@@ -1000,27 +1036,38 @@ class BlackholeDeepSeekV41Attention:
         q_rot = _apply_trailing_rope_npu(q_t, cos_q, sin_q, self.j64); ttnn.deallocate(q_t)
         kv_rot = _apply_trailing_rope_npu(kv, cos_q, sin_q, self.j64); ttnn.deallocate(kv)
 
-        # The cache holds position p in row p + lead; see window_span.
-        first, span, lead = window_span(start_pos, t_pad, self.window)
-        if t_pad == 1:
-            self._update_paged_one(self.kv_pages, self.kv_table, self.cache_shard, kv_rot, start_pos + lead)
+        if decode is not None:
+            write_row(self.kv_pages, self.kv_table, self.cache_shard, kv_rot, decode.kv_row)
+            ttnn.deallocate(kv_rot)
+            if self.is_kv_src:
+                self._compress_decode(x_dev, decode.groups[self.comp_ratio], shared)
+            kv_all_tile = read_window(self, decode)
         else:
-            table = pages_from(self, "window", self.n_kv_pages, start_pos + lead, self.dev, self.chips)
-            ttnn.experimental.paged_fill_cache(self.kv_pages, kv_rot, table, batch_idx=0)
-        ttnn.deallocate(kv_rot)
-        self._seen = start_pos + real_n
+            # The cache holds position p in row p + lead; see window_span.
+            first, span, lead = window_span(start_pos, t_pad, self.window)
+            if t_pad == 1:
+                self._update_paged_one(self.kv_pages, self.kv_table, self.cache_shard, kv_rot, start_pos + lead)
+            else:
+                table = pages_from(self, "window", self.n_kv_pages, start_pos + lead, self.dev, self.chips)
+                ttnn.experimental.paged_fill_cache(self.kv_pages, kv_rot, table, batch_idx=0)
+            ttnn.deallocate(kv_rot)
+            self._seen = start_pos + real_n
 
-        if self.is_kv_src:
-            self._compress_and_index_k_npu(x_dev, real_n, start_pos, shared)
+            if self.is_kv_src:
+                self._compress_and_index_k_npu(x_dev, real_n, start_pos, shared)
 
-        # The window and a fixed step of compressed rows, whatever is filled: the mask hides the rest.
-        kv_seq_t = ttnn.reshape(self.kv_pages, (1, 1, self.n_kv_pages * TILE, self.D))
-        kv_all_tile = ttnn.slice(kv_seq_t, [0, 0, first, 0], [1, 1, first + span, self.D])
-        del kv_seq_t
+            # The window and a fixed step of compressed rows, whatever is filled: the mask hides the rest.
+            kv_seq_t = ttnn.reshape(self.kv_pages, (1, 1, self.n_kv_pages * TILE, self.D))
+            kv_all_tile = ttnn.slice(kv_seq_t, [0, 0, first, 0], [1, 1, first + span, self.D])
+            del kv_seq_t
 
-        n_comp, c_pad = shared.n_comp, 0
+        n_comp, c_pad, group = shared.n_comp, 0, None
         if self.comp_ratio > 0 and shared.comp_pages is not None:
-            c_pad = groups_capacity(start_pos + t_pad, shared.comp_ratio, (shared.n_comp_pages - 1) * TILE)
+            if decode is not None:
+                group = decode.groups[shared.comp_ratio]
+                c_pad = group.capacity
+            else:
+                c_pad = groups_capacity(start_pos + t_pad, shared.comp_ratio, (shared.n_comp_pages - 1) * TILE)
             c_seq_t = ttnn.reshape(shared.comp_pages, (1, 1, shared.n_comp_pages * TILE, self.D))
             c_tile = ttnn.slice(c_seq_t, [0, 0, 0, 0], [1, 1, c_pad, self.D])
             del c_seq_t
@@ -1033,21 +1080,31 @@ class BlackholeDeepSeekV41Attention:
                 ttnn.deallocate(shared.comp_mask_dev)
                 shared.comp_mask_dev = None
             if c_pad > self.idx_topk:  # with fewer groups filled the threshold keeps them all
-                shared.comp_mask_dev = self._compute_indexer_mask_npu(x_dev, qa, cos_q, sin_q, real_n, start_pos, c_pad, shared)
+                shared.comp_mask_dev = self._compute_indexer_mask_npu(
+                    x_dev, qa, cos_q, sin_q, real_n, start_pos, c_pad, shared, mask=group.mask if group is not None else None,
+                )
         ttnn.deallocate(qa)
 
-        sl_mask = window_mask(start_pos, real_n, t_pad, self.window)
-        if c_pad and shared.comp_mask_dev is not None:
-            sl_m_dev = _to_dev_rep(self.dev, sl_mask, self.chips)
-            mask_dev = ttnn.concat([sl_m_dev, shared.comp_mask_dev], dim=3)
-            ttnn.deallocate(sl_m_dev)
+        if decode is not None:
+            mask_dev = decode.window_mask
+            if group is not None:
+                cm = shared.comp_mask_dev if shared.comp_mask_dev is not None else group.mask
+                mask_dev = ttnn.concat([mask_dev, cm], dim=3)
         else:
-            if c_pad:
-                sl_mask = torch.cat([sl_mask, groups_mask(start_pos, real_n, t_pad, shared.comp_ratio, n_comp, c_pad)], dim=3)
-            mask_dev = _to_dev_rep(self.dev, sl_mask.contiguous(), self.chips)
+            sl_mask = window_mask(start_pos, real_n, t_pad, self.window)
+            if c_pad and shared.comp_mask_dev is not None:
+                sl_m_dev = _to_dev_rep(self.dev, sl_mask, self.chips)
+                mask_dev = ttnn.concat([sl_m_dev, shared.comp_mask_dev], dim=3)
+                ttnn.deallocate(sl_m_dev)
+            else:
+                if c_pad:
+                    sl_mask = torch.cat([sl_mask, groups_mask(start_pos, real_n, t_pad, shared.comp_ratio, n_comp, c_pad)], dim=3)
+                mask_dev = _to_dev_rep(self.dev, sl_mask.contiguous(), self.chips)
 
         ao = self._sink_attn_npu(q_rot, kv_all_tile, mask_dev)
-        ttnn.deallocate(q_rot); ttnn.deallocate(kv_all_tile); ttnn.deallocate(mask_dev)
+        ttnn.deallocate(q_rot); ttnn.deallocate(kv_all_tile)
+        if decode is None or group is not None:
+            ttnn.deallocate(mask_dev)
         out = self._finish_output_npu(ao, cos_q, sin_q, t_pad, real_n)
         ttnn.deallocate(cos_q); ttnn.deallocate(sin_q)
         return out
@@ -1161,6 +1218,8 @@ class BlackholeDeepSeekV41MoE:
 
 
 class DeepSeekV41StrataHost:
+    TRACE_NAME = "dsv41_strata"
+
     def __init__(
         self,
         store: DeepSeekV41Store,
@@ -1171,6 +1230,7 @@ class DeepSeekV41StrataHost:
         attn_fmt: str = "bfp8",
         engram_provider: HostMmapEngramProvider | None = None,
         max_layers: int | None = None,
+        use_trace: bool = False,
     ):
         import ttnn
         from tensix_runner import ops
@@ -1182,6 +1242,7 @@ class DeepSeekV41StrataHost:
         self.chips = chips
         self.max_seq = max_seq
         self.cfg = store.cfg
+        self.use_trace = use_trace
         self.H = int(self.cfg["hidden_size"])
         self.hc_mult = int(self.cfg["hc_mult"])
         self.hc_eps = float(self.cfg["hc_eps"])
@@ -1265,52 +1326,66 @@ class DeepSeekV41StrataHost:
             )
             attn_nw = ops.norm_weight(dev, store.get_layer(lid, "attn_norm.weight"), offset=0.0)
             ffn_nw = ops.norm_weight(dev, store.get_layer(lid, "ffn_norm.weight"), offset=0.0)
-            attn = BlackholeDeepSeekV41Attention(dev, chips, store, lid, max_seq=max_seq, rope_dev=self.rope_dev, j64=self.j64, attn_fmt=attn_fmt)
+            attn = BlackholeDeepSeekV41Attention(
+                dev, chips, store, lid, max_seq=max_seq, rope_dev=self.rope_dev, j64=self.j64,
+                attn_fmt=attn_fmt, trace_decode=use_trace,
+            )
             moe = BlackholeDeepSeekV41MoE(dev, chips, store, lid, self.h128)
             self.layers.append((eng, mhc_attn, attn_nw, attn, mhc_ffn, ffn_nw, moe))
             if (lid + 1) % 8 == 0 or (lid + 1) == self.n_layers:
                 print(f"[dsv41_strata] Loaded L{lid+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
+        rates = {attn.comp_ratio: attn.max_comp for _, _, _, attn, _, _, _ in self.layers if attn.is_kv_src}
+        self._decode_trace = CompressedDecode(
+            self, window=int(self.cfg["sliding_window"]), width=int(self.cfg["head_dim"]), rates=rates,
+        )
+
+    def _prepare_decode(self):
+        for _, _, _, attn, _, _, _ in self.layers:
+            prepare_tables(attn, attn.comp_ratio if attn.is_kv_src else 0)
+            if attn.is_kv_src and attn.comp_ratio > 1:
+                attn.decode_tail = CompressedTail(attn, attn.comp_ratio, attn.D)
+
+    def _release_decode(self):
+        for _, _, _, attn, _, _, _ in self.layers:
+            if attn.decode_tail is not None:
+                attn.decode_tail.release()
+                attn.decode_tail = None
+
+    def _write_decode_token(self, inputs, tok, pos):
+        ids, mask = self._embedding_inputs([tok])
+        inputs.ids = inputs.put("token", ids, sharded=self.embed_sharded)
+        inputs.embed_mask = None if mask is None else inputs.put("embedding mask", mask, tiled=True, sharded=True)
+        inputs.engrams = {}
+        if self.engram_provider is not None:
+            hashes = self.engram_provider.compute_hashes([tok], pos)
+            for lid, (eng, *_) in enumerate(self.layers):
+                if eng is not None:
+                    rows = self.engram_provider.lookup_rows_bf16(lid, hashes[:, self.engram_idx_map[lid], :], 1)
+                    inputs.engrams[lid] = inputs.put(("engram", lid), rows)
+
     def reset(self) -> None:
         for _, _, _, attn, _, _, _ in self.layers:
             attn.reset()
 
-    def _lm_head_argmax(self, h_last):
+    def _head_output(self, h_last):
         import ttnn
         from . import bh_tp4_ops as tp4
 
         hn = tp4.fast_rms_norm(h_last, self.final_norm_w, self.eps); ttnn.deallocate(h_last)
-        max16, v_loc = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
-        if max16 is not None:
-            tok_id = tp4.read_picked_token(max16, self.chips); ttnn.deallocate(max16)
-            if 0 <= tok_id < self.vocab:
-                ttnn.deallocate(hn)
-                return int(tok_id)
-        logits = tp4.lm_head_linear(hn, self.lm_head, self.chips, fidelity="hifi4"); ttnn.deallocate(hn)
-        lg_sl = logits
-        if int(logits.shape[3]) > self.vocab:  # a slice of the whole width would be the same buffer
-            lg_sl = ttnn.slice(logits, [0, 0, 0, 0], [1, 1, 1, self.vocab]); ttnn.deallocate(logits)
-        tok_d = ttnn.argmax(lg_sl, dim=3); ttnn.deallocate(lg_sl)
-        tok_t = ttnn.get_device_tensors(tok_d)[0] if self.chips > 1 else tok_d
-        tok_id = int(ttnn.to_torch(tok_t).reshape(-1)[0].item()); ttnn.deallocate(tok_d)
-        return tok_id
+        return head_output(self, hn)
 
-    def _embed_tokens_npu(self, ids_pad: list[int]):
-        """100% on-NPU embedding lookup (`ParallelEmbedding` TP4 row-sharded when `chips > 1`)."""
-        import ttnn
-        from . import bh_tp4_ops as tp4
+    def _lm_head_argmax(self, h_last):
+        output = self._head_output(h_last)
+        try:
+            return read_head(self, *output)
+        finally:
+            free_head(output)
 
-        t_pad = len(ids_pad)
+    def _embedding_inputs(self, ids_pad):
         if not self.embed_sharded:
-            tok_u32 = _to_dev_rep(
-                self.dev,
-                torch.tensor([ids_pad], dtype=torch.int32).to(torch.uint32),
-                self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
-            )
-            emb = ttnn.embedding(tok_u32, self.embed_w, layout=ttnn.TILE_LAYOUT); ttnn.deallocate(tok_u32)
-            return ttnn.unsqueeze_to_4D(emb)
-
-        pv = self.embed_part_v
+            return torch.tensor([ids_pad], dtype=torch.uint32), None
+        t_pad, pv = len(ids_pad), self.embed_part_v
         ids_t = torch.tensor(ids_pad, dtype=torch.int64)
         loc_ids = torch.zeros((self.chips, t_pad), dtype=torch.int32)
         masks = torch.zeros((self.chips, 1, t_pad, 1), dtype=torch.bfloat16)
@@ -1319,35 +1394,60 @@ class DeepSeekV41StrataHost:
             ok = (ids_t >= lo) & (ids_t < hi)
             loc_ids[r] = torch.where(ok, ids_t - lo, torch.zeros_like(ids_t)).to(torch.int32)
             masks[r, 0, :, 0] = ok.to(torch.bfloat16)
-        tok_u32 = ttnn.from_torch(
-            loc_ids.to(torch.uint32),
-            dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.dev, dim=0),
-        )
-        m_dev = ttnn.from_torch(
-            masks,
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.dev, dim=0),
-        )
-        emb = ttnn.embedding(tok_u32, self.embed_w, layout=ttnn.TILE_LAYOUT); ttnn.deallocate(tok_u32)
-        emb4 = ttnn.unsqueeze_to_4D(emb)
-        emb_m = ttnn.multiply(emb4, m_dev); ttnn.deallocate(emb4); ttnn.deallocate(m_dev)
-        return tp4.reduce_sum_mesh(emb_m, self.chips)
+        return loc_ids.to(torch.uint32), masks
 
-    def warm_up_steps(self):
-        # Ratio 1 steps first, ratio 2 at positions that are steps of ratio 1 as well. The indexer joins in with them.
-        return warm_up_steps(
-            reset=self.reset, prefill=self._prefill, decode=self._decode_step, limit=self.max_seq - 1,
-            starts=groups_starts(1, self.max_seq),
+    def _embedding(self, ids, mask):
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        emb = ttnn.unsqueeze_to_4D(ttnn.embedding(ids, self.embed_w, layout=ttnn.TILE_LAYOUT))
+        if mask is None:
+            return emb
+        masked = ttnn.multiply(emb, mask); ttnn.deallocate(emb)
+        return tp4.reduce_sum_mesh(masked, self.chips)
+
+    def _embed_tokens_npu(self, ids_pad: list[int]):
+        """Embedding lookup, row sharded across the mesh when the vocabulary divides evenly."""
+        import ttnn
+
+        ids, mask = self._embedding_inputs(ids_pad)
+        if mask is None:
+            tok = _to_dev_rep(self.dev, ids, self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            mask_dev = None
+        else:
+            kw = dict(device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(self.dev, dim=0))
+            tok = ttnn.from_torch(ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, **kw)
+            mask_dev = ttnn.from_torch(mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, **kw)
+        out = self._embedding(tok, mask_dev)
+        ttnn.deallocate(tok)
+        if mask_dev is not None:
+            ttnn.deallocate(mask_dev)
+        return out
+
+    def warm_up_steps(self, *, record=True):
+        if self._decode_trace.inputs:
+            yield "releasing the previous decode traces", self._decode_trace.release
+        rates = (rate for rate, _ in self._decode_trace.rates)
+        starts = {p for rate in rates for p in groups_starts(rate, self.max_seq)}
+        steps = warm_up_steps(
+            reset=self.reset, prefill=self._prefill, decode=self._decode_eager, limit=self.max_seq, vocab=self.vocab,
+            starts=sorted(starts | {PROMPT_LENGTHS[-1]}),
         )
+        yield from self._decode_trace.warm_eager(steps)
+        if self.use_trace and not self._decode_trace._trace_failed:
+            yield "preparing the decode traces", lambda: self._decode_trace.warm(
+                prefill=self._prefill, reset=self.reset, eager=self._decode_eager, record=record,
+            )
 
     def _prefill(self, token_ids: list[int]) -> int:
         *earlier, (start, _, rows) = prompt_pieces(len(token_ids), self.max_seq)
         for first, count, piece_rows in earlier:
             self._prefill_step(token_ids[first:first + count], first, piece_rows, last=False)
-        return self._prefill_step(token_ids[start:], start, rows)
+        token = self._prefill_step(token_ids[start:], start, rows)
+        for _, _, _, attn, _, _, _ in self.layers:
+            if attn.decode_tail is not None:
+                attn.decode_tail.seed(attn._tail_kv, attn._tail_g, len(token_ids))
+        return token
 
     def _prefill_step(self, token_ids: list[int], start_pos: int, t_pad: int, *, last: bool = True) -> int | None:
         """Run one piece of a prompt through the layers. The caches carry over to the next piece."""
@@ -1406,13 +1506,11 @@ class DeepSeekV41StrataHost:
         last_t = ttnn.to_layout(last_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(last_rm)
         return self._lm_head_argmax(last_t)
 
-    def _decode_step(self, tok_id: int, pos: int) -> int:
+    def _decode_layers(self, h0, pos, *, hashes=None, decode=None):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
-        hashes = self.engram_provider.compute_hashes([tok_id], pos) if self.engram_provider is not None else None
-        h0 = self._embed_tokens_npu([tok_id])
         h0_rm = ttnn.to_layout(h0, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(h0)
         h4_rm = ttnn.concat([h0_rm] * self.hc_mult, dim=2); ttnn.deallocate(h0_rm)
         hyper = ttnn.to_layout(h4_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(h4_rm)
@@ -1422,9 +1520,12 @@ class DeepSeekV41StrataHost:
         shared = SharedKVState()
 
         for lid, (eng, mhc_attn, attn_nw, attn, mhc_ffn, ffn_nw, moe) in enumerate(self.layers):
-            if eng is not None and hashes is not None:
-                e_rows = self.engram_provider.lookup_rows_bf16(lid, hashes[:, self.engram_idx_map[lid], :], 1)
-                e_dev = _to_dev_rep(self.dev, e_rows, self.chips)
+            if eng is not None:
+                if decode is not None:
+                    e_dev = ttnn.to_layout(decode.engrams[lid], ttnn.TILE_LAYOUT)
+                else:
+                    e_rows = self.engram_provider.lookup_rows_bf16(lid, hashes[:, self.engram_idx_map[lid], :], 1)
+                    e_dev = _to_dev_rep(self.dev, e_rows, self.chips)
                 hyper = eng.forward_decode(hyper, e_dev)
                 ttnn.deallocate(e_dev)
 
@@ -1433,7 +1534,7 @@ class DeepSeekV41StrataHost:
             if own_pre:
                 ttnn.deallocate(pre_mix)
             x_an = tp4.fast_rms_norm(x_a, attn_nw, self.eps); ttnn.deallocate(x_a)
-            ao = attn.forward(ops.rows(x_an, 1), 1, pos, shared); ttnn.deallocate(x_an)
+            ao = attn.forward(ops.rows(x_an, 1), 1, pos, shared, decode=decode); ttnn.deallocate(x_an)
             hyper = mhc_attn.inject_decode(hyper, ao, post_a, comb_a)
 
             ffn_pre, post_f, comb_f = mhc_ffn.compute_mixes_decode(hyper)
@@ -1452,7 +1553,20 @@ class DeepSeekV41StrataHost:
         ttnn.deallocate(hyper)
         if own_pre:
             ttnn.deallocate(pre_mix)
-        return self._lm_head_argmax(h_fin)
+        return h_fin
+
+    def _decode_eager(self, tok_id, pos):
+        hashes = self.engram_provider.compute_hashes([tok_id], pos) if self.engram_provider is not None else None
+        return self._lm_head_argmax(self._decode_layers(self._embed_tokens_npu([tok_id]), pos, hashes=hashes))
+
+    def _decode_body(self, inputs):
+        h0 = self._embedding(inputs.ids, inputs.embed_mask)
+        return self._head_output(self._decode_layers(h0, 0, decode=inputs))
+
+    def _decode_step(self, tok_id: int, pos: int) -> int:
+        if self._decode_trace.traces:
+            return self._decode_trace.replay(tok_id, pos)
+        return self._decode_eager(tok_id, pos)
 
     def generate(self, prompt_ids: list[int], *, max_new: int = 128, stop_ids: set[int] | None = None) -> tuple[list[int], dict]:
         import ttnn
@@ -1465,6 +1579,7 @@ class DeepSeekV41StrataHost:
 
         out = [nxt]
         stops = stop_ids or set()
+        before = self._decode_trace._trace_replays
         t_dec0 = time.perf_counter()
         pos = len(prompt_ids)
         while len(out) < max_new:
@@ -1483,21 +1598,8 @@ class DeepSeekV41StrataHost:
             "pp_tok_s": round(len(prompt_ids) / max(t_pp, 1e-6), 2),
             "tg_tok_s": round(n_dec / max(t_dec, 1e-6), 2) if n_dec > 0 else 0.0,
             "dec_s": round(t_dec, 3),
+            **self._decode_trace.stats(before),
         }
-
-
-def _open_mesh(chips: int):
-    from . import bh_tp4_ops as tp4
-
-    return tp4.open_mesh(chips=chips, trace_region_size=0), (chips > 1)
-
-
-def _close_mesh(dev, is_mesh: bool) -> None:
-    import ttnn
-    if is_mesh:
-        ttnn.close_mesh_device(dev)
-    else:
-        ttnn.close_device(dev)
 
 
 def _sample_hwmon_w() -> dict[int, float]:
@@ -1607,6 +1709,7 @@ def main() -> None:
     os.environ.setdefault("STRATA_CCL_MODE", "ag_r4")
     os.environ.setdefault("STRATA_CCL_L1", "1")
     from transformers import AutoTokenizer
+    from . import bh_tp4_ops as tp4
 
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--store", type=Path, required=True)
@@ -1614,6 +1717,7 @@ def main() -> None:
     ap.add_argument("--chips", type=int, default=4)
     ap.add_argument("--max-seq", type=int, default=2048)
     ap.add_argument("--max-layers", type=int, default=None)
+    ap.add_argument("--no-trace", action="store_true")
     ap.add_argument("--prompt", type=str, default=None)
     ap.add_argument("--max-new", type=int, default=64)
     ap.add_argument("--bench", action="store_true")
@@ -1630,14 +1734,23 @@ def main() -> None:
     engram_prov = HostMmapEngramProvider(store.cfg, tok, args.engram_dir, max_seq=args.max_seq) if args.engram_dir else None
 
     server_stop.exit_on_sigterm()
-    dev, is_mesh = _open_mesh(args.chips)
-    try:
-        runner = DeepSeekV41StrataHost(
-            store, dev, chips=args.chips, max_seq=args.max_seq,
-            engram_provider=engram_prov, max_layers=args.max_layers,
+
+    def load(dev, trace):
+        return DeepSeekV41StrataHost(
+            store, dev, chips=args.chips, max_seq=args.max_seq, engram_provider=engram_prov,
+            max_layers=args.max_layers, use_trace=trace,
         )
+
+    def open_device(region):
+        return tp4.open_mesh(chips=args.chips, trace_region_size=region)
+
+    with ExitStack() as stack:
+        if engram_prov is not None:
+            stack.callback(engram_prov.close)
+        runner = stack.enter_context(warmed_model(
+            load, open_device, chips=args.chips, trace_region=96 << 20, requested=not args.no_trace, warm=args.serve,
+        ))
         if args.serve:
-            server_warmup.warm_up(runner.warm_up_steps())
             _serve_openai(runner, tok, args.model_name, args.host, args.port)
             return
         if args.prompt is not None:
@@ -1703,10 +1816,6 @@ def main() -> None:
             if args.bench_out:
                 args.bench_out.parent.mkdir(parents=True, exist_ok=True)
                 args.bench_out.write_text(json.dumps(rec, indent=2) + "\n")
-    finally:
-        if engram_prov is not None:
-            engram_prov.close()
-        _close_mesh(dev, is_mesh)
 
 
 if __name__ == "__main__":

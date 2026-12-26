@@ -57,7 +57,7 @@ COMMON = {
 SIZES = dict(CFG, vocab_size=VOCAB, num_hidden_layers=3, hc_mult=4, hc_eps=1e-6, hc_sinkhorn_iters=20)
 
 
-def deepseek(dev, monkeypatch):
+def deepseek(dev, monkeypatch, *, use_trace=False, engram_provider=None):
     from tt_strata.runners import deepseek_v41_runner as r
 
     monkeypatch.setattr(r, "BlackholeDeepSeekV41MoE", Matrix)
@@ -70,11 +70,17 @@ def deepseek(dev, monkeypatch):
         **COMMON, "indexer.wk.weight": (128, D), "indexer.k_norm.weight": (128,), "indexer.wq_b.weight": (4 * 128, LORA),
         "indexer.weights_proj.weight": (4, H),
     }
-    host = r.DeepSeekV41StrataHost(Store(cfg, shapes), dev, chips=1, max_seq=MAX_SEQ, attn_fmt="bf16")
+    if engram_provider is not None:
+        cfg["engram_layer_ids"] = [0]
+        shapes.update({"engram.wkv.weight": (5 * H, 32), "engram.q_weight": (4, H), "engram.k_weight": (4, H)})
+    host = r.DeepSeekV41StrataHost(
+        Store(cfg, shapes), dev, chips=1, max_seq=MAX_SEQ, attn_fmt="bf16",
+        use_trace=use_trace, engram_provider=engram_provider,
+    )
     return host, host._prefill, host._decode_step
 
 
-def intellect(dev, monkeypatch):
+def intellect(dev, monkeypatch, *, use_trace=False):
     from tt_strata.runners import intellect4_runner as r
 
     class ByRate(Store):
@@ -86,12 +92,17 @@ def intellect(dev, monkeypatch):
                 return (torch.randn(rate, D * (2 if lid == 1 else 1), generator=self.rng) * 0.2).to(torch.bfloat16)
             return super().get_layer(lid, name)
 
+    if use_trace:
+        from tt_strata.runners import bh_tp4_ops as tp4
+
+        head = tp4.sharded_col_lm_head
+        monkeypatch.setattr(tp4, "sharded_col_lm_head", lambda dev, w, fmt, chips: head(dev, w[:VOCAB], fmt, chips))
     monkeypatch.setattr(r, "BlackholeDeepseekV4MoE", Matrix)
     monkeypatch.setattr(r, "_build_dsv4_rope_dev", lambda dev, chips, cfg, max_seq: rope(r, dev, {4, 128}))
     kinds = ["sliding_attention", "compressed_sparse_attention", "heavily_compressed_attention"]
     cfg = dict(SIZES, layer_types=kinds, compress_rates=dict(zip(kinds, (0, 4, 128))))
     shapes = {**COMMON, "hc_head_fn": (4, 4 * H), "hc_head_base": (4,), "hc_head_scale": (1,)}
-    host = r.Intellect4StrataHost(ByRate(cfg, shapes), dev, chips=1, max_seq=MAX_SEQ, attn_fmt="bf16")
+    host = r.Intellect4StrataHost(ByRate(cfg, shapes), dev, chips=1, max_seq=MAX_SEQ, attn_fmt="bf16", use_trace=use_trace)
     return host, host.prefill, host.decode_step
 
 
