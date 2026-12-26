@@ -1417,12 +1417,18 @@ def transcode_ep4_slices_to_tp4i_arrays(
 
 def check_sidecar_size(path: Path, meta: dict[str, Any]) -> None:
     """Refuse a file that ends before its last tensor, as an interrupted write leaves it."""
-    end = 0
+    ranges = []
     for name in ("gu", "gu_meta", "dn", "dn_meta"):
         tensor = meta["tensors"][name]
-        if tensor["nbytes"] != math.prod(tensor["shape"]):
+        start, length = tensor["off"], tensor["nbytes"]
+        if start < 0 or length < 0 or length != math.prod(tensor["shape"]):
             raise ValueError(f"{path}: invalid {name} byte range")
-        end = max(end, tensor["off"] + tensor["nbytes"])
+        ranges.append((start, start + length, name))
+    end = 0
+    for start, stop, name in sorted(ranges):
+        if start < end:
+            raise ValueError(f"{path}: overlapping {name} byte range")
+        end = stop
     size = path.stat().st_size
     if size < end:
         raise ValueError(f"{path}: expected {end} bytes, found {size}")

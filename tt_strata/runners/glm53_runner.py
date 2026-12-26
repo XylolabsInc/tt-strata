@@ -115,14 +115,15 @@ def validate_expert_sharding(store: Glm53Store, chips: int, sharding: str, layer
 
         manifest = Path(f"{prefix}.json")
         ep_meta = Path(f"{prefix}.bh_ep{chips}.json")
-        has_mckp = Path(f"{prefix}.bin").is_file()
+        has_mckp = manifest.is_file() and Path(f"{prefix}.bin").is_file()
         has_ep = ep_meta.is_file() and Path(f"{prefix}.bh_ep{chips}.bin").is_file()
-        if not manifest.is_file() or not (has_mckp or has_ep):
-            raise ValueError(f"{prefix}: EP requires a .mckp.json manifest and either .mckp.bin or matching "
-                             f"EP{chips} sidecars. Restore them, or select --expert-sharding tp4_i with --mode tp4ep4.")
-        m = json.loads(manifest.read_text())
-        if (m["H"], m["I"], m["E"]) != (H, I, E):
-            raise ValueError(f"{manifest}: store shape differs from config.json. Restore the matching EP store.")
+        if not (has_mckp or has_ep):
+            raise ValueError(f"{prefix}: EP requires MCKP codes or a matching EP{chips} image. "
+                             "Restore them, or select --expert-sharding tp4_i with --mode tp4ep4.")
+        if manifest.is_file():
+            m = json.loads(manifest.read_text())
+            if (m["H"], m["I"], m["E"]) != (H, I, E):
+                raise ValueError(f"{manifest}: store shape differs from config.json. Restore the matching EP store.")
         if not has_mckp:
             from tt_strata.packers.prepack_glm53_bh_ep4 import sidecar_matches_mckp
 

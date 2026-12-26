@@ -33,9 +33,9 @@ def mckp_tp4i_shape(cfg: dict) -> dict:
     return shape
 
 
-def tp4i_source(prefix: Path, shape: dict) -> str:
+def tp4i_source(prefix: Path, shape: dict, *, report_fallback: bool = False) -> str:
     """Choose a compatible expert image from the current pack."""
-    from tt_strata.kernels.strata_moe_tp4i import CODEC_S2K, CODEC_S3K
+    from tt_strata.kernels.strata_moe_tp4i import CODEC_S2K, CODEC_S3K, check_sidecar_size
     from tt_strata.packers.prepack_glm53_bh_ep4 import ep4_codec_tables, sidecar_matches_mckp
 
     H, I, E, I_loc, banks = (shape[k] for k in ("H", "I_full", "E", "I_loc", "banks"))
@@ -53,13 +53,13 @@ def tp4i_source(prefix: Path, shape: dict) -> str:
                 raise ValueError("weight shape differs from config.json")
             if m.get("act_mode", "swiglu") != "swiglu" or m.get("group_size", 64) != 64:
                 raise ValueError("expected SwiGLU and group size 64")
-            nbytes = bp.stat().st_size
             if kind == "mckp":
                 records = m["records"]
                 if sorted(r["e"] for r in records) != list(range(E)) or any(r["codec"] not in codecs for r in records):
                     raise ValueError("expected one S2_K or S3_K record per expert")
-                if m["bytes"] != nbytes:
-                    raise ValueError("binary size differs from manifest")
+                end = max(r["off"] + sum(r["lens"]) for r in records)
+                if bp.stat().st_size < max(m.get("bytes", 0), end):
+                    raise ValueError("binary ends before the last record")
             else:
                 if not sidecar_matches_mckp(prefix, m):
                     raise ValueError("packed image is from different or unverified MCKP codes")
@@ -73,14 +73,16 @@ def tp4i_source(prefix: Path, shape: dict) -> str:
                         raise ValueError("TP4_I sidecar must contain an S2_K or S3_K codec per expert")
                 elif (H, I) != (4096, 2048) or E % 4:
                     raise ValueError("the EP4 conversion requires H=4096, I=2048, and E divisible by four")
+                check_sidecar_size(bp, m)
                 for name in ("gu", "dn", "gu_meta", "dn_meta"):
                     tensor = m["tensors"][name]
                     rows, width = (E * banks, 64) if name.endswith("_meta") else (m[f"{name}_r"], banks * m[f"{name}_wrow"])
-                    if (tensor["shape"] != [4, rows, width] or tensor["nbytes"] != 4 * rows * width
-                            or not 0 <= tensor["off"] <= nbytes - tensor["nbytes"]):
+                    if tensor["shape"] != [4, rows, width]:
                         raise ValueError(f"invalid {name} in packed image")
                 if kind == "bh_ep4":
                     ep4_codec_tables(bp, m)
+            if errors and report_fallback:
+                print(f"[TP4_I] {prefix.name}: using {kind} after rejecting {', '.join(errors)}", flush=True)
             return kind
         except (KeyError, OSError, TypeError, ValueError) as exc:
             errors.append(f"{jp.name} ({exc})")
@@ -94,7 +96,7 @@ def tp4i_source(prefix: Path, shape: dict) -> str:
 def pack_tp4i(prefix: Path, shape: dict, *, workers: int = 8) -> dict:
     from tt_strata.kernels.strata_moe_tp4i import pack_tp4i_from_mckp_file, read_tp4i_sidecar
 
-    source = tp4i_source(prefix, shape)
+    source = tp4i_source(prefix, shape, report_fallback=True)
     if source == "bh_tp4i":
         packed = read_tp4i_sidecar(prefix)
         # The routed-only S2_K/S3_K image stores whole down banks regardless of the worker split.

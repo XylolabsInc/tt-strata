@@ -122,7 +122,7 @@ def test_reject_missing_or_unsupported_tp4i_before_device(tmp_path):
         glm.validate_expert_sharding(store, 2, "tp4_i", [0])
     with pytest.raises(ValueError, match="Restore the .mckp.json/.mckp.bin pair"):
         glm.validate_expert_sharding(store, 4, "tp4_i", [0])
-    with pytest.raises(ValueError, match="EP requires a .mckp.json manifest"):
+    with pytest.raises(ValueError, match="EP requires MCKP codes or a matching EP4 image"):
         glm.validate_expert_sharding(store, 4, "ep", [0])
     store.cfg = cfg(width=1024)
     with pytest.raises(ValueError, match="I_loc >= 512.*--expert-sharding ep"):

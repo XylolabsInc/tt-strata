@@ -1882,6 +1882,7 @@ def pack_layer_from_mixed_store(
         except (KeyError, OSError, TypeError, ValueError) as exc:
             if not bin_path.is_file():
                 raise ValueError(f"{bh_ep_json}: {exc}") from exc
+            print(f"[strata] {bh_ep_json.name}: {exc}; packing MCKP codes on the host", flush=True)
         else:
             epm = meta
     if epm is not None:
@@ -1978,6 +1979,9 @@ def pack_layer_from_mixed_store(
                 "group_size": int(epm.get("group_size", 64)), "gt": int(epm.get("group_size", 64)) // TILE,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
+        if not bin_path.is_file():
+            raise FileNotFoundError(f"{bin_path}: EP image layout differs from the requested layout and MCKP codes are missing")
+        print(f"[strata] {bh_ep_json.name}: EP image layout differs; packing MCKP codes on the host", flush=True)
 
     if gu_ps is None:
         gu_ps = default_gu_ps(pairs * TILE, banks)
@@ -1991,9 +1995,9 @@ def pack_layer_from_mixed_store(
 
     if not manifest:
         raise FileNotFoundError(f"{meta_path}: required when no matching EP{chips} image is available")
+    if "bytes" in manifest and bin_path.stat().st_size < int(manifest["bytes"]):
+        raise ValueError(f"{bin_path}: binary ends before the size declared in the manifest")
     raw_bytes = bin_path.read_bytes()
-    if "bytes" in manifest and len(raw_bytes) != int(manifest["bytes"]):
-        raise ValueError(f"{bin_path}: binary size differs from manifest")
     recs_by_e = {int(r["e"]): r for r in manifest["records"]}
 
     def _unbitpack(buf: memoryview, n_elems: int, codec: int) -> torch.Tensor:
