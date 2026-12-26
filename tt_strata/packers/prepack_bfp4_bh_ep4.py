@@ -13,11 +13,12 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 from pathlib import Path
 import time
 
 import numpy as np
+
+from tt_strata.packers.ling32_store_state import atomic_write, portable_pack_id, store_lock
 
 TILE = 32
 BFP4_TB = 576
@@ -61,8 +62,16 @@ def prepack_one(bin_path: Path, *, H: int, I: int, E: int, dn_cpb: int = 10, gu_
     ps_sfx = "" if gu_ps == 1 else f"_ps{gu_ps}"
     out_json = Path(f"{stem}.bh_ep4{ps_sfx}.json")
     out_bin = Path(f"{stem}.bh_ep4{ps_sfx}.bin")
-    if out_json.exists() and out_bin.exists():
-        return f"skip {bin_path.name}"
+    pack_id = portable_pack_id(bin_path.parent.parent) if bin_path.parent.name == "experts" else None
+    if out_json.is_file() and out_bin.is_file():
+        try:
+            meta = json.loads(out_json.read_bytes())
+            expected = {"H": H, "I": I, "E": E, "dn_cpb": dn_cpb, "gu_ps": gu_ps, "pack_id": pack_id}
+            size = sum(t["nbytes"] for t in meta["tensors"].values())
+            if all(meta.get(k) == v for k, v in expected.items()) and out_bin.stat().st_size == size:
+                return f"skip {bin_path.name}"
+        except (KeyError, TypeError, ValueError):
+            pass
 
     t0 = time.perf_counter()
     assert E % CHIPS == 0
@@ -163,24 +172,26 @@ def prepack_one(bin_path: Path, *, H: int, I: int, E: int, dn_cpb: int = 10, gu_
     dn_stack = np.ascontiguousarray(np.stack([_pad_w(x[2], dn_wrow) for x in ranks], axis=0))
     dnm_stack = np.ascontiguousarray(np.stack([x[3] for x in ranks], axis=0))
 
-    tmp_bin = Path(f"{stem}.bh_ep4{ps_sfx}.bin.tmp")
     offsets = {}
     pos = 0
-    with open(tmp_bin, "wb") as f:
-        for name, arr in [("gu", gu_stack), ("gu_meta", gum_stack), ("dn", dn_stack), ("dn_meta", dnm_stack)]:
-            b = memoryview(arr).cast("B")
-            f.write(b)
-            offsets[name] = {"off": pos, "nbytes": len(b), "shape": list(arr.shape)}
-            pos += len(b)
-    os.replace(tmp_bin, out_bin)
+
+    def write_image(temp):
+        nonlocal pos
+        with temp.open("wb") as f:
+            for name, arr in [("gu", gu_stack), ("gu_meta", gum_stack), ("dn", dn_stack), ("dn_meta", dnm_stack)]:
+                b = memoryview(arr).cast("B")
+                if f.write(b) != len(b):
+                    raise OSError(f"Short write to {temp}")
+                offsets[name] = {"off": pos, "nbytes": len(b), "shape": list(arr.shape)}
+                pos += len(b)
+
+    atomic_write(out_bin, write_image)
     meta = {
         "H": H, "I": I, "E": E, "banks": BANKS, "chips": CHIPS, "dn_cpb": dn_cpb, "gu_ps": gu_ps,
         "gu_r": GU_R, "dn_r": DN_R, "gu_wrow": gu_wrow, "dn_wrow": dn_wrow,
-        "tensors": offsets,
+        "tensors": offsets, "pack_id": pack_id,
     }
-    tmp_json = Path(f"{stem}.bh_ep4{ps_sfx}.json.tmp")
-    tmp_json.write_text(json.dumps(meta, indent=2))
-    os.replace(tmp_json, out_json)
+    atomic_write(out_json, lambda p: p.write_text(json.dumps(meta, indent=2)))
     return f"ok {bin_path.name} ({pos / 1e9:.2f} GB) in {time.perf_counter() - t0:.1f}s"
 
 
@@ -196,11 +207,15 @@ def main():
     args = ap.parse_args()
 
     t0 = time.perf_counter()
-    files = sorted(Path(args.experts_dir).glob("layer_*.bfp4.bin"))
-    print(f"Pre-packing {len(files)} BFP4_R layers -> .bh_ep4 (H={args.H}, I={args.I}, E={args.E}) with {args.workers} workers...", flush=True)
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for msg in pool.map(lambda p: prepack_one(p, H=args.H, I=args.I, E=args.E, dn_cpb=args.dn_cpb, gu_ps=args.gu_ps), files):
-            print(" ", msg, flush=True)
+    experts = Path(args.experts_dir)
+    root = experts.parent if experts.name == "experts" else experts
+    with store_lock(root):
+        portable_pack_id(root)
+        files = sorted(experts.glob("layer_*.bfp4.bin"))
+        print(f"Pre-packing {len(files)} BFP4_R layers -> .bh_ep4 (H={args.H}, I={args.I}, E={args.E}) with {args.workers} workers...", flush=True)
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for msg in pool.map(lambda p: prepack_one(p, H=args.H, I=args.I, E=args.E, dn_cpb=args.dn_cpb, gu_ps=args.gu_ps), files):
+                print(" ", msg, flush=True)
     print(f"DONE {len(files)} layers in {time.perf_counter() - t0:.1f}s", flush=True)
 
 

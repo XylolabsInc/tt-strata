@@ -1,0 +1,71 @@
+{
+  "source_revision": "d19a803a0d8edcc790151d26cad558a73b6dc556",
+  "original_revision": "ff099487f6f57165e6fa9386ad61fddfafc78b76",
+  "moe_layers": [2, 41],
+  "expert_shape": [512, 3317760],
+  "expert_dtype": "U8",
+  "dense": {
+    "global": {
+      "model.word_embeddings.weight": ["BF16", 157184, 2560],
+      "model.norm.weight": ["F32", 2560],
+      "lm_head.weight": ["BF16", 157184, 2560]
+    },
+    "dense_kda": {
+      "attention.A_log": ["F32", 32],
+      "attention.b_proj.weight": ["F32", 32, 2560],
+      "attention.dt_bias": ["F32", 4096],
+      "attention.f_proj.weight": ["BF16", 4096, 2560],
+      "attention.g_proj.weight": ["BF16", 4096, 2560],
+      "attention.k_conv1d.weight": ["F32", 4096, 1, 4],
+      "attention.k_proj.weight": ["BF16", 4096, 2560],
+      "attention.o_norm.weight": ["F32", 128],
+      "attention.o_proj.weight": ["BF16", 2560, 4096],
+      "attention.q_conv1d.weight": ["F32", 4096, 1, 4],
+      "attention.q_proj.weight": ["BF16", 4096, 2560],
+      "attention.v_conv1d.weight": ["F32", 4096, 1, 4],
+      "attention.v_proj.weight": ["BF16", 4096, 2560],
+      "input_layernorm.weight": ["F32", 2560],
+      "mlp.down_proj.weight": ["BF16", 2560, 6144],
+      "mlp.gate_proj.weight": ["BF16", 6144, 2560],
+      "mlp.up_proj.weight": ["BF16", 6144, 2560],
+      "post_attention_layernorm.weight": ["F32", 2560]
+    },
+    "moe_kda": {
+      "attention.A_log": ["F32", 32],
+      "attention.b_proj.weight": ["F32", 32, 2560],
+      "attention.dt_bias": ["F32", 4096],
+      "attention.f_proj.weight": ["BF16", 4096, 2560],
+      "attention.g_proj.weight": ["BF16", 4096, 2560],
+      "attention.k_conv1d.weight": ["F32", 4096, 1, 4],
+      "attention.k_proj.weight": ["BF16", 4096, 2560],
+      "attention.o_norm.weight": ["F32", 128],
+      "attention.o_proj.weight": ["BF16", 2560, 4096],
+      "attention.q_conv1d.weight": ["F32", 4096, 1, 4],
+      "attention.q_proj.weight": ["BF16", 4096, 2560],
+      "attention.v_conv1d.weight": ["F32", 4096, 1, 4],
+      "attention.v_proj.weight": ["BF16", 4096, 2560],
+      "input_layernorm.weight": ["F32", 2560],
+      "mlp.gate.expert_bias": ["F32", 512],
+      "mlp.gate.weight": ["F32", 512, 2560],
+      "mlp.shared_experts.down_proj.weight": ["BF16", 2560, 768],
+      "mlp.shared_experts.gate_proj.weight": ["BF16", 768, 2560],
+      "mlp.shared_experts.up_proj.weight": ["BF16", 768, 2560],
+      "post_attention_layernorm.weight": ["F32", 2560]
+    },
+    "moe_mla": {
+      "attention.dense.weight": ["BF16", 2560, 4096],
+      "attention.g_proj.weight": ["F32", 32, 2560],
+      "attention.kv_a_layernorm.weight": ["F32", 512],
+      "attention.kv_a_proj_with_mqa.weight": ["BF16", 576, 2560],
+      "attention.kv_b_proj.weight": ["BF16", 8192, 512],
+      "attention.q_proj.weight": ["BF16", 6144, 2560],
+      "input_layernorm.weight": ["F32", 2560],
+      "mlp.gate.expert_bias": ["F32", 512],
+      "mlp.gate.weight": ["F32", 512, 2560],
+      "mlp.shared_experts.down_proj.weight": ["BF16", 2560, 768],
+      "mlp.shared_experts.gate_proj.weight": ["BF16", 768, 2560],
+      "mlp.shared_experts.up_proj.weight": ["BF16", 768, 2560],
+      "post_attention_layernorm.weight": ["F32", 2560]
+    }
+  }
+}

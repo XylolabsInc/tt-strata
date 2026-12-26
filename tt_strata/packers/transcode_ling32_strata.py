@@ -44,6 +44,7 @@ import torch
 from safetensors.torch import save_file
 
 from tt_strata.format.tensix_format import bfp4_tiles_bytes
+from tt_strata.packers.ling32_store_state import store_lock
 from tt_strata.runners import paths as _paths
 
 REVISION = "d19a803a0d8edcc790151d26cad558a73b6dc556"
@@ -309,10 +310,17 @@ def main():
         return
 
     store = Path(args.out_store)
-    (store / "dense").mkdir(parents=True, exist_ok=True)
-    (store / "experts").mkdir(parents=True, exist_ok=True)
+    with store_lock(store):
+        transcode_store(store, args)
+
+
+def transcode_store(store: Path, args) -> None:
     state_path = store / "pack_state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {"s1_done": False, "done_entries": []}
+    if "source" in state:
+        raise ValueError(f"Refusing to transcode into a Ling32 direct store: {store}")
+    (store / "dense").mkdir(exist_ok=True)
+    (store / "experts").mkdir(exist_ok=True)
 
     src = VirtualStrataSource(args.local_parts_dir or None)
     print(f"[LING32] Source total={src.total_size/1e9:.2f} GB ({'local' if args.local_parts_dir else 'direct HTTP stream'})", flush=True)
