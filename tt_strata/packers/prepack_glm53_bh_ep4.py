@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""0-chip offline pre-packer: converts GLM-5.3-Flash .mckp.bin/.json -> ready-to-DMA .bh_ep4.bin/.json.
+"""Offline GLM-5.3-Flash and Hydra pre-packer for EP4 and TP4_I.
 
 Produces BIT-EXACT 8-bank Blackhole EP4 DRAM images (4 ranks: e % 4 == r) matching
 strata_moe.pack_layer_from_mixed_store(chips=4, H=4096, I=2048, E=288, dn_cpb=10).
+With --sharding tp4_i, writes the same width-sharded buffers as direct .mckp loading.
 """
 
 from __future__ import annotations
@@ -94,11 +95,11 @@ def pack_scales_u16_fast(sc_ng: np.ndarray) -> np.ndarray:
     return np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
 
 
-def prepack_one_layer(mckp_json: Path, workers: int = 12) -> bool:
+def prepack_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool = True) -> bool:
     stem = str(mckp_json)[:-5]
     out_json = Path(f"{stem}.bh_ep4.json")
     out_bin = Path(f"{stem}.bh_ep4.bin")
-    if out_json.exists() and out_bin.exists():
+    if resume and out_json.exists() and out_bin.exists():
         return False
 
     t0 = time.perf_counter()
@@ -234,19 +235,135 @@ def prepack_one_layer(mckp_json: Path, workers: int = 12) -> bool:
     return True
 
 
+def ep4_codec_tables(path: Path, meta: dict):
+    """Map only the metadata tables and verify the routed codec of each local expert."""
+    E = int(meta["E"])
+    tables = []
+    for name in ("gu_meta", "dn_meta"):
+        spec = meta["tensors"][name]
+        tables.append(np.memmap(path, dtype=np.uint32, mode="r", offset=spec["off"], shape=(CHIPS, E, BANKS, 16)))
+    local = np.arange(E) % CHIPS
+    gu_codecs, dn_codecs = (m[local, np.arange(E), :, 0] for m in tables)
+    if not (np.isin(gu_codecs, (2, 3)).all()
+            and np.array_equal(gu_codecs, dn_codecs)
+            and (gu_codecs == gu_codecs[:, :1]).all()):
+        raise ValueError(f"{path}: EP4 owner banks must have the same S2_K or S3_K codec per expert")
+    return tables, gu_codecs[:, 0].tolist()
+
+
+def transcode_ep4_to_tp4i(prefix: Path, shape: dict, *, workers: int = 8) -> dict:
+    """Split the GLM EP4 image into TP4_I banks using its packed code planes and scales."""
+    import torch
+
+    from tt_strata.kernels.strata_moe_tp4i import CODEC_S3K, U32_TILE, _assemble_tp4i_banks
+
+    H = shape["H"]
+    meta = json.loads(Path(f"{prefix}.bh_ep4.json").read_text())
+    path = Path(f"{prefix}.bh_ep4.bin")
+    (gm, dm), codecs = ep4_codec_tables(path, meta)
+    raw = np.memmap(path, dtype=np.uint8, mode="r")
+
+    def banks(projection):
+        spec = meta["tensors"][projection]
+        data = raw[spec["off"]:spec["off"] + spec["nbytes"]]
+        rows, width = (int(meta[f"{projection}_{key}"]) for key in ("r", "wrow"))
+        return data.reshape(CHIPS, rows, BANKS, width).transpose(0, 2, 1, 3).reshape(CHIPS, BANKS, -1)
+
+    gu, dn = banks("gu"), banks("dn")
+    src_cols = 2 * shape["I_full"] // (BANKS * TILE)  # 16 gate/up tiles per EP4 bank
+    dst_cols = src_cols // CHIPS                     # 4 gate/up tiles per TP4_I bank
+    dn_cols = H // (BANKS * TILE)
+
+    def groups(bank, offset, count, cols, page_bytes):
+        stop = offset + count * cols * page_bytes
+        return bank[offset:stop].reshape(count, cols, page_bytes)
+
+    def blob(array):
+        return torch.from_numpy(np.array(array, copy=True, order="C").reshape(-1))
+
+    def expert(e):
+        owner, shift = e % CHIPS, e % BANKS
+        codec = codecs[e]
+        kt = H // TILE
+        per_rank = []
+        for rank in range(CHIPS):
+            gate_up, down = [], []
+            half = rank % 2
+            for bank in range(BANKS):
+                logical = (bank - shift) % BANKS
+                # Each intermediate slice takes two consecutive EP4 banks, after undoing the expert's bank rotation.
+                bank_group, part = divmod(logical, CHIPS)
+                src = (rank * (BANKS // CHIPS) + bank_group + shift) % BANKS
+                cols = slice(part * dst_cols, (part + 1) * dst_cols)
+                _, w, s, h = gm[owner, e, src, :4]
+                data = gu[owner, src]
+                wl = groups(data, w, kt // 16, src_cols, U32_TILE)[:, cols]
+                sc = groups(data, s, H // 2048, src_cols, 2048)[:, cols]
+                hi = groups(data, h, kt // 32, src_cols, U32_TILE)[:, cols] if codec == CODEC_S3K else None
+                gate_up.append((codec, blob(wl), blob(sc), blob(hi) if hi is not None else None))
+
+                _, w, s, h = dm[owner, e, bank, :4]
+                data = dn[owner, bank]
+                wl = groups(data, w, CHIPS, dn_cols, U32_TILE)[rank]
+                # Compact scales have two row faces of 16 groups each. Keep 8 rows from each column face.
+                sc = groups(data, s, 1, dn_cols, 2048).reshape(dn_cols, 2, 2, 16, 32)
+                sc = sc[:, rank // 2, :, half * 8:(half + 1) * 8]
+                hi = None
+                if codec == CODEC_S3K:
+                    # For IT=16, the high plane puts two output columns in each word, 16 bits each.
+                    plane = groups(data, h, 2, dn_cols, U32_TILE)[rank // 2].reshape(-1, 2, 1024, 4)
+                    hi = plane[:, :, :, half * 2:(half + 1) * 2].transpose(0, 2, 1, 3)
+                down.append((codec, blob(wl), blob(sc), blob(hi) if hi is not None else None))
+            per_rank.append((gate_up, down))
+        return per_rank
+
+    return _assemble_tp4i_banks(shape, codecs, codecs, expert, workers=workers)
+
+
+def prepack_tp4i_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool = True) -> bool:
+    from tt_strata.kernels.strata_moe_tp4i import pack_tp4i_from_mckp_file, write_tp4i_sidecar
+
+    prefix = mckp_json.with_suffix("")
+    meta = json.loads(mckp_json.read_text())
+    out_json, out_bin = Path(f"{prefix}.bh_tp4i.json"), Path(f"{prefix}.bh_tp4i.bin")
+    if resume and out_json.is_file() and out_bin.is_file():
+        existing = json.loads(out_json.read_text())
+        codecs = [r["codec"] for r in sorted(meta["records"], key=lambda r: r["e"])]
+        if (existing["H"], existing["I_full"], existing["E"], existing["codecs"]) != (
+            meta["H"], meta["I"], meta["E"], codecs,
+        ):
+            raise ValueError(f"{out_json}: TP4_I image uses another shape or codec plan. Use --no-resume to rebuild.")
+        return False
+
+    t0 = time.perf_counter()
+    packed = pack_tp4i_from_mckp_file(
+        prefix, H=int(meta["H"]), I_full=int(meta["I"]), E=int(meta["E"]), chips=CHIPS,
+        banks=BANKS, gu_ps=None, dn_cpb=10, act_mode="swiglu", workers=workers,
+    )
+    out_json.unlink(missing_ok=True)
+    bin_path, _ = write_tp4i_sidecar(prefix, packed)
+    print(f"[PREPACK TP4_I] {mckp_json.name} -> {bin_path.name} "
+          f"({bin_path.stat().st_size / 1e9:.2f} GB) in {time.perf_counter() - t0:.1f}s", flush=True)
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--experts-dir", default=str(Path(_paths.default_store_dir("glm53_store")) / "experts"))
     ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--sharding", choices=("ep", "tp4_i"), default="ep")
+    ap.add_argument("--no-resume", action="store_true", help="Rebuild completed sidecars")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
     jsons = sorted(Path(args.experts_dir).glob("layer_*.mckp.json"))
+    prepack = prepack_tp4i_one_layer if args.sharding == "tp4_i" else prepack_one_layer
     done = 0
     for jp in jsons:
-        if prepack_one_layer(jp, workers=args.workers):
+        if prepack(jp, workers=args.workers, resume=not args.no_resume):
             done += 1
-    print(f"[PREPACK EP4 DONE] packed {done}/{len(jsons)} layers in {time.perf_counter() - t0:.1f}s", flush=True)
+    layout = "TP4_I" if args.sharding == "tp4_i" else "EP4"
+    print(f"[PREPACK {layout} DONE] packed {done}/{len(jsons)} layers in {time.perf_counter() - t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 """Full 45-Layer 4-Chip Blackhole Strata Runner for zai-org/GLM-5.3-Flash (glm5_next, 328 GB FP8 -> 104.7 GiB MCKP_2.55).
 
 Supports:
+  - --mode tp4ep4 : 1 x MeshShape(1, 4), with EP4 or optional TP4_I routed experts.
   - --mode tp2pp2 : 2 x MeshShape(1, 2) (Board A [0,1]: L0..21 + embed, ~25.5 GiB/chip;
                     Board B [2,3]: L22..44 + hyper_head + norm + lm_head, ~26.0 GiB/chip) + 1 x 32 KiB SHM hop!
   - --mode pp4    : 4 x single-chip p150 ([11, 11, 11, 12], ~26.8 GiB/chip) + 3 x 32 KiB SHM hops.
@@ -53,6 +54,83 @@ PREFIX = "model.language_model."
 MD_DIR = _paths.mesh_graph_descriptor_dir()
 
 
+def _expert_dims(cfg: dict) -> tuple[int, int, int]:
+    return int(cfg["hidden_size"]), int(cfg["moe_intermediate_size"]), int(cfg["n_routed_experts"])
+
+
+def _tp4i_shape(cfg: dict) -> dict:
+    from tt_strata.kernels.strata_moe_tp4i import MAX_PREFILL_BUCKETS, validate_tp4i_shape
+
+    H, I, E = _expert_dims(cfg)
+    shape = validate_tp4i_shape(H, I, E, 4, dn_cpb=int(os.environ.get("STRATA_DN_CPB", "10")))
+    k = int(cfg["num_experts_per_tok"])
+    groups, top_groups = int(cfg.get("n_group", 1)), int(cfg.get("topk_group", 1))
+    if not (0 < top_groups <= groups and E % groups == 0 and E <= 512 and E % TILE == 0
+            and 0 < k <= min(16, top_groups * (E // groups))):
+        raise ValueError(f"unsupported routing shape E={E}, k={k}, n_group={groups}, topk_group={top_groups}")
+    if not shape["prefill_it_mod8_ok"] or shape["nc_max"] > 4 or E + 512 * k // TILE + 8 > MAX_PREFILL_BUCKETS:
+        raise ValueError(f"unsupported 512-row prefill for H={H}, I={I}, E={E}, k={k}, dn_cpb={shape['dn_cpb']}")
+    return shape
+
+
+def _tp4i_source(prefix: Path, shape: dict) -> str:
+    """Check expert manifests without reading the weight buffers."""
+    from tt_strata.kernels.strata_moe_tp4i import CODEC_S2K, CODEC_S3K, dn_layout_width
+
+    H, I, E, I_loc, banks = (shape[k] for k in ("H", "I_full", "E", "I_loc", "banks"))
+    codecs = (CODEC_S2K, CODEC_S3K)
+    errors = []
+    for kind in ("bh_tp4i", "mckp", "bh_ep4"):
+        stem = str(prefix) if kind == "mckp" else f"{prefix}.{kind}"
+        jp, bp = Path(f"{stem}.json"), Path(f"{stem}.bin")
+        if not (jp.is_file() and bp.is_file()):
+            continue
+        try:
+            m = json.loads(jp.read_text())
+            if (m["H"], m["I"], m["E"]) != (H, I_loc if kind == "bh_tp4i" else I, E):
+                raise ValueError("weight shape differs from config.json")
+            if m.get("act_mode", "swiglu") != "swiglu" or m.get("group_size", 64) != 64:
+                raise ValueError("expected SwiGLU and group size 64")
+            nbytes = bp.stat().st_size
+            if kind == "mckp":
+                records = m["records"]
+                if sorted(r["e"] for r in records) != list(range(E)) or any(r["codec"] not in codecs for r in records):
+                    raise ValueError("expected one S2_K or S3_K record per expert")
+                if m["bytes"] != nbytes:
+                    raise ValueError("binary size differs from manifest")
+            else:
+                if m["chips"] != 4 or m["banks"] != banks:
+                    raise ValueError("expected four chips and eight banks")
+                if kind == "bh_tp4i":
+                    cols = shape["bank_cols"]
+                    if (m["sharding"] != "tp4_i" or m["I_full"] != I or m["gu_ps"] != shape["gu_ps"]
+                            or dn_layout_width(m["dn_cpb"], cols) != dn_layout_width(shape["dn_cpb"], cols)):
+                        raise ValueError("TP4_I sidecar layout differs from the requested layout")
+                    if (len(m["codecs"]) != E or m.get("codecs_dn", m["codecs"]) != m["codecs"]
+                            or any(c not in codecs for c in m["codecs"])):
+                        raise ValueError("TP4_I sidecar must contain an S2_K or S3_K codec per expert")
+                elif (H, I) != (4096, 2048) or E % 4:
+                    raise ValueError("the EP4 conversion requires H=4096, I=2048, and E divisible by four")
+                for name in ("gu", "dn", "gu_meta", "dn_meta"):
+                    tensor = m["tensors"][name]
+                    rows, width = (E * banks, 64) if name.endswith("_meta") else (m[f"{name}_r"], banks * m[f"{name}_wrow"])
+                    if (tensor["shape"] != [4, rows, width] or tensor["nbytes"] != 4 * rows * width
+                            or not 0 <= tensor["off"] <= nbytes - tensor["nbytes"]):
+                        raise ValueError(f"invalid {name} in packed image")
+                if kind == "bh_ep4":
+                    from tt_strata.packers.prepack_glm53_bh_ep4 import ep4_codec_tables
+
+                    ep4_codec_tables(bp, m)
+            return kind
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            errors.append(f"{jp.name} ({exc})")
+    details = f" Rejected {', '.join(errors)}." if errors else ""
+    raise ValueError(
+        f"{prefix}: no compatible TP4_I source.{details} Restore the .mckp.json/.mckp.bin pair or "
+        "the original GLM EP4 files, or prepack with --sharding tp4_i."
+    )
+
+
 class Glm53Store:
     def __init__(self, store_dir: str | Path):
         self.root = Path(store_dir)
@@ -75,6 +153,63 @@ class Glm53Store:
     def expert_prefix(self, layer: int) -> Path:
         return self.root / f"experts/layer_{layer:02d}.mckp"
 
+    def pack_tp4i(self, layer: int, shape: dict) -> dict:
+        from tt_strata.kernels.strata_moe_tp4i import pack_tp4i_from_mckp_file, read_tp4i_sidecar
+
+        prefix = self.expert_prefix(layer)
+        source = _tp4i_source(prefix, shape)
+        if source == "bh_tp4i":
+            return read_tp4i_sidecar(prefix)
+        if source == "bh_ep4":
+            from tt_strata.packers.prepack_glm53_bh_ep4 import transcode_ep4_to_tp4i
+
+            return transcode_ep4_to_tp4i(prefix, shape)
+        return pack_tp4i_from_mckp_file(
+            prefix, H=shape["H"], I_full=shape["I_full"], E=shape["E"], chips=4, banks=shape["banks"],
+            gu_ps=shape["gu_ps"], dn_cpb=shape["dn_cpb"], act_mode="swiglu",
+        )
+
+
+def _resolve_expert_sharding(expert_sharding: str | None) -> str:
+    """The caller's choice, else STRATA_MOE_SHARDING, else ep."""
+    return expert_sharding or os.environ.get("STRATA_MOE_SHARDING", "").strip().lower() or "ep"
+
+
+def validate_expert_sharding(store: Glm53Store, chips: int, sharding: str, layers: list[int]) -> None:
+    """Check the requested layout on the host before opening a device."""
+    if sharding == "tp4_i":
+        if chips != 4:
+            raise ValueError("--expert-sharding tp4_i requires --mode tp4ep4 on four chips")
+        try:
+            shape = _tp4i_shape(store.cfg)
+        except ValueError as exc:
+            raise ValueError(f"Store shape is incompatible with TP4_I ({exc}). Use --expert-sharding ep.") from exc
+    elif sharding != "ep":
+        raise ValueError(f"Unknown --expert-sharding {sharding!r}. Use ep or tp4_i.")
+    H, I, E = _expert_dims(store.cfg)
+    for layer in layers:
+        if store.cfg["mlp_layer_types"][layer] != "sparse":
+            continue
+        prefix = store.expert_prefix(layer)
+        if sharding == "tp4_i":
+            _tp4i_source(prefix, shape)
+            continue
+
+        manifest = Path(f"{prefix}.json")
+        ep_meta = Path(f"{prefix}.bh_ep{chips}.json")
+        has_mckp = Path(f"{prefix}.bin").is_file()
+        has_ep = ep_meta.is_file() and Path(f"{prefix}.bh_ep{chips}.bin").is_file()
+        if not manifest.is_file() or not (has_mckp or has_ep):
+            raise ValueError(f"{prefix}: EP requires a .mckp.json manifest and either .mckp.bin or matching "
+                             f"EP{chips} sidecars. Restore them, or select --expert-sharding tp4_i with --mode tp4ep4.")
+        m = json.loads(manifest.read_text())
+        if (m["H"], m["I"], m["E"]) != (H, I, E):
+            raise ValueError(f"{manifest}: store shape differs from config.json. Restore the matching EP store.")
+        if not has_mckp:
+            m = json.loads(ep_meta.read_text())
+            if (m["H"], m["I"], m["E"], m.get("chips", chips)) != (H, I, E, chips):
+                raise ValueError(f"{ep_meta}: EP image differs from the requested shape. Restore the .mckp.bin file.")
+
 
 class Glm53StrataMoELayer:
     def __init__(self, host, layer_id: int):
@@ -82,19 +217,19 @@ class Glm53StrataMoELayer:
 
         st, dev, c = host.store, host.device, host.cfg
         self.host = host
-        self.dim = int(c["hidden_size"])
+        self.dim, I_exp, E_base = _expert_dims(c)
         self.k = int(c["num_experts_per_tok"])
         self.chips = host.chips
         self.limit = float(c.get("swiglu_limit", 10.0))
+        self.tp4i = host.expert_sharding == "tp4_i"
 
         p = f"{PREFIX}layers.{layer_id}.mlp."
-        E_base = int(c["n_routed_experts"])
-        I_exp = int(c["moe_intermediate_size"])
         w_sh_g = st.get(p + "shared_experts.gate_proj.weight")
         w_sh_u = st.get(p + "shared_experts.up_proj.weight")
         w_sh_d = st.get(p + "shared_experts.down_proj.weight")
         self.fuse_shared = (
-            os.environ.get("STRATA_FUSED_SHARED", "0") == "1"
+            not self.tp4i  # there the shared expert stays its own operation, whatever STRATA_FUSED_SHARED says
+            and os.environ.get("STRATA_FUSED_SHARED", "0") == "1"
             and os.environ.get("STRATA_FAST_ROUTER", "0") == "1"
             and int(w_sh_g.shape[0]) == I_exp
             and (self.k + 1) <= 16
@@ -120,12 +255,18 @@ class Glm53StrataMoELayer:
             fmt="bfp8",
             swiglu_limit=self.limit,
         )
-        self.P = sm.pack_layer_from_mixed_store(
-            dev, st.expert_prefix(layer_id),
-            H=self.dim, I=I_exp, E=E_base,
-            chips=self.chips, dn_cpb=10,
-            extra_bfp4_experts=extra_exps,
-        )
+        if self.tp4i:
+            from tt_strata.kernels.strata_moe_tp4i import upload_packed_layer
+
+            shape = _tp4i_shape(c)
+            self.P = upload_packed_layer(dev, st.pack_tp4i(layer_id, shape), dn_cpb_override=shape["dn_cpb"])
+        else:
+            self.P = sm.pack_layer_from_mixed_store(
+                dev, st.expert_prefix(layer_id),
+                H=self.dim, I=I_exp, E=E_base,
+                chips=self.chips, dn_cpb=10,
+                extra_bfp4_experts=extra_exps,
+            )
 
     def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None):
         import ttnn
@@ -134,7 +275,7 @@ class Glm53StrataMoELayer:
         ids_l1, w_l1 = self.router.route_row(x_row)
         _x_own_l1 = (x_row.memory_config().buffer_type != ttnn.BufferType.L1)
         x_l1 = ttnn.to_memory_config(x_row, ttnn.L1_MEMORY_CONFIG) if _x_own_l1 else x_row
-        kw = {"gu_exp_cpb": 4, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG, "swiglu_limit": self.limit}
+        kw = {"gu_exp_cpb": 8 if self.tp4i else 4, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG, "swiglu_limit": self.limit}
         k_use = self.k_decode
         if self.chips > 1:
             y = sm.moe_layer_ep(x_l1, self.P, ids_l1, w_l1, k_use, self.host.h128, reduce=reduce, **kw)
@@ -181,11 +322,13 @@ class Glm53StrataMoELayer:
         real_n = max(real_n, 4)  # fewer rows would need kernels of their own
         if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             from tt_strata.kernels import strata_moe_prefill as smp
-            ids_rm, w_rm = self.router.route_batch(x, real_n)
+            # Route a fixed tensor shape in TP4_I. The bucketer and scatter still use the real row count.
+            ids_rm, w_rm = self.router.route_batch(x, t if self.tp4i else real_n)
+            gu_exp_cpb = 8 if self.tp4i else 3
             if self.chips > 1 and self.shared_mlp.megatron:
                 yr_loc = smp.moe_prefill_mckp_ep(
                     x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.host.h128,
-                    gu_exp_cpb=3, swiglu_limit=self.limit, reduce=False,
+                    gu_exp_cpb=gu_exp_cpb, swiglu_limit=self.limit, reduce=False,
                 )
                 ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
                 ys_loc = self.shared_mlp.forward_partial(x, rows=t)
@@ -193,7 +336,7 @@ class Glm53StrataMoELayer:
                 return ops.rows(sm.reduce_sum_mesh(y_loc, self.chips), t)
             yr = smp.moe_prefill_mckp_ep(
                 x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.host.h128,
-                gu_exp_cpb=3, swiglu_limit=self.limit, reduce=True,
+                gu_exp_cpb=gu_exp_cpb, swiglu_limit=self.limit, reduce=True,
             )
             ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
             ys = self.shared_mlp(x, rows=t)
@@ -336,7 +479,8 @@ class Glm53DecoderLayer:
 
 
 class Glm53StageHost:
-    def __init__(self, store: Glm53Store, dev, layer_ids: list[int], *, chips: int, has_embed: bool, has_head: bool, max_seq: int = 4224, use_trace: bool = False):
+    def __init__(self, store: Glm53Store, dev, layer_ids: list[int], *, chips: int, has_embed: bool, has_head: bool,
+                 max_seq: int = 4224, use_trace: bool = False, expert_sharding: str | None = None):
         import ttnn
         from tensix_runner import ops
         from tt_strata.kernels import strata_moe as sm
@@ -344,6 +488,9 @@ class Glm53StageHost:
         self.store = store
         self.device = dev
         self.chips = chips
+        self.expert_sharding = _resolve_expert_sharding(expert_sharding)
+        if self.expert_sharding != "ep":
+            validate_expert_sharding(store, chips, self.expert_sharding, layer_ids)
         self.cfg = c = store.cfg
         self.dim = int(c["hidden_size"])
         self.vocab = int(c["vocab_size"])
@@ -744,6 +891,8 @@ def main():
     ap.add_argument("--cache-dir", default="", help="TT-NN compile cache root (or set TENSIX_STRATA_CACHE)")
     ap.add_argument("--mgd", default="", help="Override mesh graph descriptor path (or set TENSIX_1X4_MGD)")
     ap.add_argument("--mode", choices=["tp4ep4", "tp2pp2", "pp4"], default="tp4ep4")
+    ap.add_argument("--expert-sharding", choices=("ep", "tp4_i"), default=None,
+                    help="Whole experts on individual chips (ep, the default), or every expert across four chips (tp4_i). Also STRATA_MOE_SHARDING")
     ap.add_argument("--fabric", default="FABRIC_1D")
     ap.add_argument("--split", type=int, default=22)
     ap.add_argument("--prompt", default="Explain what a mixture-of-experts transformer is in two sentences.")
@@ -756,12 +905,20 @@ def main():
     ap.add_argument("--out-json", default=_paths.default_results_path("phase3_glm53_4chip.json"))
     args = ap.parse_args()
 
-    from tokenizers import Tokenizer
+    args.expert_sharding = _resolve_expert_sharding(args.expert_sharding)
     store = Path(args.store)
+    specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=getattr(args, "cache_dir", None) or None, mgd_override=getattr(args, "mgd", None) or None)
+    try:
+        store_info = Glm53Store(store)
+        for spec in specs:
+            validate_expert_sharding(store_info, len(spec["visible"].split(",")), args.expert_sharding, spec["layers"])
+    except (KeyError, OSError, ValueError) as exc:
+        ap.error(str(exc))
+    from tokenizers import Tokenizer
+
     model_name = _resolve_model_name(store, args.model_name)
     tok = Tokenizer.from_file(str(store / "tokenizer.json"))
     prompt_ids = tok.encode(args.prompt, add_special_tokens=False).ids
-    specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=getattr(args, "cache_dir", None) or None, mgd_override=getattr(args, "mgd", None) or None)
 
     t_load0 = time.perf_counter()
     stage_dram = {}
@@ -783,12 +940,14 @@ def main():
         from . import bh_tp4_ops as tp4
         direct_dev = tp4.open_mesh(chips=4, trace_region_size=(96 * 1024 * 1024 if args.trace else 0), fabric=args.fabric)
         direct_stage = Glm53StageHost(
-            Glm53Store(str(store)), direct_dev, sp["layers"],
+            store_info, direct_dev, sp["layers"],
             chips=4, has_embed=True, has_head=True, max_seq=args.max_seq, use_trace=args.trace,
+            expert_sharding=args.expert_sharding,
         )
         stage_dram["stage_0"] = dram_usage_summary(direct_dev)
         load_s = time.perf_counter() - t_load0
-        print(f"[GLM53 4-CHIP TP4+EP4 READY in {load_s:.1f}s] dram={stage_dram['stage_0']}", flush=True)
+        layout = "TP4+EP4" if args.expert_sharding == "ep" else "TP4_I"
+        print(f"[GLM53 4-CHIP {layout} READY in {load_s:.1f}s] dram={stage_dram['stage_0']}", flush=True)
 
         def _reset():
             direct_stage.reset_states()
@@ -878,7 +1037,8 @@ def main():
             print(f"| pp512 | depth=0 | {pp512_tps:.2f} tok/s ({t1-t0:.2f}s) | {pp512_pwr['total_w']:.1f} W | {pp512_pwr['energy_j_per_tok']:.2f} J/tok |", flush=True)
             Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_json).write_text(json.dumps({
-                "model": model_name, "mode": args.mode, **trace_stats(direct_stage, args.trace), "load_s": round(load_s, 2),
+                "model": model_name, "mode": args.mode, "expert_sharding": args.expert_sharding,
+                **trace_stats(direct_stage, args.trace), "load_s": round(load_s, 2),
                 "stage_dram": stage_dram,
                 "pp32_tok_s": pp32_tps, "pp32_power": pp32_pwr,
                 "pp512_tok_s": pp512_tps, "pp512_s": round(t1 - t0, 3), "pp512_power": pp512_pwr,
@@ -963,7 +1123,8 @@ def main():
 
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps({
-            "model": model_name, "mode": args.mode, **trace_stats(direct_stage, args.trace), "load_s": round(load_s, 2),
+            "model": model_name, "mode": args.mode, "expert_sharding": args.expert_sharding,
+            **trace_stats(direct_stage, args.trace), "load_s": round(load_s, 2),
             "stage_dram": stage_dram, "prompt_tokens": len(prompt_ids), "generated_ids": gen, "generated_text": text,
             "prefill_ms": round(dt_pf * 1000.0, 2), "decode_median_ms": round(statistics.median(steady), 2),
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,

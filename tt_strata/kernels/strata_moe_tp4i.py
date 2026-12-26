@@ -56,6 +56,12 @@ MAX_PREFILL_TOKENS = 512
 DN_SCALE_STG_BYTES = 6144
 
 
+def mckp_bucket_capacity(local_experts: int, k: int, padded_rows: int) -> int:
+    """Workspace shape shared by all prompts of the same padded length."""
+    need = local_experts + (padded_rows * k) // TILE + 8
+    return min(MAX_PREFILL_BUCKETS, ((need + 15) // 16) * 16)
+
+
 def align64(n: int) -> int:
     return (n + 63) & ~63
 
@@ -467,7 +473,10 @@ def tp4i_plan_table(
     m_max = min(E, prefill_tokens * k)
     worst_actual_buckets = (31 * m_max + prefill_tokens * k) // TILE
     need_bkt = E + (prefill_tokens * k) // TILE + 8
-    prefill_bucket_cap = next((b for b in (160, 256, 400, 576, 768) if b >= need_bkt), 768)
+    if act_mode == "clamped_relu2":
+        prefill_bucket_cap = next((b for b in (160, 256, 400, 576, 768) if b >= need_bkt), 768)
+    else:
+        prefill_bucket_cap = mckp_bucket_capacity(E, k, prefill_tokens)
     prefill_ok = (
         E <= MAX_PREFILL_EXPERTS
         and prefill_tokens <= MAX_PREFILL_TOKENS
@@ -836,25 +845,27 @@ def build_tp4i_rank_buffers(
     I_loc = shape["I_loc"]
     gu_ps_use = int(gu_ps) if gu_ps is not None else shape["gu_ps"]
     _validate_gu_kernel_constraints(shape["kt"], shape["pairs"], banks, gu_ps_use)
-    dn_cpb_use = shape["dn_cpb"]
-    bank_cols = shape["bank_cols"]
-    core_slices = dn_core_slices(bank_cols, dn_cpb_use)
-    gu_r = 256
-    dn_r = 256
+    shape["gu_ps"] = gu_ps_use
+    codecs = [int(e["codec"]) for e in experts_gu_full]
+    codecs_dn = [int(e["codec"]) for e in experts_dn_full]
+    return _pack_tp4i_experts(
+        shape, codecs, codecs_dn, lambda e: (experts_gu_full[e], experts_dn_full[e]), workers=workers
+    )
 
-    gu_chunks: list[list[list[torch.Tensor]]] = [[[] for _ in range(banks)] for _ in range(chips)]
-    dn_chunks: list[list[list[torch.Tensor]]] = [[[] for _ in range(banks)] for _ in range(chips)]
-    gu_off = [[0] * banks for _ in range(chips)]
-    dn_off = [[0] * banks for _ in range(chips)]
-    gu_meta = np.zeros((chips, E * banks, 16), dtype=np.uint32)
-    dn_meta = np.zeros((chips, E * banks, 16), dtype=np.uint32)
+
+def _pack_tp4i_experts(shape, codecs, codecs_dn, load_expert, *, workers):
+    H, I_full, I_loc, chips, banks = (shape[key] for key in ("H", "I_full", "I_loc", "chips", "banks"))
+    group_size, act_mode, gu_ps = (shape[key] for key in ("group_size", "act_mode", "gu_ps"))
+    bank_cols = shape["bank_cols"]
+    core_slices = dn_core_slices(bank_cols, shape["dn_cpb"])
 
     def _encode_one(e: int):
+        gu, dn = load_expert(e)
         per_rank = []
         for r in range(chips):
             r0, r1 = r * I_loc, (r + 1) * I_loc
             gpb = _encode_gu_slice_banks(
-                experts_gu_full[e],
+                gu,
                 e,
                 H=H,
                 I_sub=I_loc,
@@ -862,12 +873,12 @@ def build_tp4i_rank_buffers(
                 r1=r1,
                 I_full=I_full,
                 banks=banks,
-                gu_ps=gu_ps_use,
+                gu_ps=gu_ps,
                 act_mode=act_mode,
                 group_size=group_size,
             )
             dpb = _encode_dn_slice_banks(
-                experts_dn_full[e],
+                dn,
                 r0=r0,
                 r1=r1,
                 bank_cols=bank_cols,
@@ -875,16 +886,24 @@ def build_tp4i_rank_buffers(
                 group_size=group_size,
             )
             per_rank.append((gpb, dpb))
-        return e, per_rank
+        return per_rank
 
-    n_workers = min(max(1, int(workers)), max(1, os.cpu_count() or 1))
-    if n_workers > 1 and E_src >= 4:
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            encoded = list(pool.map(_encode_one, range(E_src)))
-    else:
-        encoded = [_encode_one(e) for e in range(E_src)]
+    return _assemble_tp4i_banks(shape, codecs, codecs_dn, _encode_one, workers=workers)
 
-    for e, per_rank in encoded:
+
+def _assemble_tp4i_banks(shape, codecs, codecs_dn, encode_expert, *, workers):
+    """Assemble bank payloads in expert order. Bound the number of experts being encoded at once."""
+    E, chips, banks = (shape[key] for key in ("E", "chips", "banks"))
+    E_src = len(codecs)
+    gu_r = dn_r = 256
+    gu_chunks = [[[] for _ in range(banks)] for _ in range(chips)]
+    dn_chunks = [[[] for _ in range(banks)] for _ in range(chips)]
+    gu_off = [[0] * banks for _ in range(chips)]
+    dn_off = [[0] * banks for _ in range(chips)]
+    gu_meta = np.zeros((chips, E * banks, 16), dtype=np.uint32)
+    dn_meta = np.zeros((chips, E * banks, 16), dtype=np.uint32)
+
+    def append(e, per_rank):
         for r, (gpb, dpb) in enumerate(per_rank):
             for b, (cd, wb, sb, hb) in enumerate(gpb):
                 gu_off[r][b], woff, soff, hoff = _append_bank_entry(gu_chunks[r][b], gu_off[r][b], wb, sb, hb)
@@ -901,6 +920,17 @@ def build_tp4i_rank_buffers(
                 dn_meta[r, row, 2] = soff
                 dn_meta[r, row, 3] = hoff
 
+    n_workers = min(max(1, int(workers)), max(1, os.cpu_count() or 1))
+    if n_workers > 1 and E_src >= 4:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for start in range(0, E_src, n_workers):
+                batch = range(start, min(start + n_workers, E_src))
+                for e, per_rank in zip(batch, pool.map(encode_expert, batch)):
+                    append(e, per_rank)
+    else:
+        for e in range(E_src):
+            append(e, encode_expert(e))
+
     gu_raw_ranks = []
     dn_raw_ranks = []
     gu_max_all = 0
@@ -912,6 +942,7 @@ def build_tp4i_rank_buffers(
         dn_raw_ranks.append(db)
         gu_max_all = max(gu_max_all, max(go))
         dn_max_all = max(dn_max_all, max(do))
+    del gu_chunks, dn_chunks
 
     gu_wrow = align_wrow(-(-gu_max_all // gu_r))
     dn_wrow = align_wrow(-(-dn_max_all // dn_r))
@@ -934,8 +965,6 @@ def build_tp4i_rank_buffers(
         gu_ranks.append(torch.stack(gflats, dim=1).reshape(gu_r, banks * gu_wrow).contiguous().numpy())
         dn_ranks.append(torch.stack(dflats, dim=1).reshape(dn_r, banks * dn_wrow).contiguous().numpy())
 
-    codecs_full = [int(experts_gu_full[e % E_src]["codec"]) for e in range(E)]
-    codecs_dn_full = [int(experts_dn_full[e % E_src]["codec"]) for e in range(E)]
     return {
         "gu": np.ascontiguousarray(np.stack(gu_ranks, axis=0)),
         "gu_meta": np.ascontiguousarray(gu_meta.view(np.uint8).reshape(chips, E * banks, 64)),
@@ -943,23 +972,23 @@ def build_tp4i_rank_buffers(
         "dn_meta": np.ascontiguousarray(dn_meta.view(np.uint8).reshape(chips, E * banks, 64)),
         "meta": {
             "sharding": "tp4_i",
-            "H": H,
-            "I": I_loc,
-            "I_full": I_full,
+            "H": shape["H"],
+            "I": shape["I_loc"],
+            "I_full": shape["I_full"],
             "E": E,
             "E_loc": E,
             "chips": chips,
             "banks": banks,
-            "gu_ps": gu_ps_use,
-            "dn_cpb": dn_cpb_use,
-            "act_mode": act_mode,
-            "group_size": group_size,
+            "gu_ps": shape["gu_ps"],
+            "dn_cpb": shape["dn_cpb"],
+            "act_mode": shape["act_mode"],
+            "group_size": shape["group_size"],
             "gu_r": gu_r,
             "dn_r": dn_r,
             "gu_wrow": gu_wrow,
             "dn_wrow": dn_wrow,
-            "codecs": codecs_full,
-            "codecs_dn": codecs_dn_full,
+            "codecs": [codecs[e % E_src] for e in range(E)],
+            "codecs_dn": [codecs_dn[e % E_src] for e in range(E)],
         },
     }
 
@@ -1478,7 +1507,7 @@ def transcode_ep4_layer_files(
     return {"meta": m, "per_chip_bytes": per_chip_bytes}
 
 
-def _pack_tp4i_from_mckp_file(
+def pack_tp4i_from_mckp_file(
     mckp_prefix: str | Path,
     *,
     H: int,
@@ -1489,39 +1518,32 @@ def _pack_tp4i_from_mckp_file(
     gu_ps: int | None,
     dn_cpb: int,
     act_mode: str | None,
+    workers: int = 8,
 ) -> dict[str, Any]:
     """Slice an unpacked `.mckp.{json,bin}` file along `I_full` into `TP4_I` rank buffers."""
     pref = str(mckp_prefix)
     bin_path = Path(pref if pref.endswith(".bin") else f"{pref}.bin")
     meta_path = Path(pref[:-4] + ".json" if pref.endswith(".bin") else f"{pref}.json")
     manifest = json.loads(meta_path.read_text())
-    assert int(manifest["H"]) == H and int(manifest["I"]) == I_full and int(manifest["E"]) == E
+    if (int(manifest["H"]), int(manifest["I"]), int(manifest["E"])) != (H, I_full, E):
+        raise ValueError(f"{meta_path}: expected an MCKP layer with H={H}, I={I_full}, E={E}")
     mode = act_mode or str(manifest.get("act_mode", "swiglu"))
-    raw_bytes = bin_path.read_bytes()
-    mv = memoryview(raw_bytes)
+    mv = memoryview(np.memmap(bin_path, dtype=np.uint8, mode="r"))
     recs_by_e = {int(r["e"]): r for r in manifest["records"]}
     gu_rows = I_full if mode == "clamped_relu2" else 2 * I_full
 
     def _unbitpack(buf: memoryview, n_elems: int, codec: int) -> torch.Tensor:
-        if codec == CODEC_S2K:
-            p = np.frombuffer(buf, dtype=np.uint8)
-            out = np.empty((p.size, 4), dtype=np.uint8)
-            for j in range(4):
-                out[:, j] = (p >> (2 * j)) & 3
-            return torch.from_numpy(out.reshape(n_elems).copy())
         n_lo = n_elems // 4
         lo = np.frombuffer(buf[:n_lo], dtype=np.uint8)
-        hi = np.frombuffer(buf[n_lo:], dtype=np.uint8)
         out = np.empty(n_elems, dtype=np.uint8)
         for j in range(4):
             out[j::4] = (lo >> (2 * j)) & 3
-        for b in range(8):
-            out[b::8] |= (((hi >> b) & 1) << 2).astype(np.uint8)
-        return torch.from_numpy(out.copy())
+        if codec == CODEC_S3K:
+            hi = np.unpackbits(np.frombuffer(buf[n_lo:], dtype=np.uint8), bitorder="little")
+            out |= hi << 2
+        return torch.from_numpy(out)
 
-    experts_gu: list[dict[str, Any]] = []
-    experts_dn: list[dict[str, Any]] = []
-    for e in range(E):
+    def read_expert(e):
         r = recs_by_e[e]
         codec = int(r["codec"])
         off = int(r["off"])
@@ -1543,20 +1565,18 @@ def _pack_tp4i_from_mckp_file(
             .view(torch.bfloat16)
             .reshape(H, I_full // GROUP_G)
         )
-        experts_gu.append({"codec": codec, "q": q_gu, "scales": sc_gu})
-        experts_dn.append({"codec": codec, "q": q_dn, "scales": sc_dn})
+        return {"codec": codec, "q": q_gu, "scales": sc_gu}, {"codec": codec, "q": q_dn, "scales": sc_dn}
 
-    return build_tp4i_rank_buffers(
-        experts_gu,
-        experts_dn,
-        H=H,
-        I_full=I_full,
-        chips=chips,
-        banks=banks,
-        gu_ps=gu_ps,
-        dn_cpb=dn_cpb,
-        act_mode=mode,
+    codecs = [int(recs_by_e[e]["codec"]) for e in range(E)]
+    if any(c not in (CODEC_S2K, CODEC_S3K) for c in codecs):
+        raise ValueError(f"{meta_path}: TP4_I MCKP requires S2_K or S3_K codes")
+    shape = validate_tp4i_shape(
+        H, I_full, E, chips, act_mode=mode, banks=banks, dn_cpb=dn_cpb
     )
+    if gu_ps is not None:
+        _validate_gu_kernel_constraints(shape["kt"], shape["pairs"], banks, gu_ps)
+        shape["gu_ps"] = gu_ps
+    return _pack_tp4i_experts(shape, codecs, codecs, read_expert, workers=workers)
 
 
 def upload_packed_layer(
@@ -1762,7 +1782,7 @@ def pack_layer_tp4i_from_mixed_store(
             raws.clear()
 
     if mckp_prefix is not None:
-        packed = _pack_tp4i_from_mckp_file(
+        packed = pack_tp4i_from_mckp_file(
             mckp_prefix,
             H=H,
             I_full=I_full,

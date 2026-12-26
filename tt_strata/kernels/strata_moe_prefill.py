@@ -21,6 +21,7 @@ import sys
 import ttnn
 
 from tt_strata.kernels import strata_moe as sm
+from tt_strata.kernels.strata_moe_tp4i import mckp_bucket_capacity
 
 TILE = 32
 BF_TILE = 2048
@@ -637,8 +638,7 @@ def moe_prefill_mckp_ep(
         hdr, desc, bw, x_rot_rm, max_buckets = precomputed
         own_pre = False
     else:
-        max_buckets = min(768, E_loc + (t_pad * k) // TILE + 8)  # from the padded length, because it sets kernel arguments
-        max_buckets = min(768, ((max_buckets + 15) // 16) * 16)
+        max_buckets = mckp_bucket_capacity(E_loc, k, t_pad)
         hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
         x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
         own_pre = True

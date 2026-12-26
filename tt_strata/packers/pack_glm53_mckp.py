@@ -222,8 +222,11 @@ def _write_layer(out_dir: Path, layer_id: int, packed, s3_count: int, **extra) -
     meta_path = out_dir / f"layer_{layer_id:02d}.mckp.json"
     cur = 0
     # The runner prefers the prepacked image over these files and the prepacker skips a layer that has one: drop it.
-    for old in out_dir.glob(f"layer_{layer_id:02d}.mckp.bh_ep*"):
+    prefix = out_dir / f"layer_{layer_id:02d}.mckp"
+    for old in out_dir.glob(f"{prefix.name}.bh_ep*"):
         old.unlink()
+    for suffix in ("json", "bin"):
+        Path(f"{prefix}.bh_tp4i.{suffix}").unlink(missing_ok=True)
     meta_path.unlink(missing_ok=True)
     tmp = bin_path.with_suffix(".bin.part")
     with open(tmp, "wb") as fb:
