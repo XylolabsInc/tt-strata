@@ -17,7 +17,6 @@ with trace-safe in-place state updates:
 
 from __future__ import annotations
 
-import math
 import os
 from typing import Any
 import torch
@@ -1194,14 +1193,18 @@ class BlackholeDSAMQA:
             return ops.rows(y_part, 1)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips, memory_config=out_mc), 1)
 
-    def prefill(self, x, real_n: int, *, pos_start: int = 0):
-        """Prefill real_n tokens (fills k_cache, v_cache, and idx_k_cache; exact causal MQA)."""
+    def prefill(self, x, real_n: int, *, pos_start: int = 0, mask=None):
+        """Prefill real_n tokens from pos_start on (fills k_cache, v_cache, and idx_k_cache; exact causal MQA).
+
+        After the first piece of a prompt, `mask` ([1, 1, rows, max_seq], see `later_piece_mask`) hides what follows.
+        """
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
-        assert pos_start == 0 and real_n <= self.topk, (
-            f"Fast DSA prefill expects pos_start=0 and real_n <= topk ({self.topk}), got pos={pos_start}, n={real_n}"
+        assert pos_start + real_n <= self.topk and (mask is not None) == (pos_start > 0), (
+            f"DSA prefill reaches topk ({self.topk}) at most and needs a mask from the second piece on, "
+            f"got pos={pos_start}, n={real_n}, mask={mask is not None}"
         )
         fid = ops.fidelity_for(self.fmt)
         t_pad = int(x.shape[-2])
@@ -1211,16 +1214,16 @@ class BlackholeDSAMQA:
         v_new = ttnn.slice(qkv, [0, 0, 0, self.q_loc + self.D], [1, 1, t_pad, self.q_loc + 2 * self.D])
         ttnn.deallocate(qkv)
 
-        # Fill KV caches for positions 0..real_n-1
-        ttnn.fill_cache(self.k_cache, k_new, 0)
-        ttnn.fill_cache(self.v_cache, v_new, 0)
+        # Fill KV caches from pos_start on
+        ttnn.fill_cache(self.k_cache, k_new, 0, update_idx=pos_start)
+        ttnn.fill_cache(self.v_cache, v_new, 0, update_idx=pos_start)
 
         # Also fill idx_k_cache so later decode past topk (e.g. d4096) has exact prefix indexer keys!
         if self.has_indexer:
             ik_raw = tp4.local_linear(x, self.idx_wk, "hifi4")
             ik_n = ttnn.layer_norm(ik_raw, weight=self.idx_k_norm_w, bias=self.idx_k_norm_b, epsilon=self.idx_eps, compute_kernel_config=self._ck_f32)
             ttnn.deallocate(ik_raw)
-            ttnn.fill_cache(self.idx_k_cache, ik_n, 0)
+            ttnn.fill_cache(self.idx_k_cache, ik_n, 0, update_idx=pos_start)
             ttnn.deallocate(ik_n)
 
         # Reshape Q [1, 1, t_pad, H_loc*D] -> [1, H_loc, t_pad, D]
@@ -1231,9 +1234,10 @@ class BlackholeDSAMQA:
 
         ctx_bh = ttnn.transformer.scaled_dot_product_attention(
             q_bh,
-            k_new,
-            v_new,
-            is_causal=True,
+            self.k_cache if pos_start else k_new,
+            self.v_cache if pos_start else v_new,
+            attn_mask=mask,
+            is_causal=mask is None,
             scale=self.scale,
             program_config=self._sdpa_cfg,
             compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=self.dev),
@@ -1248,6 +1252,17 @@ class BlackholeDSAMQA:
         if self.head_parallel and self.chips > 1:
             return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), t_pad)
         return ops.rows(y_part, t_pad)
+
+
+def later_piece_mask(dev, chips: int, pos_start: int, rows: int, max_seq: int):
+    """Causal mask of the prompt rows from pos_start on over the whole cache, so that its shape never depends on pos_start."""
+    import ttnn
+
+    hidden = torch.arange(max_seq)[None, :] > torch.arange(pos_start, pos_start + rows)[:, None]
+    return ttnn.as_tensor(
+        torch.zeros(rows, max_seq).masked_fill(hidden, float("-inf")).to(torch.bfloat16).reshape(1, 1, rows, max_seq),
+        dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **_rep_kw(dev, chips),
+    )
 
 
 class BlackholeLatentRouter:
@@ -1469,12 +1484,13 @@ class BlackholeFlashStrataMoE:
         # Batch shared expert + routed_down + router + FWHT-128 across all T tokens
         shared_out = self.shared_mlp(ffn_in, rows=t_pad, reduce=True, out_mc=ttnn.DRAM_MEMORY_CONFIG)
         z_all = tp4.local_linear(shortcut, self.w_down, fid)
+        real_n = max(real_n, 4)  # fewer rows would need kernels of their own
         ids_rm, w_rm = self.router.route_batch(shortcut, real_n)
 
-        if 4 <= real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+        if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             P0 = self.p_slices[0]
             E_loc = int(P0["E_loc"])
-            need_bkt = E_loc + (real_n * self.k) // TILE + 8
+            need_bkt = E_loc + (t_pad * self.k) // TILE + 8  # from the padded length, because it sets kernel arguments
             max_buckets = next((b for b in (160, 256, 400, 576, 768) if b >= need_bkt), 768)
             hdr, desc, bw = smp.bucket_local_experts(ids_rm, w_rm, P0, T=real_n, k=self.k, max_buckets=max_buckets)
             z_rot_rm = smp._fwht128_batched_tile(z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim)

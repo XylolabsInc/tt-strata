@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""A server must have run every shape before it listens."""
+
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tt_strata.runners import nemochonk_runner, server_warmup
+from tt_strata.runners.nemochonk_memory import PROMPT_LENGTHS, prompt_pieces
+
+ROOT = Path(__file__).parents[1]
+
+
+@pytest.mark.parametrize("max_seq", [2048, 4224])
+def test_pieces_cover_every_prompt_with_fixed_lengths(max_seq):
+    for length in range(1, 2049):
+        pieces = prompt_pieces(length, max_seq)
+        assert [start for start, _, _ in pieces] == list(range(0, length, 512))
+        assert sum(tokens for _, tokens, _ in pieces) == length
+        assert all(tokens <= rows and rows in PROMPT_LENGTHS for _, tokens, rows in pieces)
+        assert all(tokens == rows == 512 for _, tokens, rows in pieces[:-1])
+
+
+def test_a_short_cache_bounds_the_last_piece():
+    assert prompt_pieces(600, 608) == [(0, 512, 512), (512, 88, 96)]
+
+
+def host(max_seq=4224, topk=2048):
+    h = nemochonk_runner.NemoChonkHost.__new__(nemochonk_runner.NemoChonkHost)
+    h.max_seq, h.dsa_topk, h.blocks = max_seq, topk, [SimpleNamespace(mixer_type="dsa")]
+    h.shapes, h.positions = set(), []
+
+    def prefill(tokens):
+        for start, _, rows in prompt_pieces(len(tokens), max_seq):
+            h.shapes.add((start > 0, rows))
+        return 5, {}
+
+    def step(token, pos):
+        h.positions.append(pos)
+        return 5, {}
+
+    h.reset_states, h.prefill, h.step = lambda: None, prefill, step
+    h.store = SimpleNamespace(blocks=[{"mixer_type": "dsa"}], params={"dsa": {"topk": topk}})
+    return h
+
+
+@pytest.mark.parametrize("max_seq", [512, 1024, 4224])
+def test_warm_up_runs_every_shape_a_request_can_use(max_seq):
+    h = host(max_seq)
+    for _, run in h.warm_up_steps():
+        run()
+    ran, h.shapes = h.shapes, set()
+    for length in range(1, min(max_seq, 2048) + 1):
+        h.prefill([1] * length)
+    assert h.shapes <= ran
+    assert min(h.positions) < 2048
+    assert (max(h.positions) >= 2048 + 2) == (max_seq == 4224)
+
+
+def test_warm_up_reports_progress(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("TT_METAL_CACHE", str(tmp_path))
+
+    def build():
+        import time
+        (tmp_path / "1/kernels/reader/77").mkdir(parents=True)
+        time.sleep(0.2)
+
+    server_warmup.warm_up([("a first answer", build), ("a prompt of 127 tokens", lambda: None)], every=0.05)
+    out = capsys.readouterr().out
+    assert "[warm-up] step 1 of 2, a first answer: 1 kernels built, 0:00 min" in out
+    assert "[warm-up] step 2 of 2, a prompt of 127 tokens: done" in out
+    assert "1 kernels built" in out.splitlines()[-1]
+
+
+def test_sigterm_ends_a_warm_up_and_closes_the_chips():
+    code = """
+import time
+from tt_strata.runners import server_stop, server_warmup
+server_stop.exit_on_sigterm()
+def build():
+    print("building", flush=True)
+    for _ in range(600): time.sleep(0.05)
+try:
+    server_warmup.warm_up([("a first answer", build)])
+    print("listening", flush=True)
+finally:
+    print("chips closed", flush=True)
+"""
+    proc = subprocess.Popen([sys.executable, "-c", code], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    while proc.stdout.readline() != "building\n":
+        pass
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=15)
+    assert (proc.returncode, out) == (0, "chips closed\n")
+
+
+def test_nemochonk_warms_up_before_it_listens():
+    text = (ROOT / "tt_strata/runners/nemochonk_runner.py").read_text()
+    main = text[text.index("def main("):]
+    assert main.index("exit_on_sigterm()") < main.index("warm_up(host.warm_up_steps())") < main.index("run_server(")

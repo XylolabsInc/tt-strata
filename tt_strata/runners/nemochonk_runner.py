@@ -24,7 +24,6 @@ import os
 from pathlib import Path
 import statistics
 import struct
-import sys
 import threading
 import time
 from typing import Any
@@ -34,12 +33,14 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from . import paths as _paths, server_stop
+from . import paths as _paths, server_stop, server_warmup
 from .decode_options import enable_measured
 from .nemochonk_memory import (
+    PROMPT_LENGTHS,
     ContextLimitError,
     check_ep1_context,
     ep1_layout_paths,
+    prompt_pieces,
     validate_decode_position,
     validate_max_seq,
     validate_prompt_length,
@@ -396,14 +397,17 @@ class NemoChonkDecoderBlock:
         else:
             self.mixer.reset_cache()
 
-    def prefill(self, streams: list, real_n: int) -> list:
+    def prefill(self, streams: list, real_n: int, *, pos_start: int = 0, mask=None) -> list:
         import ttnn
 
         t_pad = int(streams[0].shape[-2])
         x_attn = self.attn_wr.read_normed(streams, self.attn_norm, self.eps)
         shortcut = self.sc_readout.read_normed(streams, self.sc_norm, self.eps) if self.ffn_type == "moe" else None
 
-        y_attn = self.mixer.prefill(x_attn, real_n)
+        if self.mixer_type == "gdp":
+            y_attn = self.mixer.prefill(x_attn, real_n)  # its state carries over from the piece before
+        else:
+            y_attn = self.mixer.prefill(x_attn, real_n, pos_start=pos_start, mask=mask)
         ttnn.deallocate(x_attn)
         streams = self.attn_wr.write(streams, y_attn, dealloc_old=True)
         ttnn.deallocate(y_attn)
@@ -609,9 +613,9 @@ class NemoChonkHost:
         for b in self.blocks:
             b.reset_state()
 
-    def _make_ids(self, tokens: list[int], *, device: bool):
+    def _make_ids(self, tokens: list[int], *, device: bool, rows: int = TILE):
         import ttnn
-        pad_to = ((len(tokens) + TILE - 1) // TILE) * TILE
+        pad_to = ((max(rows, len(tokens)) + TILE - 1) // TILE) * TILE
         t = torch.zeros((1, pad_to), dtype=torch.int32)
         t[0, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
         return ttnn.from_torch(
@@ -653,6 +657,27 @@ class NemoChonkHost:
             t = ttnn.get_device_tensors(t)[0]
         return ttnn.to_torch(t).float()
 
+    def _prefill_piece(self, tokens: list[int], start: int, t_pad: int, dump_blocks=None, dumps=None) -> list:
+        """Run one piece of a prompt through all blocks. States and caches carry over to the next piece."""
+        import ttnn
+        from .bh_nemochonk import later_piece_mask
+
+        n = len(tokens)
+        tok_t = self._make_ids(tokens, device=True, rows=t_pad)
+        streams = self._embed_streams(tok_t, t_pad)
+        ttnn.deallocate(tok_t)
+        mask = later_piece_mask(self.device, self.chips, start, t_pad, self.max_seq) if start else None
+        for blk in self.blocks:
+            streams = blk.prefill(streams, n, pos_start=start, mask=mask)
+            if dump_blocks and blk.block_idx in dump_blocks:
+                dumps[f"B{blk.block_idx:02d}"] = torch.stack(
+                    [self._to_host_f32(streams[s]).reshape(t_pad, self.dim)[n - 1] for s in range(self.num_streams)],
+                    dim=0,
+                ).to(torch.bfloat16).contiguous()
+        if mask is not None:
+            ttnn.deallocate(mask)
+        return streams
+
     def prefill(
         self,
         tokens: list[int],
@@ -671,20 +696,14 @@ class NemoChonkHost:
         from . import bh_tp4_ops as tp4
 
         self.release_traces()
-        t_pad = ((n + TILE - 1) // TILE) * TILE
         dumps: dict[str, torch.Tensor] = {}
-
-        tok_t = self._make_ids(tokens, device=True)
-        streams = self._embed_streams(tok_t, t_pad)
-        ttnn.deallocate(tok_t)
-
-        for blk in self.blocks:
-            streams = blk.prefill(streams, n)
-            if dump_blocks and blk.block_idx in dump_blocks:
-                dumps[f"B{blk.block_idx:02d}"] = torch.stack(
-                    [self._to_host_f32(streams[s]).reshape(t_pad, self.dim)[n - 1] for s in range(self.num_streams)],
-                    dim=0,
-                ).to(torch.bfloat16).contiguous()
+        *earlier, (start, n, t_pad) = prompt_pieces(n, self.max_seq)
+        if earlier and return_all_logits:
+            raise ContextLimitError(f"All logits need a prompt of at most {PROMPT_LENGTHS[-1]} tokens")
+        for first, count, rows in earlier:
+            for s in self._prefill_piece(tokens[first:first + count], first, rows):
+                ttnn.deallocate(s)
+        streams = self._prefill_piece(tokens[start:], start, t_pad, dump_blocks, dumps)
 
         head_fid = os.environ.get("STRATA_LM_HEAD_FID", "hifi4")
         if return_all_logits:
@@ -839,6 +858,32 @@ class NemoChonkHost:
         res = self._read_tok(od)
         ttnn.deallocate(od); ttnn.deallocate(tok_t); ttnn.deallocate(cur_pos)
         return res, {}
+
+    def warm_up_steps(self):
+        """Every shape a request can use: decoding with its trace, each prompt length, later pieces, long contexts."""
+        longest = PROMPT_LENGTHS[-1]
+        limit = min(self.max_seq, self.dsa_topk)
+
+        def prompt(length: int) -> list[int]:
+            return [1 + i % 1000 for i in range(length)]
+
+        def prefill(length: int):
+            self.reset_states()
+            self.prefill(prompt(length))
+
+        def decode_far():
+            self.reset_states()
+            token, _ = self.prefill(prompt(8))
+            for pos in range(self.dsa_topk, self.dsa_topk + 3):
+                token, _ = self.step(token, pos)
+
+        yield "a first answer", lambda: self.generate(prompt(PROMPT_LENGTHS[0] - 1), max_new_tokens=5, stop_ids=set())
+        lengths = [rows - 1 for rows in PROMPT_LENGTHS[1:]] + [longest + rows - 1 for rows in PROMPT_LENGTHS]
+        for length in lengths:
+            if length <= limit:
+                yield f"a prompt of {length} tokens", lambda length=length: prefill(length)
+        if self.max_seq >= self.dsa_topk + 3 and any(b.mixer_type == "dsa" for b in self.blocks):
+            yield f"decoding past {self.dsa_topk} tokens", decode_far
 
     def generate(self, prompt_ids: list[int], *, max_new_tokens: int = 128, stop_ids: set[int] | None = None) -> tuple[list[int], dict[str, float]]:
         validate_prompt_length(self.store, self.max_seq, len(prompt_ids))
@@ -1290,6 +1335,7 @@ def main() -> None:
         elif args.mode == "bar-kl":
             run_bar_kl(host, args.ref_kl_dir, args.out, max_chunks=args.max_chunks)
         elif args.mode == "serve":
+            server_warmup.warm_up(host.warm_up_steps())
             run_server(host, tok, args.model_name, args.host, args.port)
     except ContextLimitError as exc:
         ap.error(str(exc))
