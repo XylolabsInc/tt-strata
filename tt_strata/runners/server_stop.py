@@ -6,6 +6,8 @@
 releases the traces and closes the mesh.
 """
 
+from contextlib import contextmanager
+from http.server import HTTPServer, ThreadingHTTPServer
 import signal
 import threading
 
@@ -35,3 +37,32 @@ def serve(server, lock) -> None:
         _stopping.set()
         lock.acquire()  # held by the request that is running; never released, so no other one starts
         raise
+
+
+class _TraceServer:
+    _trace_error = None
+
+    @contextmanager
+    def trace_request(self, lock, trace_error):
+        with lock:
+            if self._trace_error is not None or requested():
+                yield False
+                return
+            try:
+                yield True
+            except trace_error as exc:
+                self._trace_error = exc
+                raise
+
+    def service_actions(self):
+        if self._trace_error is not None:
+            raise self._trace_error
+        super().service_actions()
+
+
+class TraceHTTPServer(_TraceServer, HTTPServer):
+    pass
+
+
+class TraceThreadingHTTPServer(_TraceServer, ThreadingHTTPServer):
+    pass

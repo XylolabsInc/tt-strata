@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 import math
+import os
 from types import SimpleNamespace
 
 import torch
@@ -187,11 +188,12 @@ def head_output(host, hidden):
     import ttnn
     from . import bh_tp4_ops as tp4
 
-    picked, _ = tp4.lm_head_fast_top1(hidden, host.lm_head, host.chips, fidelity="hifi4")
-    if picked is not None:
-        if host._decode_trace.warming_head:
-            ttnn.deallocate(full_argmax(host, hidden))
-        return hidden, picked
+    if os.environ.get("STRATA_FAST_HEAD", "1") == "1":
+        picked, _ = tp4.lm_head_fast_top1(hidden, host.lm_head, host.chips, fidelity="hifi4")
+        if picked is not None:
+            if host._decode_trace.warming_head:
+                ttnn.deallocate(full_argmax(host, hidden))
+            return hidden, picked
     argmax = full_argmax(host, hidden)
     ttnn.deallocate(hidden)
     return None, argmax
@@ -327,10 +329,13 @@ class CompressedDecode:
         """Release the traces and their outputs. Inputs and tails keep their buffers."""
         import ttnn
 
-        if self.traces:
-            ttnn.synchronize_device(self.host.dev, cq_id=0)
-        for tid in self.traces.values():
-            ttnn.release_trace(self.host.dev, tid)
+        try:
+            if self.traces:
+                ttnn.synchronize_device(self.host.dev, cq_id=0)
+            for tid in self.traces.values():
+                ttnn.release_trace(self.host.dev, tid)
+        except Exception as exc:
+            raise DecodeTraceError("failed to release the decode trace") from exc
         self.traces.clear()
         for out in self.outputs.values():
             free_head(out)
@@ -368,25 +373,27 @@ class CompressedDecode:
             for caps, pos in reps.items():
                 inputs = self.inputs[caps] = DecodeInputs(dev, host.chips, self.window, self.width, caps, self.overlap)
                 self._write(1, pos, inputs)
-            for inputs in self.inputs.values():
+            for caps, inputs in self.inputs.items():
                 out = host._decode_body(inputs)
                 try:
                     if out[0] is not None:
                         ttnn.deallocate(full_argmax(host, out[0]))
                 finally:
                     free_head(out)
-                ttnn.synchronize_device(dev, cq_id=0)
-            if record:
-                for caps in self.inputs:  # every width must fit into the trace region
+                if record:
                     self._record(caps)
                     self.forget()
+                else:
+                    ttnn.synchronize_device(dev, cq_id=0)
+            if record:
                 prompt = [1] * min(3, host.max_seq - 2)
                 reset()
                 first = eager(prefill(prompt), len(prompt))
                 expected = first, eager(first, len(prompt) + 1)
                 reset()
+                before = self._trace_replays
                 first = self.step(prefill(prompt), len(prompt), eager)
-                if (first, self.step(first, len(prompt) + 1, eager)) != expected or not self._trace_replays:
+                if (first, self.step(first, len(prompt) + 1, eager)) != expected or self._trace_replays != before + 1:
                     raise RuntimeError("replay disagrees with eager decode at warm-up")
                 self._trace_replays = 0
         except Exception as exc:
@@ -400,6 +407,7 @@ class CompressedDecode:
                 self.release()
             except Exception as cleanup_error:
                 raise DecodeTraceError from cleanup_error
+        self.begin_prompt()
         reset()
 
     def release(self):
@@ -412,7 +420,7 @@ class CompressedDecode:
     def stats(self, before):
         stats = trace_stats(self, self.host.use_trace)
         stats["trace_replays"] -= before
-        stats["trace"] = stats["trace"] and stats["trace_replays"] > 0
+        stats["trace"] = stats["trace_replays"] > 0
         return stats
 
 

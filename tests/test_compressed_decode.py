@@ -4,11 +4,12 @@
 import signal
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from tt_strata.runners import compressed_decode as cd, server_stop
+from tt_strata.runners import bh_tp4_ops, compressed_decode as cd, server_stop
 
 
 class StandIn:
@@ -116,9 +117,10 @@ class Host:
         return None, out
 
     def warm_up_steps(self):
-        yield "trace", lambda: self._decode_trace.warm(
-            prefill=self.prefill, reset=self.reset, eager=lambda tok, pos: tok,
-        )
+        if self.use_trace and not self._decode_trace._trace_failed:
+            yield "trace", lambda: self._decode_trace.warm(
+                prefill=self.prefill, reset=self.reset, eager=lambda tok, pos: tok,
+            )
 
 
 @pytest.fixture
@@ -126,6 +128,35 @@ def tt(monkeypatch):
     stub = StandIn()
     monkeypatch.setitem(sys.modules, "ttnn", stub)
     return stub
+
+
+@pytest.mark.parametrize("flag", [None, "1", "0"])
+def test_fast_head_option(tt, monkeypatch, flag):
+    if flag is None:
+        monkeypatch.delenv("STRATA_FAST_HEAD", raising=False)
+    else:
+        monkeypatch.setenv("STRATA_FAST_HEAD", flag)
+    host = Host(tt, 128, {})
+    host.lm_head = object()
+    hidden, picked, argmax = object(), object(), object()
+    fast = Mock(return_value=(picked, 32))
+    full = Mock(return_value=argmax)
+    freed = []
+    monkeypatch.setattr(bh_tp4_ops, "lm_head_fast_top1", fast)
+    monkeypatch.setattr(cd, "full_argmax", full)
+    monkeypatch.setattr(tt, "deallocate", freed.append)
+
+    output = cd.head_output(host, hidden)
+    if flag == "0":
+        assert output == (None, argmax)
+        fast.assert_not_called()
+        full.assert_called_once_with(host, hidden)
+        assert freed == [hidden]
+    else:
+        assert output == (hidden, picked)
+        fast.assert_called_once_with(hidden, host.lm_head, host.chips, fidelity="hifi4")
+        full.assert_not_called()
+        assert not freed
 
 
 def test_trace_inputs_capture_replay_and_reset(tt):
@@ -136,7 +167,7 @@ def test_trace_inputs_capture_replay_and_reset(tt):
     begin = tt.events.index("begin")
     assert tt.events[begin:begin + 3] == ["begin", "body", "end"]
     assert "allocate" not in tt.events[begin:]
-    assert trace._trace_replays == 0
+    assert trace._trace_replays == 0 and not trace.traces and not trace.outputs
 
     def eager(tok, pos):
         raise AssertionError("the fixed step has to be used")
@@ -170,7 +201,7 @@ def test_trace_inputs_capture_replay_and_reset(tt):
 
     # The next prompt finds no trace, and a larger cache replaces the trace of the smaller one.
     trace.begin_prompt()
-    assert not trace.traces and tt.events[-1] == "release"
+    assert not trace.traces and "release" in tt.events
     host.prefill([18, 19, 20])
     assert trace.step(75, 3, eager) == 75
     before = trace._trace_replays
@@ -285,6 +316,9 @@ def test_sigterm_releases_traces_then_closes_device(tt, monkeypatch, requested):
                 lambda dev, record: host, lambda size: host.dev, chips=1, trace_region=1024,
                 requested=requested, warm=False,
             ):
+                if requested:
+                    host._decode_trace.begin_prompt()
+                    host._decode_trace.step(1, 1, None)
                 signal.raise_signal(signal.SIGTERM)
         assert caught.value.code == 0
     finally:

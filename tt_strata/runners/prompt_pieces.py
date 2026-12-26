@@ -81,17 +81,21 @@ def set_padded_rows(tensors: list, real_n: int, value: float, dev, chips: int) -
     return out
 
 
-def one_row(x, row: int):
-    """Row `row` of [1, 1, rows, dim] as tiles, with the same kernels for every row. Frees x."""
+def one_row(x, row: int, *, layout=None):
+    """Read one row of a tiled [1, 1, rows, dim] tensor and free the input."""
     import ttnn
 
     rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
     ttnn.deallocate(x)
-    r = ttnn.slice(rm, [0, 0, row, 0], [1, 1, row + 1, int(rm.shape[-1])])
+    dev = rm.device()
+    index = ttnn.from_torch(
+        torch.tensor([row], dtype=torch.int32), dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, **_replicated(dev, dev.get_num_devices()),
+    )
+    out = ttnn.embedding(index, rm, layout=ttnn.TILE_LAYOUT if layout is None else layout)
+    ttnn.deallocate(index)
     ttnn.deallocate(rm)
-    out = ttnn.to_layout(r, ttnn.TILE_LAYOUT)
-    ttnn.deallocate(r)
-    return out
+    return ttnn.unsqueeze_to_4D(out)
 
 
 def warm_up_steps(*, reset, prefill, decode, limit: int, far: int | None = None, starts=None, vocab: int = 1000, lengths=None):

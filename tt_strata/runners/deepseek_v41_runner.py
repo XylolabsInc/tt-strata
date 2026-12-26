@@ -21,7 +21,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import cached_property
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import math
 import mmap
@@ -39,10 +39,10 @@ from ..format.tensix_format import check_s15_5trit_layout
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair
 from . import paths as _paths, server_stop
 from .compressed_decode import (
-    CompressedDecode, CompressedTail, free_head, head_output, pool_group, prepare_tables,
+    CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
 )
-from .prompt_pieces import groups_capacity, groups_mask, groups_starts, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
+from .prompt_pieces import groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
 
@@ -1522,10 +1522,7 @@ class DeepSeekV41StrataHost:
         ttnn.deallocate(pre_mix)
         for s in streams:
             ttnn.deallocate(s)
-        h_rm = ttnn.to_layout(h_fin, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(h_fin)
-        last_rm = ttnn.slice(h_rm, [0, 0, real_n - 1, 0], [1, 1, real_n, self.H]); ttnn.deallocate(h_rm)
-        last_t = ttnn.to_layout(last_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(last_rm)
-        return self._lm_head_argmax(last_t)
+        return self._lm_head_argmax(one_row(h_fin, real_n - 1))
 
     def _decode_layers(self, h0, pos, *, hashes=None, decode=None):
         import ttnn
@@ -1704,7 +1701,9 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
             msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "Hello")}]
             max_new = int(req.get("max_tokens", 128))
             pids = _encode_chat(tok, msgs)
-            with lock:
+            with self.server.trace_request(lock, DecodeTraceError) as ready:
+                if not ready:
+                    return self._send(503, {"error": "decoder unavailable"})
                 out_ids, stats = host_runner.generate(pids, max_new=max_new, stop_ids=stop_ids)
             text = tok.decode(out_ids, skip_special_tokens=True)
             return self._send(200, {
@@ -1716,7 +1715,7 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
                 "x_tt_stats": stats,
             })
 
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = server_stop.TraceThreadingHTTPServer((host, port), Handler)
     print(f"[dsv41_strata] Serving {model_name} on http://{host}:{port}", flush=True)
     server_stop.serve(srv, lock)
 

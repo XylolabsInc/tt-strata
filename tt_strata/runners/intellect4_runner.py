@@ -26,11 +26,11 @@ from safetensors import safe_open
 
 from . import paths as _paths, server_stop
 from .compressed_decode import (
-    CompressedDecode, CompressedTail, free_head, head_output, pool_group, prepare_tables,
+    CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
 )
 from .expert_sharding import mckp_tp4i_shape, pack_tp4i, resolve_expert_sharding, tp4i_source
-from .prompt_pieces import PROMPT_LENGTHS, groups_capacity, groups_mask, groups_starts, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
+from .prompt_pieces import PROMPT_LENGTHS, groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
 
@@ -1095,14 +1095,7 @@ class Intellect4StrataHost:
                 ttnn.deallocate(s)
         streams = self._prefill_piece(ids[start:], start, t_pad)
 
-        last_rows = []
-        for s in streams:
-            s_rm = ttnn.to_layout(s, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(s)
-            if int(s_rm.shape[2]) > 1:
-                r_rm = ttnn.slice(s_rm, [0, 0, real_n - 1, 0], [1, 1, real_n, self.H]); ttnn.deallocate(s_rm)
-            else:
-                r_rm = s_rm
-            last_rows.append(r_rm)
+        last_rows = [one_row(s, real_n - 1, layout=ttnn.ROW_MAJOR_LAYOUT) for s in streams]
         st4_rm = ttnn.concat(last_rows, dim=2)
         for r_rm in last_rows:
             ttnn.deallocate(r_rm)
@@ -1255,7 +1248,7 @@ def main() -> None:
             print("=== STATS ===\n" + json.dumps(st, indent=2))
         elif args.mode == "serve":
             import threading
-            from http.server import BaseHTTPRequestHandler, HTTPServer
+            from http.server import BaseHTTPRequestHandler
 
             _lock = threading.Lock()
 
@@ -1287,7 +1280,9 @@ def main() -> None:
                     req = json.loads(self.rfile.read(n).decode("utf-8"))
                     msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "")}]
                     max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or args.max_new_tokens)
-                    with _lock:
+                    with self.server.trace_request(_lock, DecodeTraceError) as ready:
+                        if not ready:
+                            return self._json(503, {"error": "decoder unavailable"})
                         ids = _chat_ids(tok, msgs)
                         gids, st = host.generate(ids, max_new_tokens=max_tok, eos_ids=eos)
                         txt = tok.decode(gids, skip_special_tokens=True)
@@ -1305,7 +1300,7 @@ def main() -> None:
                         "x_tt_stats": st,
                     })
 
-            srv = HTTPServer((args.host, args.port), _Handler)
+            srv = server_stop.TraceHTTPServer((args.host, args.port), _Handler)
             print(f"[intellect4-strata] Listening on http://{args.host}:{args.port} ({args.model_id})", flush=True)
             server_stop.serve(srv, _lock)
         else:

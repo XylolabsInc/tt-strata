@@ -16,7 +16,8 @@ from tt_strata.runners import bh_tp4_ops as tp4, glimmer_runner as runner, serve
 @pytest.fixture
 def glimmer(monkeypatch):
     events = Mock()
-    dev, k, v = SimpleNamespace(enable_program_cache=events.cache), object(), object()
+    dev = SimpleNamespace(enable_program_cache=events.cache, set_program_cache_misses_allowed=events.cache_misses)
+    k, v = object(), object()
     tt = SimpleNamespace(uint32="u32", int32="i32", ROW_MAJOR_LAYOUT="row", DRAM_MEMORY_CONFIG="dram")
 
     def from_torch(data, *, dtype, layout, mesh_mapper, device=None, memory_config=None):
@@ -77,13 +78,19 @@ def test_capture_order_and_replay_inputs(glimmer):
     calls = [c[0] for c in events.mock_calls]
     assert calls[:3] == ["warm_shapes", "prefill", "reset"]
     begin = calls.index("begin")
-    assert calls[begin - 5:begin + 3] == ["body", "read", "free", "free", "sync", "begin", "body", "end"]
-    assert calls[begin + 3:] == ["write"] * 3 + ["replay", "read", "reset"]
+    assert calls[begin - 6:begin + 4] == [
+        "body", "read", "free", "free", "sync", "cache_misses", "begin", "body", "end", "cache_misses",
+    ]
+    assert calls[begin + 4:] == ["write"] * 3 + ["replay", "read", "sync", "release"] + ["free"] * 5 + ["reset"]
+    assert events.cache_misses.call_args_list == [call(False), call(True)]
     events.begin.assert_called_once_with(host.dev, cq_id=0)
     events.end.assert_called_once_with(host.dev, 0, cq_id=0)
-    events.body.assert_has_calls([call(*host._trace_in), call(*host._trace_in)])
+    assert not host._trace_in and host._trace is None and host._trace_out is None
     assert host._trace_replays == 0
 
+    host.prefill([1])
+    host.decode_step(9, 1)
+    events.body.assert_has_calls([call(*host._trace_in), call(*host._trace_in)])
     events.reset_mock()
     for token, pos in [(42, 31), (71, 513)]:
         assert host.decode_step(token, pos) == (9, None)
@@ -104,14 +111,16 @@ def test_every_answer_records_its_own_trace(glimmer):
     host, events = glimmer
     for _, run in host.warm_up_steps():
         run()
-    for _ in range(2):
+    for i in range(2):
         events.reset_mock()
         _, stats = host.generate([1, 2, 3], max_new_tokens=4)
         assert stats["trace"] and stats["trace_replays"] == 2
         calls = [c[0] for c in events.mock_calls]
         # The trace of the answer before is gone before the prompt allocates anything.
-        assert calls.index("release") < calls.index("prefill") < calls.index("begin") < calls.index("replay")
-        assert calls.count("release") == calls.count("begin") == 1
+        assert calls.index("prefill") < calls.index("begin") < calls.index("replay")
+        if i:
+            assert calls.index("release") < calls.index("prefill")
+        assert calls.count("release") == i and calls.count("begin") == 1
         events.embed_eager.assert_not_called()
 
 
@@ -187,8 +196,10 @@ def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, mon
     for name in ("STRATA_FAST_LINEAR", "STRATA_FAST_RMSNORM", "STRATA_FAST_HEAD", "STRATA_CCL_MODE", "STRATA_CCL_L1"):
         monkeypatch.setenv(name, "0")
 
-    def serve(*_):
+    def serve(host, *_):
         events.listen()
+        if mode == "trace":
+            host.generate([1], max_new_tokens=3)
         listener = SimpleNamespace(serve_forever=lambda: signal.raise_signal(signal.SIGTERM))
         server_stop.serve(listener, threading.Lock())
 
@@ -208,7 +219,7 @@ def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, mon
     calls = [c[0] for c in events.mock_calls]
     if mode == "trace":
         assert calls.index("cache") < calls.index("begin") < calls.index("end") < calls.index("listen")
-        assert calls.index("listen") < calls.index("release") < calls.index("close")
+        assert calls.index("listen") < len(calls) - 1 - calls[::-1].index("release") < calls.index("close")
     elif mode == "failed_end":
         assert calls.index("end") < calls.index("close") < calls.index("listen")
         assert eager._trace_failed and "release" not in calls and calls.count("begin") == 1

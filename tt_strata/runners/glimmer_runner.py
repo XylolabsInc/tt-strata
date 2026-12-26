@@ -17,7 +17,7 @@ Runs 100% on-NPU across 4-chip Blackhole `P300x2` (TP4+EP4) OR single-chip `p300
 from __future__ import annotations
 
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import math
 import os
@@ -647,6 +647,8 @@ class GlimmerStrataHost:
             ttnn.deallocate(out)
 
     def warm_up_steps(self):
+        if self._trace is not None:
+            yield "releasing the previous decode trace", self.release_trace
         self._trace_ready = False  # the steps below build the kernels of the step without a trace
         yield from warm_up_steps(
             reset=self.reset_states, prefill=lambda ids: self.prefill(ids)[0],
@@ -671,6 +673,7 @@ class GlimmerStrataHost:
             raise
         except Exception as exc:
             self._give_up_trace(exc)
+        self.release_trace()
         self._trace_replays = 0
         self.reset_states()
 
@@ -687,11 +690,15 @@ class GlimmerStrataHost:
             ttnn.deallocate(h)
         try:
             ttnn.synchronize_device(self.dev, cq_id=0)
-            self._trace = ttnn.begin_trace_capture(self.dev, cq_id=0)
+            self.dev.set_program_cache_misses_allowed(False)
             try:
-                self._trace_out = self._decode_body(*self._trace_in)
+                self._trace = ttnn.begin_trace_capture(self.dev, cq_id=0)
+                try:
+                    self._trace_out = self._decode_body(*self._trace_in)
+                finally:
+                    ttnn.end_trace_capture(self.dev, self._trace, cq_id=0)
             finally:
-                ttnn.end_trace_capture(self.dev, self._trace, cq_id=0)
+                self.dev.set_program_cache_misses_allowed(True)
         except Exception as exc:
             self._give_up_trace(exc)
         return token, None
@@ -714,8 +721,11 @@ class GlimmerStrataHost:
         import ttnn
 
         if self._trace is not None:
-            ttnn.synchronize_device(self.dev, cq_id=0)
-            ttnn.release_trace(self.dev, self._trace)
+            try:
+                ttnn.synchronize_device(self.dev, cq_id=0)
+                ttnn.release_trace(self.dev, self._trace)
+            except Exception as exc:
+                raise _DecodeTraceError("failed to release the decode trace") from exc
             self._trace = None
         for t in self._trace_in:
             ttnn.deallocate(t)
@@ -860,7 +870,10 @@ class GlimmerStrataHost:
         return self._read_lm_head(*self._trace_out)
 
     def decode_step(self, tok_id: int, pos_int: int, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
-        if self._trace_ready and not self._trace_failed and not return_logits:
+        if return_logits:
+            if self._trace is not None:
+                self.release_trace()
+        elif self._trace_ready and not self._trace_failed:
             if self._trace is None:
                 return self._record_step(tok_id, pos_int)
             result = self._replay_decode(tok_id, pos_int)
@@ -896,7 +909,7 @@ class GlimmerStrataHost:
         t_dec = time.perf_counter() - t_dec0
         trace = trace_stats(self, self.use_trace)
         trace["trace_replays"] -= replays_before
-        trace["trace"] = trace["trace"] and trace["trace_replays"] > 0
+        trace["trace"] = trace["trace_replays"] > 0
         return gen, {
             "prompt_tokens": len(prompt_ids),
             "gen_tokens": len(gen),
@@ -938,7 +951,9 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
             if self.path == "/v1/chat/completions":
                 msgs = body.get("messages", [])
                 pids = _chat_ids(tok, msgs)
-                with lock:
+                with self.server.trace_request(lock, _DecodeTraceError) as ready:
+                    if not ready:
+                        return self._send(503, {"error": "decoder unavailable"})
                     gids, stats = host.generate(pids, max_new_tokens=max_toks, eos_ids=eos)
                 text = tok.decode(gids, skip_special_tokens=True)
                 self._send(
@@ -955,7 +970,7 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
             else:
                 self._send(404, {"error": "not found"})
 
-    srv = ThreadingHTTPServer((bind_host, port), Handler)
+    srv = server_stop.TraceThreadingHTTPServer((bind_host, port), Handler)
     print(f"[glimmer_strata] Listening on http://{bind_host}:{port} ({model_name})", flush=True)
     server_stop.serve(srv, lock)
 
@@ -998,7 +1013,8 @@ def main() -> None:
             _run(args, store, tok, eos, trace=True)
             return
         except _DecodeTraceError:
-            pass
+            if server_stop.requested():
+                raise
     _run(args, store, tok, eos, trace=False)
 
 

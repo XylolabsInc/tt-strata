@@ -45,7 +45,7 @@ from .nemochonk_memory import (
     validate_prompt_length,
     validate_strata_profile,
 )
-from .prompt_pieces import PROMPT_LENGTHS, later_piece_mask, prompt_pieces, warm_up_steps
+from .prompt_pieces import PROMPT_LENGTHS, later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -761,12 +761,7 @@ class NemoChonkHost:
             return tok_id, dumps
 
         # Extract last token row across the 3 streams
-        last_streams = []
-        for s in range(self.num_streams):
-            s_rm = ttnn.to_layout(streams[s], ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(streams[s])
-            r_rm = ttnn.slice(s_rm, [0, 0, n - 1, 0], [1, 1, n, self.dim]); ttnn.deallocate(s_rm)
-            last_streams.append(ttnn.to_layout(r_rm, ttnn.TILE_LAYOUT))
-            ttnn.deallocate(r_rm)
+        last_streams = [one_row(s, n - 1) for s in streams]
         normed = self.final_readout.read_normed(last_streams, self.final_norm, self.eps)
         for ls in last_streams:
             ttnn.deallocate(ls)
