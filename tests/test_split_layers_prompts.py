@@ -120,3 +120,42 @@ def test_a_glm_pack_does_not_go_on_with_another_revision(tmp_path):
     with pytest.raises(ValueError, match="shards from revision 'main'"):
         pack.main(["--out-store", str(tmp_path), "--dl-tmp", str(tmp_path / "dl")])
     assert json.loads((tmp_path / "pack_state.json").read_text()) == state
+
+
+@pytest.mark.parametrize("options, regions", [([], [24 << 20, 0]), (["--no-trace"], [0])])
+def test_ling_flash_records_a_trace_unless_it_does_not_fit(monkeypatch, tmp_path, capsys, options, regions):
+    from tt_strata.runners import bh_tp4_ops, server_stop
+
+    opened, closed = [], []
+
+    class Served(Exception):
+        pass
+
+    class Host:
+        def __init__(self, store, dev, **kw):
+            if dev:
+                raise RuntimeError("TT_FATAL\nOut of Memory: Not enough space to allocate 1 B DRAM buffer")
+            self.use_trace = kw["use_trace"]
+
+        def warm_up_steps(self):
+            assert self._trace_failed == self.use_trace  # with no region left, a requested trace counts as failed
+            raise Served
+
+        def release_trace(self):
+            pass
+
+    tokenizer = SimpleNamespace(eos_token_id=None)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: tokenizer)))
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(close_mesh_device=closed.append))
+    monkeypatch.setattr(bh_tp4_ops, "open_mesh", lambda **kw: opened.append(kw["trace_region_size"]) or kw["trace_region_size"])
+    monkeypatch.setattr(server_stop, "exit_on_sigterm", lambda: None)
+    monkeypatch.setattr(ling32_flash_runner, "Ling32FlashHost", Host)
+    monkeypatch.setattr(ling32_flash_runner, "Ling32FlashStore", lambda path: None)
+    for name in ("TT_VISIBLE_DEVICES", "TT_MESH_GRAPH_DESC_PATH", "TENSIX_DECODE_PROGRAM", "STRATA_FABRIC"):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setenv("TT_METAL_CACHE", str(tmp_path / "bundle"))
+    monkeypatch.setattr(sys, "argv", ["ling32_flash_runner", "--store", str(tmp_path), "--serve", *options])
+    with pytest.raises(Served):
+        ling32_flash_runner.main()
+    assert opened == closed == regions
+    assert ("TRACE FALLBACK -> EAGER" in capsys.readouterr().out) == (len(regions) == 2)

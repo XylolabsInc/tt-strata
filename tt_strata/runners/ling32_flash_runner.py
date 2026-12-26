@@ -30,7 +30,7 @@ from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
 from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
-from .trace_stats import trace_stats
+from .trace_stats import out_of_dram, trace_stats
 
 _paths.ensure_kernels_on_path()
 
@@ -45,6 +45,7 @@ from .bh_kda_mla import (
     _rep_kw,
 )
 
+TRACE_REGION_SIZE = 24 << 20  # per chip; the recorded step takes 15 MiB
 PIECES = (32, 128, 256)  # the model leaves 0.17 GiB per chip free, too little for the experts' buffers of 512 rows
 
 
@@ -692,7 +693,7 @@ def main():
     ap.add_argument("--max-seq", type=int, default=4224)
     ap.add_argument("--prompt", default="Explain what a mixture-of-experts transformer is in two sentences.")
     ap.add_argument("--max-new-tokens", type=int, default=64)
-    ap.add_argument("--trace", action="store_true")
+    ap.add_argument("--trace", action=argparse.BooleanOptionalAction, default=True, help="Decode by replaying a recorded trace")
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--ans7", action="store_true")
     ap.add_argument("--serve", action="store_true")
@@ -728,17 +729,30 @@ def main():
 
     t_load0 = time.perf_counter()
     server_stop.exit_on_sigterm()
-    dev = tp4.open_mesh(chips=4, trace_region_size=(96 * 1024 * 1024 if args.trace else 0), fabric=args.fabric)
-    host = None
+    dev = host = None
     try:
-        host = Ling32FlashHost(
-            Ling32FlashStore(store),
-            dev,
-            chips=4,
-            max_layers=(args.max_layers or None),
-            max_seq=args.max_seq,
-            use_trace=args.trace,
-        )
+        for region in (TRACE_REGION_SIZE, 0) if args.trace else (0,):
+            dev = tp4.open_mesh(chips=4, trace_region_size=region, fabric=args.fabric)
+            try:
+                host = Ling32FlashHost(
+                    Ling32FlashStore(store),
+                    dev,
+                    chips=4,
+                    max_layers=(args.max_layers or None),
+                    max_seq=args.max_seq,
+                    use_trace=args.trace,
+                )
+                host._trace_failed = args.trace and not region
+                if args.serve:
+                    server_warmup.warm_up(host.warm_up_steps())
+                break
+            except RuntimeError as exc:
+                if not region or not out_of_dram(exc):
+                    raise
+                print(f"[ling32_flash_strata] TRACE FALLBACK -> EAGER: {str(exc).splitlines()[0]}", flush=True)
+            host = None
+            ttnn.close_mesh_device(dev)
+            dev = None
         load_s = time.perf_counter() - t_load0
         dram_info = dram_usage_summary(dev)
 
@@ -777,7 +791,6 @@ def main():
             return gen, ms, dt_pf
 
         if args.serve:
-            server_warmup.warm_up(host.warm_up_steps())
             srv_lock = threading.Lock()
             model_name = args.model_name
 
@@ -912,7 +925,8 @@ def main():
     finally:
         if host is not None:
             host.release_trace()
-        ttnn.close_mesh_device(dev)
+        if dev is not None:
+            ttnn.close_mesh_device(dev)
 
 
 if __name__ == "__main__":
