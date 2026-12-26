@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import math
 import os
 from pathlib import Path
 import threading
@@ -25,7 +24,11 @@ import time
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths, server_stop, server_warmup
+from . import paths as _paths, server_stop
+from .compressed_decode import (
+    CompressedDecode, CompressedTail, free_head, head_output, pool_group, prepare_tables,
+    read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
+)
 from .prompt_pieces import PROMPT_LENGTHS, groups_capacity, groups_mask, groups_starts, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
@@ -226,7 +229,7 @@ def _apply_trailing_rope_npu(x, cos_d, sin_d, j64, *, inverse: bool = False):
 class BlackholeDeepseekV4Attention:
     """100% on-NPU TP4 DeepseekV4Attention (16Q/chip, 1KV replicated, D=512, trailing-64 RoPE, exact attn_sink)."""
 
-    def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, *, max_seq: int, rope_dev: dict, j64, attn_fmt: str = "bfp8"):
+    def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, *, max_seq: int, rope_dev: dict, j64, attn_fmt: str = "bfp8", trace_decode: bool = False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -282,7 +285,7 @@ class BlackholeDeepseekV4Attention:
             )
 
         # O(1) Paged LatentCache in TILE_LAYOUT (+1 spare page so slice never aliases pages!)
-        self.n_kv_pages = math.ceil(max_seq / TILE) + window_span(0, 1, self.window)[2] // TILE + 1
+        self.n_kv_pages = window_pages(max_seq, self.window, trace_decode)
         self.kv_table = _to_dev_rep(
             dev, torch.arange(self.n_kv_pages, dtype=torch.int32)[None], chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
         )
@@ -320,6 +323,7 @@ class BlackholeDeepseekV4Attention:
             self._tail_g_rows: list = []
             self._n_comp = 0
         self._seen = 0
+        self.decode_tail = None
 
     def reset(self) -> None:
         import ttnn
@@ -409,9 +413,7 @@ class BlackholeDeepseekV4Attention:
     def _update_paged_one(self, pages, table, row_tile, idx: int) -> None:
         import ttnn
         pos_i32 = _to_dev_rep(self.dev, torch.tensor([idx], dtype=torch.int32), self.chips, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        shard = ttnn.interleaved_to_sharded(row_tile, self.cache_shard)
-        ttnn.experimental.paged_update_cache(pages, shard, update_idxs_tensor=pos_i32, page_table=table)
-        ttnn.deallocate(shard)
+        write_row(pages, table, self.cache_shard, row_tile, pos_i32)
         ttnn.deallocate(pos_i32)
 
     def _compress_piece(self, ckv_rm, cg_rm, real_n: int, start_pos: int, t_pad: int, pdim: int) -> None:
@@ -565,11 +567,7 @@ class BlackholeDeepseekV4Attention:
                         ttnn.deallocate(t)
                     self._tail_kv_rows = []
                     self._tail_g_rows = []
-                gt = ttnn.transpose(g_cat, 2, 3); ttnn.deallocate(g_cat)
-                wt = ttnn.softmax(gt, dim=3); ttnn.deallocate(gt)
-                w = ttnn.transpose(wt, 2, 3); ttnn.deallocate(wt)
-                prod = ttnn.multiply(kv_cat, w); ttnn.deallocate(kv_cat); ttnn.deallocate(w)
-                pooled = ttnn.sum(prod, dim=2, keepdim=True); ttnn.deallocate(prod)  # [1, 1, 1, 512]
+                pooled = pool_group(kv_cat, g_cat)
                 p_norm = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
                 pos_u = _to_dev_rep(self.dev, torch.tensor([[grp_pos]], dtype=torch.int32).to(torch.uint32), self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
                 c_g = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.cos_c_rm, layout=ttnn.TILE_LAYOUT))
@@ -584,7 +582,57 @@ class BlackholeDeepseekV4Attention:
             ttnn.deallocate(ckv_rm)
             ttnn.deallocate(cg_rm)
 
-    def forward(self, x_dev, real_n: int, start_pos: int):
+    def _compress_decode(self, x_dev, group):
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        fid = ops.fidelity_for(self.fmt)
+        key = tp4.local_linear(x_dev, self.comp_wkv, fid)
+        gate = tp4.local_linear(x_dev, self.comp_wgate, fid)
+        keys, gates = self.decode_tail.update(key, gate, group)
+        if self.overlap:
+            rate, d = self.comp_rate, self.D
+            parts, current = [], []
+            for source in (keys, gates):
+                rows = ttnn.embedding(group.order, source, layout=ttnn.ROW_MAJOR_LAYOUT)
+                rows4 = ttnn.unsqueeze_to_4D(rows)
+                a = ttnn.slice(rows4, [0, 0, 0, 0], [1, 1, rate, d])
+                b = ttnn.slice(rows4, [0, 0, rate, d], [1, 1, 2 * rate, 2 * d])
+                del rows4
+                ttnn.deallocate(rows)
+                both = ttnn.concat([a, b], dim=2); ttnn.deallocate(a)
+                parts.append(ttnn.to_layout(both, ttnn.TILE_LAYOUT)); ttnn.deallocate(both)
+                current.append(ttnn.to_layout(b, ttnn.TILE_LAYOUT)); ttnn.deallocate(b)
+            k, g = parts
+            k_first, g_first = current
+            g_with_ape = ttnn.add(g, self.comp_ape_32_dev); ttnn.deallocate(g)
+            both = pool_group(k, g_with_ape)
+            g_first_ape = ttnn.add(g_first, self.comp_ape_b_dev); ttnn.deallocate(g_first)
+            first = pool_group(k_first, g_first_ape)
+            pooled = ttnn.where(group.previous, both, first)
+            ttnn.deallocate(both); ttnn.deallocate(first)
+        else:
+            g = ttnn.add(gates, self.comp_ape_dev)
+            pooled = pool_group(ttnn.clone(keys), g)
+        normed = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
+        cos, sin = rope_rows(self.cos_c_rm, self.sin_c_rm, group.rope)
+        rot = _apply_trailing_rope_npu(normed, cos, sin, self.j64)
+        ttnn.deallocate(normed); ttnn.deallocate(cos); ttnn.deallocate(sin)
+        write_row(self.comp_pages, self.comp_table, self.cache_shard, rot, group.row)
+        ttnn.deallocate(rot)
+
+    def _with_compressed_rows(self, window, capacity):
+        import ttnn
+
+        cache = ttnn.reshape(self.comp_pages, (1, 1, self.n_comp_pages * TILE, self.D))
+        rows = ttnn.slice(cache, [0, 0, 0, 0], [1, 1, capacity, self.D])
+        del cache
+        out = ttnn.concat([window, rows], dim=2)
+        ttnn.deallocate(window); ttnn.deallocate(rows)
+        return out
+
+    def forward(self, x_dev, real_n: int, start_pos: int, *, decode=None):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -604,10 +652,11 @@ class BlackholeDeepseekV4Attention:
         q_n = ops.rms_norm(q_t, None, self.eps); ttnn.deallocate(q_t)
 
         # Fetch cos/sin [1, 1, t_pad, 64] on NPU
-        if t_pad == 1:
+        if decode is not None:
+            cos_q, sin_q = rope_rows(self.cos_rm, self.sin_rm, decode.pos)
+        elif t_pad == 1:
             pos_u = _to_dev_rep(self.dev, torch.tensor([[start_pos]], dtype=torch.int32).to(torch.uint32), self.chips, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-            cos_q = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.cos_rm, layout=ttnn.TILE_LAYOUT))
-            sin_q = ttnn.unsqueeze_to_4D(ttnn.embedding(pos_u, self.sin_rm, layout=ttnn.TILE_LAYOUT))
+            cos_q, sin_q = rope_rows(self.cos_rm, self.sin_rm, pos_u)
             ttnn.deallocate(pos_u)
         else:
             cos_q = ttnn.slice(self.cos_tile, [0, 0, start_pos, 0], [1, 1, start_pos + t_pad, self.R])
@@ -616,36 +665,46 @@ class BlackholeDeepseekV4Attention:
         q_rot = _apply_trailing_rope_npu(q_n, cos_q, sin_q, self.j64); ttnn.deallocate(q_n)
         kv_rot = _apply_trailing_rope_npu(kv, cos_q, sin_q, self.j64); ttnn.deallocate(kv)
 
-        # The cache holds position p in row p + lead; see window_span.
-        first, span, lead = window_span(start_pos, t_pad, self.window)
-        if t_pad == 1:
-            self._update_paged_one(self.kv_pages, self.kv_table, kv_rot, start_pos + lead)
+        if decode is not None:
+            write_row(self.kv_pages, self.kv_table, self.cache_shard, kv_rot, decode.kv_row)
+            ttnn.deallocate(kv_rot)
+            if self.has_comp:
+                group = decode.groups[self.comp_rate]
+                self._compress_decode(x_dev, group)
+            kv_all_tile = read_window(self, decode)
+            mask_dev = decode.window_mask
+            if self.has_comp:
+                kv_all_tile = self._with_compressed_rows(kv_all_tile, group.capacity)
+                mask_dev = ttnn.concat([mask_dev, group.mask], dim=3)
         else:
-            table = pages_from(self, "window", self.n_kv_pages, start_pos + lead, self.dev, self.chips)
-            ttnn.experimental.paged_fill_cache(self.kv_pages, kv_rot, table, batch_idx=0)
-        ttnn.deallocate(kv_rot)
-        self._seen = start_pos + real_n
+            # The cache holds position p in row p + lead; see window_span.
+            first, span, lead = window_span(start_pos, t_pad, self.window)
+            if t_pad == 1:
+                self._update_paged_one(self.kv_pages, self.kv_table, kv_rot, start_pos + lead)
+            else:
+                table = pages_from(self, "window", self.n_kv_pages, start_pos + lead, self.dev, self.chips)
+                ttnn.experimental.paged_fill_cache(self.kv_pages, kv_rot, table, batch_idx=0)
+            ttnn.deallocate(kv_rot)
+            self._seen = start_pos + real_n
 
-        if self.has_comp:
-            self._compress_update_npu(x_dev, real_n, start_pos)
+            if self.has_comp:
+                self._compress_update_npu(x_dev, real_n, start_pos)
 
-        # The window and a fixed step of compressed rows, whatever is filled: the mask hides the rest.
-        kv_seq_t = ttnn.reshape(self.kv_pages, (1, 1, self.n_kv_pages * TILE, self.D))
-        kv_all_tile = ttnn.slice(kv_seq_t, [0, 0, first, 0], [1, 1, first + span, self.D])
-        del kv_seq_t
-        mask = window_mask(start_pos, real_n, t_pad, self.window)
-        if self.has_comp:
-            c_seq_t = ttnn.reshape(self.comp_pages, (1, 1, self.n_comp_pages * TILE, self.D))
-            capacity = groups_capacity(start_pos + t_pad, self.comp_rate, self.max_comp)
-            c_tile = ttnn.slice(c_seq_t, [0, 0, 0, 0], [1, 1, capacity, self.D])
-            del c_seq_t
-            kv_both = ttnn.concat([kv_all_tile, c_tile], dim=2)
-            ttnn.deallocate(kv_all_tile); ttnn.deallocate(c_tile); kv_all_tile = kv_both
-            mask = torch.cat([mask, groups_mask(start_pos, real_n, t_pad, self.comp_rate, self._n_comp, capacity)], dim=3)
-        mask_dev = _to_dev_rep(self.dev, mask.contiguous(), self.chips)
+            # The window and a fixed step of compressed rows, whatever is filled: the mask hides the rest.
+            kv_seq_t = ttnn.reshape(self.kv_pages, (1, 1, self.n_kv_pages * TILE, self.D))
+            kv_all_tile = ttnn.slice(kv_seq_t, [0, 0, first, 0], [1, 1, first + span, self.D])
+            del kv_seq_t
+            mask = window_mask(start_pos, real_n, t_pad, self.window)
+            if self.has_comp:
+                capacity = groups_capacity(start_pos + t_pad, self.comp_rate, self.max_comp)
+                kv_all_tile = self._with_compressed_rows(kv_all_tile, capacity)
+                mask = torch.cat([mask, groups_mask(start_pos, real_n, t_pad, self.comp_rate, self._n_comp, capacity)], dim=3)
+            mask_dev = _to_dev_rep(self.dev, mask.contiguous(), self.chips)
 
         ao = self._sink_attn_npu(q_rot, kv_all_tile, mask_dev)
-        ttnn.deallocate(q_rot); ttnn.deallocate(kv_all_tile); ttnn.deallocate(mask_dev)
+        ttnn.deallocate(q_rot); ttnn.deallocate(kv_all_tile)
+        if decode is None or self.has_comp:
+            ttnn.deallocate(mask_dev)
         out = self._finish_output_npu(ao, cos_q, sin_q, t_pad, real_n)
         ttnn.deallocate(cos_q); ttnn.deallocate(sin_q)
         return out
@@ -800,7 +859,12 @@ class BlackholeDeepseekV4MoE:
 
 
 class Intellect4StrataHost:
-    def __init__(self, store: Intellect4Store, dev, *, chips: int = 4, max_seq: int = 4096, attn_fmt: str = "bfp8", max_layers: int | None = None):
+    TRACE_NAME = "intellect4_strata"
+
+    def __init__(
+        self, store: Intellect4Store, dev, *, chips: int = 4, max_seq: int = 4096, attn_fmt: str = "bfp8",
+        max_layers: int | None = None, use_trace: bool = False,
+    ):
         import ttnn
         from tensix_runner import ops
         from tt_strata.kernels import strata_moe as sm
@@ -812,6 +876,7 @@ class Intellect4StrataHost:
         self.chips = chips
         self.max_seq = max_seq
         self.cfg = store.cfg
+        self.use_trace = use_trace
         self.H = int(self.cfg["hidden_size"])
         self.hc_mult = int(self.cfg["hc_mult"])
         self.hc_eps = float(self.cfg["hc_eps"])
@@ -871,11 +936,39 @@ class Intellect4StrataHost:
                 ),
                 "attn_norm": ops.norm_weight(dev, store.get_layer(l, "attn_norm.weight"), offset=0.0),
                 "ffn_norm": ops.norm_weight(dev, store.get_layer(l, "ffn_norm.weight"), offset=0.0),
-                "attn": BlackholeDeepseekV4Attention(dev, chips, store, l, max_seq=max_seq, rope_dev=rope_dev, j64=j64, attn_fmt=attn_fmt),
+                "attn": BlackholeDeepseekV4Attention(
+                    dev, chips, store, l, max_seq=max_seq, rope_dev=rope_dev, j64=j64,
+                    attn_fmt=attn_fmt, trace_decode=use_trace,
+                ),
                 "moe": BlackholeDeepseekV4MoE(dev, chips, store, l, self.h128),
             })
             if (l + 1) % 8 == 0 or l == self.n_layers - 1:
                 print(f"[intellect4_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
+
+        rates = {lay["attn"].comp_rate: lay["attn"].max_comp for lay in self.layers if lay["attn"].has_comp}
+        overlap = next((lay["attn"].comp_rate for lay in self.layers if lay["attn"].has_comp and lay["attn"].overlap), 0)
+        self._decode_trace = CompressedDecode(
+            self, window=int(self.cfg["sliding_window"]), width=int(self.cfg["head_dim"]), rates=rates, overlap=overlap,
+        )
+
+    def _prepare_decode(self):
+        for lay in self.layers:
+            attn = lay["attn"]
+            prepare_tables(attn, attn.comp_rate if attn.has_comp else 0)
+            if attn.has_comp:
+                attn.decode_tail = CompressedTail(attn, attn.comp_rate, attn.D * (1 + attn.overlap), overlap=attn.overlap)
+
+    def _release_decode(self):
+        for lay in self.layers:
+            attn = lay["attn"]
+            if attn.decode_tail is not None:
+                attn.decode_tail.release()
+                attn.decode_tail = None
+
+    def _write_decode_token(self, inputs, tok, pos):
+        ids = torch.zeros(1, TILE, dtype=torch.uint32)
+        ids[0, 0] = tok
+        inputs.ids = inputs.put("token", ids)
 
     def reset_states(self) -> None:
         for lay in self.layers:
@@ -898,8 +991,8 @@ class Intellect4StrataHost:
             return t_ids, ttnn.reshape(e, (1, 1, t_pad, self.H))
         return t_ids, ttnn.reshape(e, (1, 1, real_n, self.H), (1, 1, t_pad, self.H))
 
-    def _hyper_head_and_lm_npu(self, hyper_4xh):
-        """100% on-NPU HyperHead collapse + final RMSNorm + TP4 `lm_head_fast_top1`."""
+    def _hyper_head(self, hyper_4xh):
+        """HyperHead collapse and final RMSNorm."""
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -924,28 +1017,29 @@ class Intellect4StrataHost:
         h_last = ttnn.matmul(pre_m, h_32_t); ttnn.deallocate(pre_m); ttnn.deallocate(h_32_t)  # [1, 1, 1, H]
 
         hn = tp4.fast_rms_norm(h_last, self.final_norm_w, self.eps); ttnn.deallocate(h_last)
-        max16, v_loc = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
-        if max16 is not None:
-            tok_id = tp4.read_picked_token(max16, self.chips); ttnn.deallocate(max16)
-            if 0 <= tok_id < self.vocab:
-                ttnn.deallocate(hn)
-                return int(tok_id)
-        logits = tp4.lm_head_linear(hn, self.lm_head, self.chips, fidelity="hifi4"); ttnn.deallocate(hn)
-        lg_sl = logits
-        if int(logits.shape[3]) > self.vocab:  # a slice of the whole width would be the same buffer
-            lg_sl = ttnn.slice(logits, [0, 0, 0, 0], [1, 1, 1, self.vocab]); ttnn.deallocate(logits)
-        tok_d = ttnn.argmax(lg_sl, dim=3); ttnn.deallocate(lg_sl)
-        tok_t = ttnn.get_device_tensors(tok_d)[0] if self.chips > 1 else tok_d
-        tok_id = int(ttnn.to_torch(tok_t).reshape(-1)[0].item()); ttnn.deallocate(tok_d)
-        return tok_id
+        return hn
 
-    def warm_up_steps(self):
+    def _hyper_head_and_lm_npu(self, hyper):
+        output = head_output(self, self._hyper_head(hyper))
+        try:
+            return read_head(self, *output)
+        finally:
+            free_head(output)
+
+    def warm_up_steps(self, *, record=True):
+        if self._decode_trace.inputs:
+            yield "releasing the previous decode traces", self._decode_trace.release
         rates = {lay["attn"].comp_rate for lay in self.layers if lay["attn"].has_comp}
         steps = {start for rate in rates for start in groups_starts(rate, self.max_seq)}
-        return warm_up_steps(
-            reset=self.reset_states, prefill=self.prefill, decode=self.decode_step, limit=self.max_seq - 1,
-            starts=sorted(steps | {PROMPT_LENGTHS[-1]}),
+        steps = warm_up_steps(
+            reset=self.reset_states, prefill=self.prefill, decode=self._decode_eager, limit=self.max_seq,
+            starts=sorted(steps | {PROMPT_LENGTHS[-1]}), vocab=self.vocab,
         )
+        yield from self._decode_trace.warm_eager(steps)
+        if self.use_trace and not self._decode_trace._trace_failed:
+            yield "preparing the decode traces", lambda: self._decode_trace.warm(
+                prefill=self.prefill, reset=self.reset_states, eager=self._decode_eager, record=record,
+            )
 
     def _prefill_piece(self, ids: list[int], start: int, t_pad: int) -> tuple:
         """Run one piece of a prompt through the layers. The caches carry over to the next piece."""
@@ -992,14 +1086,17 @@ class Intellect4StrataHost:
         st4 = ttnn.to_layout(st4_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(st4_rm)
         tok = self._hyper_head_and_lm_npu(st4)
         ttnn.deallocate(st4)
+        for lay in self.layers:
+            attn = lay["attn"]
+            if attn.decode_tail is not None:
+                attn.decode_tail.seed(attn._tail_kv_rows, attn._tail_g_rows, len(ids))
         return tok
 
-    def decode_step(self, tok_id: int, pos_int: int) -> int:
+    def _decode_layers(self, t_ids, e, pos_int, *, decode=None):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
-        t_ids, e = self._ids_and_embed([tok_id], pad_to_tile=False)
         e_rm = ttnn.to_layout(e, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(e)
         if int(e_rm.shape[2]) > 1:
             e1_rm = ttnn.slice(e_rm, [0, 0, 0, 0], [1, 1, 1, self.H]); ttnn.deallocate(e_rm)
@@ -1011,18 +1108,40 @@ class Intellect4StrataHost:
         for lay in self.layers:
             post_a, comb_a, col_a = lay["attn_hc"].collapse(hyper)
             xn = tp4.fast_rms_norm(col_a, lay["attn_norm"], self.eps); ttnn.deallocate(col_a)
-            ao = lay["attn"].forward(ops.rows(xn, 1), 1, pos_int); ttnn.deallocate(xn)
+            ao = lay["attn"].forward(ops.rows(xn, 1), 1, pos_int, decode=decode); ttnn.deallocate(xn)
             hyper = lay["attn_hc"].inject(hyper, ao, post_a, comb_a)
 
             post_f, comb_f, col_f = lay["ffn_hc"].collapse(hyper)
             xm = tp4.fast_rms_norm(col_f, lay["ffn_norm"], self.eps); ttnn.deallocate(col_f)
             mo = lay["moe"].decode(xm, t_ids); ttnn.deallocate(xm)
             hyper = lay["ffn_hc"].inject(hyper, mo, post_f, comb_f)
-        ttnn.deallocate(t_ids)
-
-        tok = self._hyper_head_and_lm_npu(hyper)
+        hn = self._hyper_head(hyper)
         ttnn.deallocate(hyper)
-        return tok
+        return hn
+
+    def _decode_eager(self, tok_id, pos_int):
+        import ttnn
+
+        ids, e = self._ids_and_embed([tok_id], pad_to_tile=False)
+        hn = self._decode_layers(ids, e, pos_int)
+        ttnn.deallocate(ids)
+        output = head_output(self, hn)
+        try:
+            return read_head(self, *output)
+        finally:
+            free_head(output)
+
+    def _decode_body(self, inputs):
+        import ttnn
+
+        e = ttnn.embedding(inputs.ids, self.embed_w, layout=ttnn.TILE_LAYOUT)
+        e = ttnn.reshape(e, (1, 1, 1, self.H), (1, 1, TILE, self.H))
+        return head_output(self, self._decode_layers(inputs.ids, e, 0, decode=inputs))
+
+    def decode_step(self, tok_id: int, pos_int: int) -> int:
+        if self._decode_trace.traces:
+            return self._decode_trace.replay(tok_id, pos_int)
+        return self._decode_eager(tok_id, pos_int)
 
     def generate(self, prompt_ids: list[int], max_new_tokens: int = 128, eos_ids: set[int] | None = None) -> tuple[list[int], dict]:
         eos = eos_ids or set()
@@ -1031,6 +1150,7 @@ class Intellect4StrataHost:
         t_pp = time.perf_counter() - t0
         gen = [nxt]
         pos = len(prompt_ids)
+        before = self._decode_trace._trace_replays
         t_dec0 = time.perf_counter()
         for _ in range(max_new_tokens - 1):
             if nxt in eos or pos >= self.max_seq or server_stop.requested():
@@ -1046,6 +1166,7 @@ class Intellect4StrataHost:
             "pp_tok_s": round(len(prompt_ids) / max(t_pp, 1e-6), 2),
             "tg_tok_s": round(max(len(gen) - 1, 0) / max(t_dec, 1e-6), 2),
             "dec_s": round(t_dec, 3),
+            **self._decode_trace.stats(before),
         }
 
 
@@ -1056,6 +1177,7 @@ def main() -> None:
     ap.add_argument("--chips", type=int, default=4)
     ap.add_argument("--max-seq", type=int, default=4096)
     ap.add_argument("--max-layers", type=int, default=None)
+    ap.add_argument("--no-trace", action="store_true")
     ap.add_argument("--mode", choices=("bench", "generate", "serve"), default="bench")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=20000)
@@ -1071,7 +1193,6 @@ def main() -> None:
     os.environ.setdefault("STRATA_CCL_MODE", "ag_r4")
     os.environ.setdefault("STRATA_CCL_L1", "1")
 
-    import ttnn
     from transformers import AutoTokenizer
     from . import bh_tp4_ops as tp4
     from .ling32_runner import PowerSampler, dram_usage_summary
@@ -1080,9 +1201,18 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(str(args.store))
     eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
     server_stop.exit_on_sigterm()
-    dev = tp4.open_mesh(chips=args.chips, trace_region_size=0)
-    try:
-        host = Intellect4StrataHost(store, dev, chips=args.chips, max_seq=args.max_seq, max_layers=args.max_layers)
+
+    def load(dev, trace):
+        return Intellect4StrataHost(
+            store, dev, chips=args.chips, max_seq=args.max_seq, max_layers=args.max_layers, use_trace=trace,
+        )
+
+    def open_device(region):
+        return tp4.open_mesh(chips=args.chips, trace_region_size=region)
+
+    with warmed_model(
+        load, open_device, chips=args.chips, trace_region=192 << 20, requested=not args.no_trace, warm=args.mode == "serve",
+    ) as host:
         if args.mode == "generate":
             ids = _chat_ids(tok, [{"role": "user", "content": args.prompt}])
             gids, st = host.generate(ids, max_new_tokens=args.max_new_tokens, eos_ids=eos)
@@ -1092,7 +1222,6 @@ def main() -> None:
             import threading
             from http.server import BaseHTTPRequestHandler, HTTPServer
 
-            server_warmup.warm_up(host.warm_up_steps())
             _lock = threading.Lock()
 
             class _Handler(BaseHTTPRequestHandler):
@@ -1138,6 +1267,7 @@ def main() -> None:
                             "completion_tokens": st["gen_tokens"],
                             "total_tokens": st["prompt_tokens"] + st["gen_tokens"],
                         },
+                        "x_tt_stats": st,
                     })
 
             srv = HTTPServer((args.host, args.port), _Handler)
@@ -1176,7 +1306,7 @@ def main() -> None:
                 "chips": args.chips,
                 "bench_pp512_tg128": st_bench,
                 "power": p_res,
-                "dram": dram_usage_summary(dev),
+                "dram": dram_usage_summary(host.dev),
                 "ans7": f"{passed}/{len(ANS7)}",
                 "checks": checks,
             }
@@ -1184,11 +1314,6 @@ def main() -> None:
             if args.out:
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 args.out.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
-    finally:
-        if args.chips > 1:
-            ttnn.close_mesh_device(dev)
-        else:
-            ttnn.close_device(dev)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+import signal
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tt_strata.runners import compressed_decode as cd, server_stop
+
+
+class StandIn:
+    int32, uint32, bfloat16 = torch.int32, torch.uint32, torch.bfloat16
+    TILE_LAYOUT, ROW_MAJOR_LAYOUT, DRAM_MEMORY_CONFIG = "tile", "row", "dram"
+
+    def __init__(self):
+        self.events = []
+        self.recording = None
+        self.records = {}
+        self.next_id = 0
+        self.fail = None
+
+    def from_torch(self, data, **kw):
+        assert self.recording is None
+        self.events.append("allocate" if "device" in kw else "stage")
+        return data.clone()
+
+    def copy_host_to_device_tensor(self, src, dst, *, cq_id):
+        assert cq_id == 0 and self.recording is None
+        self.events.append("write")
+        dst.copy_(src)
+
+    def synchronize_device(self, dev, *, cq_id):
+        assert cq_id == 0 and self.recording is None
+        self.events.append("sync")
+
+    def begin_trace_capture(self, dev, *, cq_id):
+        assert cq_id == 0 and self.events[-1] in ("sync", "end")
+        self.recording = self.next_id
+        self.next_id += 1
+        self.events.append("begin")
+        return self.recording
+
+    def end_trace_capture(self, dev, tid, *, cq_id):
+        assert cq_id == 0 and tid == self.recording
+        if self.fail == "queue":
+            raise RuntimeError("queue still recording")
+        self.recording = None
+        self.events.append("end")
+        if self.fail == "region":
+            raise RuntimeError("trace region exhausted\nextra detail")
+
+    def execute_trace(self, dev, tid, *, cq_id, blocking):
+        assert cq_id == 0 and not blocking and self.events[-1] == "write"
+        self.events.append("replay")
+        inputs, out = self.records[tid]
+        out.copy_(inputs.ids)
+
+    def release_trace(self, dev, tid):
+        assert self.recording is None
+        self.events.append("release")
+        del self.records[tid]
+
+    def is_trace_capture_active(self, dev):
+        return self.recording is not None
+
+    def to_torch(self, tensor):
+        assert self.recording is None
+        self.events.append("read")
+        return tensor
+
+    def deallocate(self, tensor):
+        pass
+
+    def close_device(self, dev):
+        self.events.append("close")
+        self.recording = None
+
+
+class Host:
+    TRACE_NAME = "test"
+
+    def __init__(self, tt, max_seq, rates, *, overlap=0, trace=True):
+        self.tt, self.max_seq = tt, max_seq
+        self.chips = 1
+        self.dev = SimpleNamespace(
+            enable_program_cache=lambda: tt.events.append("cache"),
+            set_program_cache_misses_allowed=lambda allowed: None,
+        )
+        self.use_trace = trace
+        self._decode_trace = cd.CompressedDecode(self, window=128, width=512, rates=rates, overlap=overlap)
+
+    def reset(self):
+        self.tt.events.append("reset")
+
+    def prefill(self, prompt):
+        self.tt.events.append("prefill")
+        return prompt[-1]
+
+    def _prepare_decode(self):
+        self.tt.events.append("prepare")
+
+    def _release_decode(self):
+        self.tt.events.append("free")
+
+    def _write_decode_token(self, inputs, tok, pos):
+        inputs.ids = inputs.put("token", torch.tensor([tok], dtype=torch.uint32))
+
+    def _decode_body(self, inputs):
+        self.tt.events.append("body")
+        out = inputs.ids.clone()
+        if self.tt.recording is not None:
+            self.tt.records[self.tt.recording] = (inputs, out)
+        return None, out
+
+    def warm_up_steps(self):
+        yield "trace", lambda: self._decode_trace.warm(
+            prefill=self.prefill, reset=self.reset, eager=lambda tok, pos: tok,
+        )
+
+
+@pytest.fixture
+def tt(monkeypatch):
+    stub = StandIn()
+    monkeypatch.setitem(sys.modules, "ttnn", stub)
+    return stub
+
+
+def test_trace_inputs_capture_replay_and_reset(tt):
+    host = Host(tt, 4096, {4: 1024, 128: 32}, overlap=4)
+    trace = host._decode_trace
+    for _, step in host.warm_up_steps():
+        step()
+    assert len(trace.traces) == 2
+    begin = tt.events.index("begin")
+    assert tt.events[begin:begin + 3] == ["begin", "body", "end"]
+    assert "allocate" not in tt.events[begin:]
+    tt.events.clear()
+
+    assert trace.replay(71, 2) == 71
+    inputs = trace.inputs[trace.key(2)]
+    assert int(inputs.groups[4].row[0]) == 1024
+    assert int(inputs.groups[4].tail_row[0]) == 2
+    assert int(inputs.groups[4].previous.flatten()[0]) == 0
+    assert float(inputs.groups[4].mask.flatten()[0]) < 0
+    assert trace.replay(72, 3) == 72
+    assert int(inputs.groups[4].row[0]) == 0
+    assert float(inputs.groups[4].mask.flatten()[0]) == 0
+    assert trace.replay(73, 127) == 73
+    assert int(inputs.groups[128].row[0]) == 0
+    assert int(inputs.first[2]) == 128
+    assert trace.replay(74, 159) == 74
+    assert int(inputs.first[2]) == 160
+    assert int(inputs.end[2]) == 320
+    assert int(inputs.kv_row[0]) == 287
+    assert tt.events.count("write") == 4 * 16
+    assert tt.events.count("replay") == 4
+    assert tt.events.count("read") == 4
+
+    ids = tuple(trace.traces.values())
+    host.reset()
+    host.prefill([18, 19, 20])
+    assert trace.replay(75, 3) == 75
+    assert tuple(trace.traces.values()) == ids
+    assert trace.stats(0)["trace_replays"] == 5
+    assert trace.replay(76, 2051) == 76
+    assert trace.inputs[trace.key(2051)].groups[4].capacity == 1024
+    trace.release()
+    assert tt.events.count("release") == 2
+
+
+def test_compressed_capacity_borders(tt):
+    host = Host(tt, 4096, {1: 4096, 2: 2048})
+    trace = host._decode_trace
+    for _, step in host.warm_up_steps():
+        step()
+    positions = (511, 512, 1023, 1024, 1025, 2047, 2048, 2049)
+    capacity = ((512, 512), (1024, 512), (1024, 512), (2048, 512), (2048, 1024),
+                (2048, 1024), (4096, 1024), (4096, 2048))
+    for pos, sizes in zip(positions, capacity):
+        assert trace.replay(7, pos) == 7
+        groups = trace.inputs[trace.key(pos)].groups
+        assert tuple(g.capacity for g in groups.values()) == sizes
+        for rate, group in groups.items():
+            assert int(group.row[0]) == (pos // rate if (pos + 1) % rate == 0 else trace.rates[rate - 1][1])
+            assert int((group.mask == 0).sum()) == (pos + 1) // rate
+    trace.release()
+
+
+@pytest.mark.parametrize("failure", ["region", "queue"])
+def test_failed_capture_falls_back(tt, capsys, failure):
+    tt.fail = failure
+    opened = []
+
+    def open_device(region):
+        opened.append(region)
+        return SimpleNamespace(enable_program_cache=lambda: tt.events.append("cache"))
+
+    def load(dev, record):
+        host = Host(tt, 128, {}, trace=record)
+        return host
+
+    with cd.warmed_model(load, open_device, chips=1, trace_region=1024, requested=True, warm=False) as host:
+        stats = host._decode_trace.stats(0)
+        assert stats == dict(trace_requested=True, trace=False, trace_replays=0, trace_fallback=True)
+        assert not host._decode_trace.traces
+    assert opened == ([1024, 0] if failure == "queue" else [1024])
+    assert capsys.readouterr().out.count("TRACE FALLBACK -> EAGER:") == 1
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_sigterm_releases_traces_then_closes_device(tt, monkeypatch, requested):
+    import threading
+
+    monkeypatch.setattr(server_stop, "_stopping", threading.Event())
+    original = signal.getsignal(signal.SIGTERM)
+    host = Host(tt, 128, {}, trace=requested)
+    try:
+        with pytest.raises(SystemExit) as caught:
+            server_stop.exit_on_sigterm()
+            with cd.warmed_model(
+                lambda dev, record: host, lambda size: host.dev, chips=1, trace_region=1024,
+                requested=requested, warm=False,
+            ):
+                signal.raise_signal(signal.SIGTERM)
+        assert caught.value.code == 0
+    finally:
+        signal.signal(signal.SIGTERM, original)
+    assert tt.events[-1] == "close"
+    assert ("release" in tt.events) == requested
+    if requested:
+        assert tt.events.index("release") < tt.events.index("close")
+    else:
+        assert "begin" not in tt.events
