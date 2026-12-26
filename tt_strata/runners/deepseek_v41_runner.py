@@ -40,9 +40,11 @@ from .compressed_decode import (
     CompressedDecode, CompressedTail, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
 )
-from .prompt_pieces import PROMPT_LENGTHS, groups_capacity, groups_mask, groups_starts, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
+from .prompt_pieces import groups_capacity, groups_mask, groups_starts, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
+
+PIECES = (32, 128, 256)  # with 512 rows the experts' buffers don't fit beside the recorded traces
 
 TILE = 32
 ANS7 = [
@@ -1342,7 +1344,7 @@ class DeepSeekV41StrataHost:
 
     def _prepare_decode(self):
         for _, _, _, attn, _, _, _ in self.layers:
-            prepare_tables(attn, attn.comp_ratio if attn.is_kv_src else 0)
+            prepare_tables(attn, attn.comp_ratio if attn.is_kv_src else 0, piece=PIECES[-1])
             if attn.is_kv_src and attn.comp_ratio > 1:
                 attn.decode_tail = CompressedTail(attn, attn.comp_ratio, attn.D)
 
@@ -1431,7 +1433,7 @@ class DeepSeekV41StrataHost:
         starts = {p for rate in rates for p in groups_starts(rate, self.max_seq)}
         steps = warm_up_steps(
             reset=self.reset, prefill=self._prefill, decode=self._decode_eager, limit=self.max_seq, vocab=self.vocab,
-            starts=sorted(starts | {PROMPT_LENGTHS[-1]}),
+            starts=sorted(starts | {PIECES[-1]}), lengths=PIECES,
         )
         yield from self._decode_trace.warm_eager(steps)
         if self.use_trace and not self._decode_trace._trace_failed:
@@ -1440,7 +1442,7 @@ class DeepSeekV41StrataHost:
             )
 
     def _prefill(self, token_ids: list[int]) -> int:
-        *earlier, (start, _, rows) = prompt_pieces(len(token_ids), self.max_seq)
+        *earlier, (start, _, rows) = prompt_pieces(len(token_ids), self.max_seq, PIECES)
         for first, count, piece_rows in earlier:
             self._prefill_step(token_ids[first:first + count], first, piece_rows, last=False)
         token = self._prefill_step(token_ids[start:], start, rows)

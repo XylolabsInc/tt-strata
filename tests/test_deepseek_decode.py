@@ -44,3 +44,20 @@ def test_sharded_embedding_and_engram_inputs_change_in_place(monkeypatch):
     assert mask.flatten().tolist() == [0, 0, 0, 1]
     assert engram.flatten().tolist() == [55, 11]
     assert calls == [([18], 10), ([55], 11)]
+
+
+def test_every_prompt_piece_has_its_page_tables_before_a_trace(monkeypatch):
+    from types import SimpleNamespace
+
+    from tt_strata.runners import compressed_decode as cd, deepseek_v41_runner as ds
+    from tt_strata.runners.prompt_pieces import prompt_pieces, window_span
+
+    made, max_seq, window = set(), 2048, 128
+    monkeypatch.setattr(cd, "pages_from", lambda attn, name, pages, first, dev, chips: made.add((name, first)))
+    attn = SimpleNamespace(window=window, max_seq=max_seq, n_kv_pages=1, n_comp_pages=1, dev=None, chips=1)
+    for rate in (1, 2):
+        cd.prepare_tables(attn, rate, piece=ds.PIECES[-1])
+    for length in range(1, max_seq + 1):
+        for start, _, rows in prompt_pieces(length, max_seq, ds.PIECES):
+            assert ("window", start + window_span(start, rows, window)[2]) in made
+            assert {("groups", start), ("groups", start // 2)} <= made

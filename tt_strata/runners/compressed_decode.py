@@ -20,9 +20,10 @@ def window_pages(max_seq, window, trace):
     return math.ceil(pages / step) * step
 
 
-def prepare_tables(attn, rate=0):
+def prepare_tables(attn, rate=0, *, piece=PROMPT_LENGTHS[-1]):
+    """The page tables of every prompt piece, before a trace is recorded: a later allocation could be overwritten by a replay."""
     _, _, lead = window_span(0, 1, attn.window)
-    for start in range(0, attn.max_seq, PROMPT_LENGTHS[-1]):
+    for start in range(0, attn.max_seq, piece):
         pages_from(attn, "window", attn.n_kv_pages, start + lead, attn.dev, attn.chips)
         if 0 < rate <= TILE // 2:
             pages_from(attn, "groups", attn.n_comp_pages, start // rate, attn.dev, attn.chips)
