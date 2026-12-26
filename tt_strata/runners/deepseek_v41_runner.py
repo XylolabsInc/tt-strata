@@ -1700,7 +1700,7 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
             msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "Hello")}]
             max_new = int(req.get("max_tokens", 128))
             pids = _encode_chat(tok, msgs)
-            with self.server.trace_request(lock, DecodeTraceError) as ready:
+            with self.server.trace_request(lock, DecodeTraceError, release=host_runner._decode_trace.forget) as ready:
                 if not ready:
                     return self._send(503, {"error": "decoder unavailable"})
                 out_ids, stats = host_runner.generate(pids, max_new=max_new, stop_ids=stop_ids)

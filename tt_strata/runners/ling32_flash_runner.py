@@ -859,7 +859,7 @@ def main():
                         pids = _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False))
                     except TypeError:
                         pids = _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True))
-                    with self.server.trace_request(srv_lock, DecodeTraceError) as ready:
+                    with self.server.trace_request(srv_lock, DecodeTraceError, release=host.release_trace) as ready:
                         if not ready:
                             return self._send(503, {"error": "decoder unavailable"})
                         g_ids, ms_l, pf_s = _gen(pids, max_new)

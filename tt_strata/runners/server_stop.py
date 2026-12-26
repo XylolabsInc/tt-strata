@@ -9,6 +9,7 @@ releases the traces and closes the mesh.
 from contextlib import contextmanager
 from http.server import HTTPServer, ThreadingHTTPServer
 import signal
+import sys
 import threading
 
 _stopping = threading.Event()
@@ -61,13 +62,18 @@ class _TraceServer:
     _trace_error = None
 
     @contextmanager
-    def trace_request(self, lock, trace_error):
+    def trace_request(self, lock, trace_error, *, release=None):
         with lock:
             if self._trace_error is not None or requested():
                 yield False
                 return
             try:
-                yield True
+                try:
+                    yield True
+                finally:
+                    error = sys.exception()
+                    if release is not None and not isinstance(error, (trace_error, SystemExit, KeyboardInterrupt)):
+                        release()
             except trace_error as exc:
                 self._trace_error = exc
                 raise

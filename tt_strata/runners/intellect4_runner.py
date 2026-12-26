@@ -1280,7 +1280,7 @@ def main() -> None:
                     req = json.loads(self.rfile.read(n).decode("utf-8"))
                     msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "")}]
                     max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or args.max_new_tokens)
-                    with self.server.trace_request(_lock, DecodeTraceError) as ready:
+                    with self.server.trace_request(_lock, DecodeTraceError, release=host._decode_trace.forget) as ready:
                         if not ready:
                             return self._json(503, {"error": "decoder unavailable"})
                         ids = _chat_ids(tok, msgs)
