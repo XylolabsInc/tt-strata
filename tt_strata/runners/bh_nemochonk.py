@@ -1254,17 +1254,6 @@ class BlackholeDSAMQA:
         return ops.rows(y_part, t_pad)
 
 
-def later_piece_mask(dev, chips: int, pos_start: int, rows: int, max_seq: int):
-    """Causal mask of the prompt rows from pos_start on over the whole cache, so that its shape never depends on pos_start."""
-    import ttnn
-
-    hidden = torch.arange(max_seq)[None, :] > torch.arange(pos_start, pos_start + rows)[:, None]
-    return ttnn.as_tensor(
-        torch.zeros(rows, max_seq).masked_fill(hidden, float("-inf")).to(torch.bfloat16).reshape(1, 1, rows, max_seq),
-        dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **_rep_kw(dev, chips),
-    )
-
-
 class BlackholeLatentRouter:
     """100% on-NPU sigmoid + bias top-k router for Mistral Large 5 ("logit" on Flash, "score" on Nano)."""
 

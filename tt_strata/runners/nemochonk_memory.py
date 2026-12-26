@@ -18,21 +18,6 @@ TILE_BYTES = {"bfp4": 576, "bfp8": 1088, "bf16": 2048, "fp32": 4096}
 DRAM_ALIGNMENT = 64
 
 
-# A prompt runs in pieces of the last length, and its last piece is padded to one of these. TT-NN compiles its kernels
-# for the shape, so any other length would build new ones in the middle of a request.
-PROMPT_LENGTHS = (32, 128, 512)
-
-
-def prompt_pieces(length: int, max_seq: int) -> list[tuple[int, int, int]]:
-    """Split a prompt into (first position, tokens, padded rows)."""
-    longest, pieces = PROMPT_LENGTHS[-1], []
-    for start in range(0, length, longest):
-        tokens = min(longest, length - start)
-        rows = next(rows for rows in PROMPT_LENGTHS if rows >= tokens)
-        pieces.append((start, tokens, min(rows, _ceil_div(max_seq, TILE) * TILE - start)))
-    return pieces
-
-
 class ContextLimitError(ValueError):
     """The requested sequence cannot be loaded on this configuration."""
 

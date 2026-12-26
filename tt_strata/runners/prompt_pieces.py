@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""Fixed shapes for prompts of any length.
+
+TT-NN compiles its kernels for the shape of a tensor, one operation after the other, so a prompt with a new shape waits
+for minutes. A prompt therefore runs in pieces of the longest length below, and its last piece is padded to one of them.
+Layers must give the same result for the real rows whatever the padding, and carry their state over to the next piece.
+"""
+
+import torch
+
+TILE = 32
+PROMPT_LENGTHS = (32, 128, 512)
+
+
+def prompt_pieces(length: int, max_seq: int) -> list[tuple[int, int, int]]:
+    """Split a prompt into (first position, tokens, padded rows)."""
+    if not 0 < length <= max_seq:
+        raise ValueError(f"A prompt of {length} tokens does not fit into {max_seq} positions")
+    longest, pieces = PROMPT_LENGTHS[-1], []
+    for start in range(0, length, longest):
+        tokens = min(longest, length - start)
+        rows = next(rows for rows in PROMPT_LENGTHS if rows >= tokens)
+        pieces.append((start, tokens, min(rows, (max_seq + TILE - 1) // TILE * TILE - start)))
+    return pieces
+
+
+def _replicated(dev, chips: int) -> dict:
+    import ttnn
+
+    return {"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if chips > 1 else {}
+
+
+def later_piece_mask(dev, chips: int, pos_start: int, rows: int, max_seq: int, *, hidden_value: float = float("-inf")):
+    """Causal mask of the prompt rows from pos_start on over the whole cache, so that its shape never depends on pos_start."""
+    import ttnn
+
+    hidden = torch.arange(max_seq)[None, :] > torch.arange(pos_start, pos_start + rows)[:, None]
+    return ttnn.as_tensor(
+        torch.zeros(rows, max_seq).masked_fill(hidden, hidden_value).to(torch.bfloat16).reshape(1, 1, rows, max_seq),
+        dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        **_replicated(dev, chips),
+    )
+
+
+def set_padded_rows(tensors: list, real_n: int, value: float, dev, chips: int) -> list:
+    """Replace the rows from real_n on in [1, 1, rows, *] tiles by value. Frees the inputs."""
+    import ttnn
+
+    rows = int(tensors[0].shape[-2])
+    if real_n >= rows:
+        return tensors
+    keep = torch.zeros(1, 1, rows, 1, dtype=torch.bfloat16)
+    keep[:, :, :real_n] = 1.0
+    kw = dict(layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **_replicated(dev, chips))
+    out = []
+    for t in tensors:
+        keep_t = ttnn.as_tensor(keep, dtype=ttnn.bfloat16, **kw)
+        kept = ttnn.multiply(t, keep_t)
+        ttnn.deallocate(t); ttnn.deallocate(keep_t)
+        if value:
+            fill = ttnn.as_tensor((1.0 - keep) * value, dtype=ttnn.bfloat16, **kw)
+            filled = ttnn.add(kept, fill)
+            ttnn.deallocate(kept); ttnn.deallocate(fill)
+            kept = filled
+        out.append(kept)
+    return out
+
+
+def one_row(x, row: int):
+    """Row `row` of [1, 1, rows, dim] as tiles, with the same kernels for every row. Frees x."""
+    import ttnn
+
+    rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    ttnn.deallocate(x)
+    r = ttnn.slice(rm, [0, 0, row, 0], [1, 1, row + 1, int(rm.shape[-1])])
+    ttnn.deallocate(rm)
+    out = ttnn.to_layout(r, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(r)
+    return out
+
+
+def warm_up_steps(*, reset, prefill, decode, limit: int, far: int | None = None, starts=(PROMPT_LENGTHS[-1],), vocab: int = 1000):
+    """Every shape a request can use, as (what, function) for server_warmup.warm_up.
+
+    prefill(tokens) and decode(token, position) return the next token. `limit` is the longest prompt. `starts` are the
+    positions from which on a later piece has shapes of its own. `far` is the first position at which decoding changes
+    its shape without a longer prompt, if there is one.
+    """
+    def answer(length: int, positions=None):
+        reset()
+        token = prefill([1 + i % (vocab - 1) for i in range(length)])
+        for pos in range(length, min(length + 4, limit)) if positions is None else positions:
+            token = decode(token, pos)
+
+    first, *others = PROMPT_LENGTHS
+    yield "a first answer", lambda: answer(min(first, limit) - 1)
+    # Two tokens: whatever pools groups of tokens completes its first group while decoding.
+    lengths = [2] + [rows - 1 for rows in others]
+    starts = [start for start in sorted(starts) if start < limit]
+    for start in starts:
+        # A prompt that goes on to the next start has a whole piece at this one.
+        rows_here = PROMPT_LENGTHS if start == starts[-1] else PROMPT_LENGTHS[:-1]
+        lengths += [min(start + rows - 1, limit) for rows in rows_here]
+    if limit % PROMPT_LENGTHS[-1] and (limit + 1) % PROMPT_LENGTHS[-1] not in (0, *PROMPT_LENGTHS):
+        lengths.append(limit)  # the end of the cache cuts the last piece to a size of its own
+    for length in dict.fromkeys(lengths):
+        if length <= limit:
+            yield f"a prompt of {length} tokens", lambda length=length: answer(length)
+    if far is not None:
+        yield f"decoding past {far} tokens", lambda: answer(8, range(far, far + 3))
+
+
+def attend_paged(kv, q, k, v, pos_start: int, *, fill=None, **kw):
+    """Write a piece's keys and values [1, heads, rows, dim] to a PagedKV cache and attend from q.
+
+    The first piece attends to itself, later ones to the cache. `fill` replaces (k, v) in the cache when its format
+    differs. Frees nothing.
+    """
+    import ttnn
+
+    k_cache, v_cache = fill or (k, v)
+    if pos_start == 0:
+        kv.fill(k_cache, v_cache)
+        return ttnn.transformer.scaled_dot_product_attention(q, k, v, is_causal=True, **kw)
+    block = int(kv.k.shape[2])
+    pages = kv.__dict__.setdefault("piece_pages", {})
+    if pos_start not in pages:
+        # The page table seen from pos_start on. It keeps its length, so that its shape is the same for every piece.
+        from_here = torch.arange(kv.blocks, dtype=torch.int32).roll(-(pos_start // block)).reshape(1, -1)
+        rm = dict(dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=kv.device)
+        dev_kw = {"mesh_mapper": ttnn.ReplicateTensorToMesh(kv.device)} if getattr(kv.device, "get_num_devices", lambda: 1)() > 1 else {}
+        # SDPA wants a table of 8, 16, ... pages. The added ones lie behind every query, so the causal mask hides them.
+        whole = torch.nn.functional.pad(torch.arange(kv.blocks, dtype=torch.int32), (0, -kv.blocks % 8)).reshape(1, -1)
+        pages[pos_start] = (
+            ttnn.from_torch(from_here, **rm, **dev_kw),
+            ttnn.from_torch(whole, **rm, **dev_kw),
+            ttnn.from_torch(torch.tensor([pos_start], dtype=torch.int32), **rm, **dev_kw),
+        )
+    table, whole, start = pages[pos_start]
+    kv.fill(k_cache, v_cache, page_table=table)
+    return ttnn.transformer.chunked_scaled_dot_product_attention(
+        q, kv.k, kv.v, whole, chunk_start_idx_tensor=start, **kw
+    )
+
+
+def window_span(start_pos: int, rows: int, window: int) -> tuple[int, int, int]:
+    """Which cache rows the sliding window of `rows` queries from start_pos on needs: (first row, rows, lead).
+
+    The cache holds position p in row p + lead, so that a full window lies before position 0 as well and the number of
+    rows never depends on the position. A piece of a prompt starts at a tile; a single row may start anywhere.
+    """
+    lead = (window + TILE - 1) // TILE * TILE
+    if rows == 1:
+        return (start_pos + lead - window + 1) // TILE * TILE, lead + TILE, lead
+    return start_pos, lead + rows, lead
+
+
+def window_mask(start_pos: int, real_n: int, rows: int, window: int) -> torch.Tensor:
+    """What the queries see of `window_span`: 0 for visible, -1e9 for hidden, [1, 1, rows, span]."""
+    first, span, lead = window_span(start_pos, rows, window)
+    query = torch.arange(start_pos, start_pos + rows)[:, None]
+    key = torch.arange(first - lead, first - lead + span)[None, :]
+    seen = (key >= 0) & (key <= query) & (key > query - window)
+    seen[real_n:] = False
+    return torch.where(seen, 0.0, -1e9).to(torch.bfloat16).reshape(1, 1, rows, span)
+
+
+GROUPS = 512  # the first step of a compressed cache, a multiple of the longest piece
+
+
+def groups_capacity(rows_seen: int, rate: int, most: int) -> int:
+    """How many rows of compressed groups the attention reads once `rows_seen` positions are filled: 512, 1024, 2048, ...
+
+    Few steps, so that short contexts stay fast and the warm-up can run them all. The steps lie where pieces begin. A step
+    that would be close to `most` is left out.
+    """
+    capacity = GROUPS
+    while capacity < rows_seen // rate:
+        capacity *= 2
+    return most if capacity * 9 // 8 >= most else capacity
+
+
+def groups_starts(rate: int, max_seq: int) -> tuple[int, ...]:
+    """The positions at which groups_capacity takes its next step, as `starts` for warm_up_steps."""
+    starts, start, most = [], GROUPS * rate, max_seq // rate
+    while start < max_seq:
+        if groups_capacity(start, rate, most) != groups_capacity(start + rate, rate, most):
+            starts.append(start)
+        start *= 2
+    return tuple(starts)
+
+
+def groups_mask(start_pos: int, real_n: int, rows: int, rate: int, groups: int, capacity: int) -> torch.Tensor:
+    """What the queries see of `capacity` compressed groups of which `groups` are complete: [1, 1, rows, capacity]."""
+    query = torch.arange(start_pos, start_pos + rows)[:, None]
+    index = torch.arange(capacity)[None, :]
+    seen = (index < groups) & (index < (query + 1) // rate)
+    seen[real_n:] = False
+    return torch.where(seen, 0.0, -1e9).to(torch.bfloat16).reshape(1, 1, rows, capacity)
+
+
+def pages_from(owner, name: str, pages: int, first_row: int, dev, chips: int):
+    """The identity page table of a cache seen from a row on. Keeps its length, so that its shape is always the same."""
+    import ttnn
+
+    assert first_row % TILE == 0, first_row
+    tables = owner.__dict__.setdefault("piece_tables", {})
+    if (name, first_row) not in tables:
+        order = torch.arange(pages, dtype=torch.int32).roll(-(first_row // TILE)).reshape(1, -1)
+        tables[name, first_row] = ttnn.from_torch(
+            order, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **_replicated(dev, chips),
+        )
+    return tables[name, first_row]

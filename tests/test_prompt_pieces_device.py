@@ -7,7 +7,7 @@ import os
 import pytest
 import torch
 
-from tt_strata.runners.nemochonk_memory import prompt_pieces
+from tt_strata.runners.prompt_pieces import prompt_pieces
 
 pytestmark = pytest.mark.skipif(os.getenv("TENSIX_RUN_SILICON") != "1", reason="requires a chip or the simulator")
 DIM, MAX_SEQ = 128, 1152
@@ -30,7 +30,8 @@ def run(device, mixer, reset, x, pieces, state):
     """Prefill x in the given pieces and return the output rows and the state left behind."""
     import ttnn
 
-    from tt_strata.runners.bh_nemochonk import BlackholeDSAMQA, later_piece_mask
+    from tt_strata.runners.bh_nemochonk import BlackholeDSAMQA
+    from tt_strata.runners.prompt_pieces import later_piece_mask
 
     reset()
     out = []

@@ -1097,16 +1097,22 @@ class BlackholeKDA:
         ttnn.deallocate(qkv); ttnn.deallocate(f); ttnn.deallocate(g); ttnn.deallocate(b)
         return out
 
-    def prefill(self, x, real_n: int):
-        """Reset state & conv ring and run exact chunked (R=28) causal KDA prefill over x [1, 1, t_pad, H]."""
+    def prefill(self, x, real_n: int, *, pos_start: int = 0):
+        """Exact chunked (R=28) causal KDA prefill over x [1, 1, t_pad, H].
+
+        The first piece of a prompt (pos_start 0) starts from an empty state, later ones go on from it. All t_pad rows
+        run, because the kernels are compiled for the number of rows in a chunk; padded rows leave the state alone.
+        """
         import ttnn
         from tensix_runner import ops
+        from .prompt_pieces import set_padded_rows
 
-        z_st = ttnn.zeros_like(self.state); ttnn.copy(z_st, self.state); ttnn.deallocate(z_st)
-        for slot in self.conv_ring:
-            zs = ttnn.zeros_like(slot); ttnn.copy(zs, slot); ttnn.deallocate(zs)
-        if self.conv_state_3d is not None:
-            zc = ttnn.zeros_like(self.conv_state_3d); ttnn.copy(zc, self.conv_state_3d); ttnn.deallocate(zc)
+        if pos_start == 0:
+            z_st = ttnn.zeros_like(self.state); ttnn.copy(z_st, self.state); ttnn.deallocate(z_st)
+            for slot in self.conv_ring:
+                zs = ttnn.zeros_like(slot); ttnn.copy(zs, slot); ttnn.deallocate(zs)
+            if self.conv_state_3d is not None:
+                zc = ttnn.zeros_like(self.conv_state_3d); ttnn.copy(zc, self.conv_state_3d); ttnn.deallocate(zc)
 
         t = int(x.shape[-2])
         x_in = x if self.use_fused_kda else ops.rows(x, real_n)
@@ -1116,14 +1122,23 @@ class BlackholeKDA:
             # Chunked R=28 native multicore KDA prefill (19 launches for pp512 instead of 512!)
             ql = self.qkv_loc
             b_w = int(b_all.shape[-1])
+            # sigmoid(-1e4) is 0 in both gates: no decay and no update from a padded row.
+            f_all, b_all = set_padded_rows([f_all, b_all], real_n, -1e4, self.dev, self.chips)
             qkv_rm = ttnn.to_layout(qkv_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qkv_all)
+            conv_after = None
+            if real_n < t:
+                # The convolution's memory: the last three real rows, which may reach back into the piece before.
+                before = ttnn.to_layout(ttnn.reshape(self.conv_state_3d, (1, 1, 3, 3 * ql)), ttnn.ROW_MAJOR_LAYOUT)
+                rows_rm = ttnn.concat([before, qkv_rm], dim=2); ttnn.deallocate(before)
+                last_rm = ttnn.slice(rows_rm, [0, 0, real_n, 0], [1, 1, real_n + 3, 3 * ql]); ttnn.deallocate(rows_rm)
+                conv_after = ttnn.reshape(ttnn.to_layout(last_rm, ttnn.TILE_LAYOUT), (1, 3, 3 * ql)); ttnn.deallocate(last_rm)
             f_rm = ttnn.to_layout(f_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(f_all)
             g_rm = ttnn.to_layout(g_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(g_all)
             b_rm = ttnn.to_layout(b_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(b_all)
             o_rm_chunks = []
             CHUNK = 28
-            for s0 in range(0, real_n, CHUNK):
-                s1 = min(real_n, s0 + CHUNK)
+            for s0 in range(0, t, CHUNK):
+                s1 = min(t, s0 + CHUNK)
                 R = s1 - s0
                 qc = ttnn.to_layout(ttnn.slice(qkv_rm, [0, 0, s0, 0], [1, 1, s1, 3 * ql]), ttnn.TILE_LAYOUT)
                 fc = ttnn.to_layout(ttnn.slice(f_rm, [0, 0, s0, 0], [1, 1, s1, ql]), ttnn.TILE_LAYOUT)
@@ -1135,10 +1150,9 @@ class BlackholeKDA:
                 ttnn.deallocate(o_3d)
                 o_rm_chunks.append(o_rm)
             ttnn.deallocate(qkv_rm); ttnn.deallocate(f_rm); ttnn.deallocate(g_rm); ttnn.deallocate(b_rm)
+            if conv_after is not None:
+                ttnn.copy(conv_after, self.conv_state_3d); ttnn.deallocate(conv_after)
             o_rm_all = _concat_chunked(o_rm_chunks, dim=2, chunk=16)
-            if real_n < t:
-                o_rm_pad = ttnn.pad(o_rm_all, [(0, 0), (0, 0), (0, t - real_n), (0, 0)], 0.0)
-                ttnn.deallocate(o_rm_all); o_rm_all = o_rm_pad
             o_tile = ttnn.to_layout(o_rm_all, ttnn.TILE_LAYOUT); ttnn.deallocate(o_rm_all)
             out = self._finish_o_proj(o_tile, t)
             ttnn.deallocate(o_tile)
@@ -1618,8 +1632,13 @@ class BlackholeAbsorbedMLA:
             )
         return self._causal_masks[t_pad]
 
-    def prefill(self, x, real_n: int, mask_tab):
-        """Batched causal absorbed-MLA prefill populating c_kv (and k_pe) in-place in ONE pass!"""
+    def prefill(self, x, real_n: int, mask_tab, *, pos_start: int = 0, mask=None):
+        """Batched causal absorbed-MLA prefill populating c_kv (and k_pe) in-place in ONE pass!
+
+        From the second piece of a prompt on, `mask` ([1, 1, rows, max_seq], see `later_piece_mask`) hides what follows
+        and the attention reads the cache.
+        """
+        assert (mask is not None) == (pos_start > 0), (pos_start, mask is not None)
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -1646,15 +1665,15 @@ class BlackholeAbsorbedMLA:
         c_raw = ttnn.to_layout(ttnn.slice(kv_rm, [0, 0, 0, 0], [1, 1, t_pad, self.kv_lora]), ttnn.TILE_LAYOUT)
         c_new = ops.rms_norm(c_raw, self.kv_a_norm_w, self.eps); ttnn.deallocate(c_raw)  # [1, 1, t_pad, kv_lora]
         if not self.use_flash_mla:
-            ttnn.fill_cache(self.c_kv, c_new, 0)
+            ttnn.fill_cache(self.c_kv, c_new, 0, update_idx=pos_start)
         elif self.qk_rope == 0:
-            ttnn.fill_cache(self.kv_cache, c_new, 0)
+            ttnn.fill_cache(self.kv_cache, c_new, 0, update_idx=pos_start)
 
         k_pe_rot = None
         if self.qk_rope > 0:
             k_pe_raw = ttnn.to_layout(ttnn.slice(kv_rm, [0, 0, 0, self.kv_lora], [1, 1, t_pad, self.kv_lora + self.qk_rope]), ttnn.TILE_LAYOUT)
             pos_t = ttnn.from_torch(
-                torch.arange(t_pad, dtype=torch.int32).reshape(1, t_pad),
+                torch.arange(pos_start, pos_start + t_pad, dtype=torch.int32).reshape(1, t_pad),
                 dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **_rep_kw(self.dev, self.chips),
             )
@@ -1665,13 +1684,25 @@ class BlackholeAbsorbedMLA:
             k_pe_rot = self._rotate(k_pe_raw, cos, sin); ttnn.deallocate(k_pe_raw); ttnn.deallocate(cos); ttnn.deallocate(sin)
             if self.use_flash_mla:
                 kv_cat = ttnn.concat([c_new, k_pe_rot], dim=-1)
-                ttnn.fill_cache(self.kv_cache, kv_cat, 0)
+                ttnn.fill_cache(self.kv_cache, kv_cat, 0, update_idx=pos_start)
                 ttnn.deallocate(kv_cat)
             else:
-                ttnn.fill_cache(self.k_pe, k_pe_rot, 0)
+                ttnn.fill_cache(self.k_pe, k_pe_rot, 0, update_idx=pos_start)
         ttnn.deallocate(kv_rm)
+        if mask is not None:
+            ttnn.deallocate(c_new)
+            if not self.use_flash_mla:
+                c_new, k_all = ttnn.clone(self.c_kv), (ttnn.clone(self.k_pe) if self.qk_rope > 0 else None)
+            elif self.qk_rope > 0:
+                c_new = ttnn.slice(self.kv_cache, [0, 0, 0, 0], [1, 1, self.max_seq, self.kv_lora])
+                k_all = ttnn.slice(self.kv_cache, [0, 0, 0, self.kv_lora], [1, 1, self.max_seq, self.kv_lora + self.qk_rope])
+            else:
+                c_new, k_all = ttnn.clone(self.kv_cache), None
+            if k_pe_rot is not None:
+                ttnn.deallocate(k_pe_rot)
+            k_pe_rot = k_all
 
-        # 2) Batched Absorbed MLA causal attention across [1, hl, t_pad, t_pad]!
+        # 2) Batched Absorbed MLA causal attention across [1, hl, t_pad, t_pad], or the whole cache for a later piece
         q_abs = ttnn.matmul(q_nope, self.w_uk, compute_kernel_config=ck); ttnn.deallocate(q_nope)
         scores = ttnn.matmul(q_abs, c_new, transpose_b=True, compute_kernel_config=ck); ttnn.deallocate(q_abs)
         if self.qk_rope > 0:
@@ -1679,7 +1710,7 @@ class BlackholeAbsorbedMLA:
             ttnn.deallocate(q_rope); ttnn.deallocate(k_pe_rot)
             sc2 = ttnn.add(scores, sc_pe); ttnn.deallocate(scores); ttnn.deallocate(sc_pe); scores = sc2
         scores = ttnn.multiply(scores, self.scaling)
-        masked = ttnn.add(scores, self._get_causal_mask(t_pad)); ttnn.deallocate(scores)
+        masked = ttnn.add(scores, self._get_causal_mask(t_pad) if mask is None else mask); ttnn.deallocate(scores)
         probs = ttnn.softmax(masked, dim=-1, numeric_stable=True, compute_kernel_config=ops.compute_config("hifi4")); ttnn.deallocate(masked)
 
         ctx_lat = ttnn.matmul(probs, c_new, compute_kernel_config=ck); ttnn.deallocate(probs); ttnn.deallocate(c_new)

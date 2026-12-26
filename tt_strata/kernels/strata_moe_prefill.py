@@ -386,8 +386,7 @@ def moe_prefill_bfp4_ep(
         h128 = sm.fwht128_matrix(dev)
 
     # Worst-case local buckets (every local expert gets >=1 bucket + ceiling overflow):
-    max_buckets = min(768, E_loc + (T * k) // TILE + 8)
-    # Round max_buckets to multiple of 16 for tidy cache keys across varying T!
+    max_buckets = min(768, E_loc + (t_pad * k) // TILE + 8)  # from the padded length, because it sets kernel arguments
     max_buckets = min(768, ((max_buckets + 15) // 16) * 16)
 
     hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
@@ -630,7 +629,7 @@ def moe_prefill_mckp_ep(
         hdr, desc, bw, x_rot_rm, max_buckets = precomputed
         own_pre = False
     else:
-        max_buckets = min(768, E_loc + (T * k) // TILE + 8)
+        max_buckets = min(768, E_loc + (t_pad * k) // TILE + 8)  # from the padded length, because it sets kernel arguments
         max_buckets = min(768, ((max_buckets + 15) // 16) * 16)
         hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
         x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)

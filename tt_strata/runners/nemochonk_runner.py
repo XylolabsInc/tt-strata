@@ -36,16 +36,15 @@ from safetensors import safe_open
 from . import paths as _paths, server_stop, server_warmup
 from .decode_options import enable_measured
 from .nemochonk_memory import (
-    PROMPT_LENGTHS,
     ContextLimitError,
     check_ep1_context,
     ep1_layout_paths,
-    prompt_pieces,
     validate_decode_position,
     validate_max_seq,
     validate_prompt_length,
     validate_strata_profile,
 )
+from .prompt_pieces import PROMPT_LENGTHS, later_piece_mask, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -660,7 +659,6 @@ class NemoChonkHost:
     def _prefill_piece(self, tokens: list[int], start: int, t_pad: int, dump_blocks=None, dumps=None) -> list:
         """Run one piece of a prompt through all blocks. States and caches carry over to the next piece."""
         import ttnn
-        from .bh_nemochonk import later_piece_mask
 
         n = len(tokens)
         tok_t = self._make_ids(tokens, device=True, rows=t_pad)
@@ -860,30 +858,11 @@ class NemoChonkHost:
         return res, {}
 
     def warm_up_steps(self):
-        """Every shape a request can use: decoding with its trace, each prompt length, later pieces, long contexts."""
-        longest = PROMPT_LENGTHS[-1]
-        limit = min(self.max_seq, self.dsa_topk)
-
-        def prompt(length: int) -> list[int]:
-            return [1 + i % 1000 for i in range(length)]
-
-        def prefill(length: int):
-            self.reset_states()
-            self.prefill(prompt(length))
-
-        def decode_far():
-            self.reset_states()
-            token, _ = self.prefill(prompt(8))
-            for pos in range(self.dsa_topk, self.dsa_topk + 3):
-                token, _ = self.step(token, pos)
-
-        yield "a first answer", lambda: self.generate(prompt(PROMPT_LENGTHS[0] - 1), max_new_tokens=5, stop_ids=set())
-        lengths = [rows - 1 for rows in PROMPT_LENGTHS[1:]] + [longest + rows - 1 for rows in PROMPT_LENGTHS]
-        for length in lengths:
-            if length <= limit:
-                yield f"a prompt of {length} tokens", lambda length=length: prefill(length)
-        if self.max_seq >= self.dsa_topk + 3 and any(b.mixer_type == "dsa" for b in self.blocks):
-            yield f"decoding past {self.dsa_topk} tokens", decode_far
+        far = self.dsa_topk if self.max_seq >= self.dsa_topk + 3 and any(b.mixer_type == "dsa" for b in self.blocks) else None
+        return warm_up_steps(
+            reset=self.reset_states, prefill=lambda ids: self.prefill(ids)[0], decode=lambda tok, pos: self.step(tok, pos)[0],
+            limit=min(self.max_seq, self.dsa_topk), far=far,
+        )
 
     def generate(self, prompt_ids: list[int], *, max_new_tokens: int = 128, stop_ids: set[int] | None = None) -> tuple[list[int], dict[str, float]]:
         validate_prompt_length(self.store, self.max_seq, len(prompt_ids))
