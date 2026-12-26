@@ -85,6 +85,16 @@ TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), 
 
 In MCKP rows each expert gets its own codec (S3_K, S2_K or BFP4_R), chosen to fit a DRAM budget; the number is the average expert bit width. The last ten rows use the generic runner with `max_seq` 8192.
 
+Three more models, measured with v0.1.4 at 180 W per chip on English prose, host CPU Ryzen 9 9950X with boost off (4.3 GHz). Decode generates 128 tokens behind a prompt of 512:
+
+| Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode (tok/s) | J/token |
+|---|---:|---|---:|---:|---:|---:|
+| Muse-Glimmer-1.5-30B (dense) | 30B | S3_K | 6.12 | 202.4 | 16.30 | 11.69 |
+| Ling-3.2-flash | 560B | S2_K, S15_5TRIT | 31.57 | 29.5 | 10.40 | 14.79 |
+| DeepSeek-V4.1-Flash-1214 | 763B | S3_K, S2_K, S15_5TRIT | 31.41 | 41.0 | 7.27 | 20.50 |
+
+Their servers record one decode step per answer on the chips and replay it for every further token. `--no-trace` turns that off.
+
 ### Decode options
 
 These options shorten a decode step; the output tokens stay the same. Together they make decode up to 30% faster (NemoChonk-Nano at 4,096 tokens).
