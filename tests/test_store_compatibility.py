@@ -17,8 +17,8 @@ from tt_strata.packers.pack_glm53_mckp import codes_to_bytes
 from tt_strata.runners import expert_sharding, glm53_runner
 
 
-def _mixed_codes(prefix, *, checksum=False, padding=b""):
-    hidden = intermediate = 256
+def _mixed_codes(prefix, *, checksum=False, padding=b"", size=256):
+    hidden = intermediate = size
     gu = 2 * hidden * intermediate
     down = hidden * intermediate
     lens = [gu // 4, gu // 32, down // 4, down // 32]
@@ -170,3 +170,32 @@ def test_host_packing_releases_gu_source_before_staging_down(tmp_path, monkeypat
         load = sm.pack_layer_from_bfp4_store if kind == "bfp4" else sm.pack_layer_from_mixed_store
         load(dev, prefix, H=256, I=256, E=4, chips=chips)
     assert len(sources) == 2
+
+
+def test_mckp_ep_uses_whole_down_banks_with_a_different_worker_split(tmp_path, monkeypatch):
+    from tt_strata.packers.prepack_glm53_bh_ep4 import prepack_one_layer
+
+    prefix = tmp_path / "layer.mckp"
+    _mixed_codes(prefix, checksum=True, size=1024)
+    assert prepack_one_layer(Path(f"{prefix}.json"), workers=1)
+    sidecar = Path(f"{prefix}.bh_ep4.json")
+    header = json.loads(sidecar.read_text())
+    header["dn_cpb"] = 3
+    sidecar.write_text(json.dumps(header))
+    Path(f"{prefix}.bin").unlink()
+    monkeypatch.delenv("STRATA_DN_CPB", raising=False)
+    with upstream_loader() as (sm, dev, _):
+        args = dict(H=1024, I=1024, E=4, chips=4, alloc_inv_sxd=False)
+        original = sm.pack_layer_from_mixed_store(dev, prefix, dn_cpb=3, **args)
+        changed = sm.pack_layer_from_mixed_store(dev, prefix, dn_cpb=4, **args)
+        assert original["core_slices"] != changed["core_slices"]
+        for part in ("gu", "gu_meta", "dn", "dn_meta"):
+            assert torch.equal(original[part], changed[part]), part
+
+        binary = Path(f"{prefix}.bh_ep4.bin")
+        dnm = header["tensors"]["dn_meta"]
+        with binary.open("r+b") as file:
+            file.seek(dnm["off"])
+            file.write(int(sm.CODEC_BFP4_R).to_bytes(4, "little"))
+        with pytest.raises(FileNotFoundError, match="EP image layout differs"):
+            sm.pack_layer_from_mixed_store(dev, prefix, dn_cpb=4, **args)

@@ -1843,6 +1843,18 @@ def pack_layer_from_mixed_store(
     banks = _dram_banks(device, max_banks)
     bank_cols = _dn_bank_cols(H, banks)
     dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
+
+    def down_layout_matches(meta):
+        stored_cpb = int(meta.get("dn_cpb", dn_cpb))
+        if _dn_layout_width(stored_cpb, bank_cols) == _dn_layout_width(dn_cpb, bank_cols):
+            return True
+        # S2_K and S3_K store whole banks. Other codecs can depend on the worker split.
+        part = meta["tensors"]["dn_meta"]
+        if part["shape"] != [chips, E * banks, 64]:
+            return False
+        dnm = np.memmap(bh_ep_bin, dtype=np.uint8, mode="r", offset=part["off"], shape=tuple(part["shape"]))
+        return np.isin(dnm.view(np.uint32)[..., 0], (CODEC_S2K, CODEC_S3K, CODEC_SKIP)).all()
+
     epm = None
     if use_ep_sidecar and chips in (1, 2, 4) and bh_ep_json.is_file() and bh_ep_bin.is_file():
         from tt_strata.kernels.strata_moe_tp4i import check_sidecar_size
@@ -1860,7 +1872,6 @@ def pack_layer_from_mixed_store(
         else:
             epm = meta
     if epm is not None:
-        stored_cpb = int(epm.get("dn_cpb", dn_cpb))
         if (
             int(epm["banks"]) == banks
             and int(epm["H"]) == H
@@ -1869,7 +1880,7 @@ def pack_layer_from_mixed_store(
             and int(epm.get("chips", chips)) == chips
             and str(epm.get("act_mode", "swiglu")) == mode
             and (gu_ps is None or int(epm.get("gu_ps", gu_ps)) == gu_ps)
-            and _dn_layout_width(stored_cpb, bank_cols) == _dn_layout_width(dn_cpb, bank_cols)
+            and down_layout_matches(epm)
         ):
             if gu_ps is None:
                 gu_ps = int(epm.get("gu_ps", default_gu_ps(pairs * TILE, banks)))
