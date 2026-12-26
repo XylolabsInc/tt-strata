@@ -687,7 +687,7 @@ def main():
     ap.add_argument("--store", required=True)
     ap.add_argument("--cache-dir", default="")
     ap.add_argument("--mgd", default="")
-    ap.add_argument("--fabric", default="FABRIC_1D")
+    ap.add_argument("--fabric", default=os.environ.get("STRATA_FABRIC", "FABRIC_1D"))
     ap.add_argument("--max-layers", type=int, default=0)
     ap.add_argument("--max-seq", type=int, default=4224)
     ap.add_argument("--prompt", default="Explain what a mixture-of-experts transformer is in two sentences.")
@@ -702,11 +702,12 @@ def main():
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 
-    os.environ["TT_VISIBLE_DEVICES"] = "0,1,2,3"
-    os.environ["TT_MESH_GRAPH_DESC_PATH"] = _paths.default_1x4_mgd(args.mgd or None)
-    cache = _paths.default_cache_dir("ling32_flash_tp4ep4", args.cache_dir or None)
+    os.environ.setdefault("TT_VISIBLE_DEVICES", "0,1,2,3")
+    os.environ["TT_MESH_GRAPH_DESC_PATH"] = args.mgd or os.environ.get("TT_MESH_GRAPH_DESC_PATH") or _paths.default_1x4_mgd()
+    cache = os.environ.get("TT_METAL_CACHE") if not args.cache_dir else None
+    cache = cache or _paths.default_cache_dir("ling32_flash_tp4ep4", args.cache_dir or None)
     os.environ["TT_METAL_CACHE"] = cache
-    os.environ["TENSIX_DECODE_PROGRAM"] = "fast"
+    os.environ.setdefault("TENSIX_DECODE_PROGRAM", "fast")
     os.environ["STRATA_FABRIC"] = args.fabric
     Path(cache).mkdir(parents=True, exist_ok=True)
 
