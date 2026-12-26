@@ -134,10 +134,10 @@ def main():
                     if e not in ec:
                         ec[e] = dequant_ling_expert(mm, e)
                     wg, wu, wd = ec[e]
-                    yr[t] += swiglu_clamped_ref(h2[t : t + 1], wg, wu, wd, e_lim)[0] * float(ws[t, j].item())
+                    yr[t] += swiglu_clamped_ref(h2[t : t + 1], wg, wu, wd, e_lim, clamp_after_silu=True)[0] * float(ws[t, j].item())
             ys = swiglu_clamped_ref(
                 h2, st.get(mp_p + "shared_experts.gate_proj.weight"), st.get(mp_p + "shared_experts.up_proj.weight"),
-                st.get(mp_p + "shared_experts.down_proj.weight"), s_lim,
+                st.get(mp_p + "shared_experts.down_proj.weight"), s_lim, clamp_after_silu=True,
             )
             ym = yr + ys
         x = x + ym

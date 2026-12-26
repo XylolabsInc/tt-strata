@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
+from importlib.metadata import PackageNotFoundError, version
 import json
 import multiprocessing as mp
 import os
@@ -116,7 +118,10 @@ def dram_usage_summary(dev) -> dict:
 
 class Ling32Store:
     def __init__(self, store_dir: str | Path):
+        from tt_strata.packers.ling32_store_state import portable_pack_id
+
         self.root = Path(store_dir)
+        self.pack_id = portable_pack_id(self.root)
         cfg_raw = json.loads((self.root / "config.json").read_text())
         self.cfg = cfg_raw.get("text_config", cfg_raw)
         self._handles: dict[str, object] = {}
@@ -198,12 +203,14 @@ class Ling32StrataMoELayer:
             w_sh_d,
             fmt="bfp8",
             swiglu_limit=sh_limit,
+            clamp_after_silu=True,
         )
         self.P = sm.pack_layer_from_bfp4_store(
             dev, st.expert_path(layer_id),
             H=self.dim, I=I_exp, E=E_base,
             chips=self.chips, dn_cpb=10,
             extra_bfp4_experts=extra_exps,
+            expected_pack_id=getattr(st, "pack_id", None),
         )
 
     def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None):
@@ -217,6 +224,7 @@ class Ling32StrataMoELayer:
         kw = {"gu_exp_cpb": gu_ecpb, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG}
         if self.exp_limit > 0.0:
             kw["swiglu_limit"] = self.exp_limit
+            kw["clamp_after_silu"] = True
         k_use = self.k_decode
         if self.chips > 1:
             y = sm.moe_layer_ep(x_l1, self.P, ids_l1, w_l1, k_use, self.host.h128, reduce=reduce, **kw)
@@ -269,7 +277,7 @@ class Ling32StrataMoELayer:
             if self.chips > 1 and self.shared_mlp.megatron:
                 yr_loc = smp.moe_prefill_bfp4_ep(
                     x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.host.h128,
-                    gu_exp_cpb=8, swiglu_limit=(self.exp_limit if self.exp_limit > 0.0 else None), reduce=False,
+                    gu_exp_cpb=8, swiglu_limit=self.exp_limit, clamp_after_silu=True, reduce=False,
                 )
                 ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
                 ys_loc = self.shared_mlp.forward_partial(x, rows=t)
@@ -277,7 +285,7 @@ class Ling32StrataMoELayer:
                 return ops.rows(sm.reduce_sum_mesh(y_loc, self.chips), t)
             yr = smp.moe_prefill_bfp4_ep(
                 x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.host.h128,
-                gu_exp_cpb=8, swiglu_limit=(self.exp_limit if self.exp_limit > 0.0 else None), reduce=True,
+                gu_exp_cpb=8, swiglu_limit=self.exp_limit, clamp_after_silu=True, reduce=True,
             )
             ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
             ys = self.shared_mlp(x, rows=t)
@@ -581,7 +589,7 @@ class Ling32StageHost:
             from . import bh_tp4_ops as tp4
             logits = tp4.lm_head_linear(h, self.lm_head, self.chips, "hifi2"); ttnn.deallocate(h)
             if return_logits:
-                dumps["logits"] = ttnn.to_torch(logits).reshape(-1)[: self.vocab].float().contiguous()
+                dumps["logits"] = self._read_logits(logits)
             rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(logits)
             top = ttnn.argmax(rm, dim=3); ttnn.deallocate(rm)
             tok_id = int(ttnn.to_torch(top).reshape(-1)[0].item()); ttnn.deallocate(top)
@@ -590,7 +598,7 @@ class Ling32StageHost:
         ttnn.deallocate(x)
         return out_h, dumps
 
-    def _decode_body(self, primary, cur, idx):
+    def _decode_body(self, primary, cur, idx, *, return_logits: bool = False):
         import ttnn
         from tensix_runner import ops
         x = self._embed(primary, 1) if self.has_embed else ttnn.clone(primary)
@@ -626,7 +634,7 @@ class Ling32StageHost:
                 h = ops.rows(h_carry, 1)
             else:
                 h = tp4.fast_rms_norm(ops.rows(x, 1), self.final_norm, self.eps); ttnn.deallocate(x)
-            if os.environ.get("STRATA_FAST_HEAD", "0") == "1":
+            if not return_logits and os.environ.get("STRATA_FAST_HEAD", "0") == "1":
                 m16, v_loc = tp4.lm_head_fast_top1(h, self.lm_head, self.chips, "hifi2")
                 if m16 is not None:
                     ttnn.deallocate(h)
@@ -634,6 +642,8 @@ class Ling32StageHost:
                     return m16
             self._fast_head_vloc = 0
             logits = tp4.lm_head_linear(h, self.lm_head, self.chips, "hifi2"); ttnn.deallocate(h)
+            if return_logits:
+                return logits
             rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(logits)
             top = ttnn.argmax(rm, dim=3); ttnn.deallocate(rm)
             return top
@@ -667,9 +677,17 @@ class Ling32StageHost:
             return int(ttnn.to_torch(out_dev).reshape(-1)[0].item())
         return ttnn.to_torch(out_dev).reshape(1, self.dim).to(torch.bfloat16).contiguous()
 
-    def decode_stage(self, token: int, pos: int, x_host_bf16: torch.Tensor | None):
+    def _read_logits(self, logits) -> torch.Tensor:
         import ttnn
-        if self.use_trace and not self._trace_failed:
+
+        tensor = ttnn.get_device_tensors(logits)[0] if self.chips > 1 else logits
+        return ttnn.to_torch(tensor).reshape(-1)[: self.vocab].float().contiguous()
+
+    def decode_stage(self, token: int, pos: int, x_host_bf16: torch.Tensor | None, *, return_logits: bool = False):
+        import ttnn
+        if return_logits and not self.has_head:
+            raise ValueError("Logit capture needs the LM head")
+        if self.use_trace and not self._trace_failed and not return_logits:
             if self._trace is None:
                 try:
                     self._trace_in = list(self._decode_inputs(token, pos, x_host_bf16, device=True))
@@ -696,8 +714,8 @@ class Ling32StageHost:
                 self._trace_replays += 1
                 return self._read_out(self._trace_out)
         ins = self._decode_inputs(token, pos, x_host_bf16, device=True)
-        od = self._decode_body(*ins)
-        res = self._read_out(od)
+        od = self._decode_body(*ins, return_logits=True) if return_logits else self._decode_body(*ins)
+        res = self._read_logits(od) if return_logits else self._read_out(od)
         ttnn.deallocate(od)
         for t in ins:
             ttnn.deallocate(t)
@@ -783,6 +801,30 @@ def build_stage_specs(
     return [{"visible": str(i), "mgd": mgd, "cache": _paths.default_cache_dir(f"ling32_chip{i}", cache_dir), "cpus": cpus[i], "layers": splits[i], "has_embed": (i == 0), "has_head": (i == 3)} for i in range(4)]
 
 
+def kl_runner_settings(args, ttnn) -> dict:
+    root = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for directory in (root / "runners", root / "kernels", root / "kernels/cpp"):
+        for path in sorted(directory.iterdir()):
+            if path.suffix in (".py", ".cpp", ".h", ".hpp") and path.is_file():
+                digest.update(str(path.relative_to(root)).encode() + b"\0")
+                digest.update(path.read_bytes())
+    flags = (
+        "STRATA_GU_PS", "STRATA_DN_CPB", "STRATA_CCL_MODE", "STRATA_CCL_L1", "STRATA_FUSED_RAR",
+        "STRATA_FAST_LINEAR", "STRATA_FAST_ROUTER", "STRATA_FUSED_SHARED", "STRATA_SHARED_FL_DOWN",
+        "STRATA_FLASH_MLA", "STRATA_MLA_ALGEBRAIC_FUSE", "STRATA_CLAMPED_SWIGLU", "STRATA_PACK_DECODE_CCL",
+    )
+    from tensix_runner import ops
+
+    digest.update(Path(ops.__file__).read_bytes())
+    try:
+        ttnn_version = version("ttnn")
+    except PackageNotFoundError:
+        ttnn_version = getattr(ttnn, "__version__", None) or hashlib.sha256(Path(ttnn.__file__).read_bytes()).hexdigest()
+    return {"fabric": args.fabric, "max_seq": args.max_seq, "implementation": digest.hexdigest(),
+            "ttnn": str(ttnn_version), "flags": {key: os.environ.get(key) for key in flags}}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", default=_paths.default_store_dir("ling32_store"))
@@ -797,13 +839,27 @@ def main():
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--dump-checkpoints", default="")
+    ap.add_argument("--kl-tokens", type=Path, nargs=3, help="Three JSON arrays of teacher-forced token IDs")
+    ap.add_argument("--kl-out", type=Path, help="New directory for full-vocabulary runner logits")
     ap.add_argument("--out-json", default=_paths.default_results_path("phase3_ling32_4chip.json"))
     args = ap.parse_args()
 
-    from tokenizers import Tokenizer
     store = Path(args.store)
-    tok = Tokenizer.from_file(str(store / "tokenizer.json"))
-    prompt_ids = tok.encode(args.prompt).ids
+    kl_capture = bool(args.kl_tokens or args.kl_out)
+    if kl_capture:
+        from tt_strata.verify.kl_ling32_air import read_token_files, save_runner_logits
+
+        if not args.kl_tokens or not args.kl_out or args.mode != "tp4ep4" or args.trace or args.bench or args.dump_checkpoints:
+            ap.error("Use --kl-tokens and --kl-out together with the eager tp4ep4 mode")
+        if args.kl_out.exists():
+            ap.error("--kl-out must be a new directory")
+        cfg = Ling32Store(store).cfg
+        kl_tokens, token_report = read_token_files(args.kl_tokens, int(cfg["vocab_size"]), args.max_seq)
+    else:
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(str(store / "tokenizer.json"))
+        prompt_ids = tok.encode(args.prompt).ids
     specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=getattr(args, "cache_dir", None) or None, mgd_override=getattr(args, "mgd", None) or None)
 
     t_load0 = time.perf_counter()
@@ -872,6 +928,10 @@ def main():
             return int(pl)
 
     try:
+        if kl_capture:
+            settings = kl_runner_settings(args, ttnn)
+            save_runner_logits(direct_stage, kl_tokens, token_report, args.kl_out, settings)
+            return
         dump_set = {0, 2, 5, args.split - 1, args.split, 35, 41} if args.dump_checkpoints else None
         t0 = time.perf_counter()
         nxt, dumps = _prefill(prompt_ids, dump_set, bool(args.dump_checkpoints))

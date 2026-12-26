@@ -308,7 +308,7 @@ void kernel_main() {
 }
 
 // ============================================================================
-// 3. Compute (Full 32-row BFP4_R matmul_block + clamp + silu + mul_pairs!)
+// 3. Compute (Full 32-row BFP4_R matmul_block and clamped SwiGLU)
 // ============================================================================
 #elif defined(STRATA_BGU_COMPUTE)
 
@@ -388,6 +388,7 @@ void kernel_main() {
     constexpr uint32_t KW = get_compile_time_arg_val(1);
     constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(2);
     constexpr uint32_t GU_PS = get_compile_time_arg_val(3);
+    constexpr bool CLAMP_AFTER_SILU = get_compile_time_arg_val(4) != 0;
     constexpr uint32_t NCH = KT / KW;
     constexpr uint32_t NC_FIXED = 6u;
     constexpr uint32_t OUT_STEP = 3u;
@@ -429,10 +430,15 @@ void kernel_main() {
                 }
                 sm_ops::pop(wcb, CB_STEP);
             }
-            smoe_bc::clamp_gu_full<SWIGLU_LIMIT_BITS>(pc);
+            if constexpr (!CLAMP_AFTER_SILU) {
+                smoe_bc::clamp_gu_full<SWIGLU_LIMIT_BITS>(pc);
+            }
             silu_tile_init();
             for (uint32_t p = 0; p < pc; ++p) {
                 silu_tile(2u * p);
+            }
+            if constexpr (CLAMP_AFTER_SILU) {
+                smoe_bc::clamp_gu_full<SWIGLU_LIMIT_BITS>(pc);
             }
             smoe_bc::mul_pairs_full(pc);
             tile_regs_commit();

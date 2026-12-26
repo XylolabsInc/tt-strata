@@ -1565,8 +1565,8 @@ def global_pick16(m16_all, v_loc: int, nc: int, chips: int):
     ttnn.generic_op([m16_all, out], prog)
     return out
 
-def clamped_swiglu(gu, limit: float, *, memory_config=None):
-    """Zero-semaphore multicore fused slice + clamp(g, max=lim) + clamp(u, -lim, lim) + silu(g)*u for [1,1,1,2*I] BF16."""
+def clamped_swiglu(gu, limit: float, *, clamp_after_silu: bool = False, memory_config=None):
+    """Fused clamped SwiGLU for a [1, 1, 1, 2*I] BF16 gate/up row."""
     import struct, ttnn
     dev = gu.device()
     two_i = int(gu.shape[-1])
@@ -1576,7 +1576,7 @@ def clamped_swiglu(gu, limit: float, *, memory_config=None):
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, i_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     lim_bits = 0 if (limit is None or float(limit) <= 0.0) else struct.unpack("<I", struct.pack("<f", float(limit)))[0]
-    key = ("bh_clamped_swiglu_v1", id(dev), nt, lim_bits, str(gu.memory_config()), str(mc))
+    key = ("bh_clamped_swiglu_v1", id(dev), nt, lim_bits, clamp_after_silu, str(gu.memory_config()), str(mc))
     prog = _PROGRAMS.get(key)
     a_gu = gu.buffer_address()
     a_out = out.buffer_address()
@@ -1592,7 +1592,7 @@ def clamped_swiglu(gu, limit: float, *, memory_config=None):
         ]
         ct_r = [nt] + list(ttnn.TensorAccessorArgs(gu).get_compile_time_args())
         ct_w = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-        ct_c = [lim_bits]
+        ct_c = [lim_bits, int(clamp_after_silu)]
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for t, c in enumerate(coords):
             rd[c.x][c.y] = [a_gu, t]

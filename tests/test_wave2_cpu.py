@@ -1142,10 +1142,11 @@ class TestHarness(unittest.TestCase):
                     (sp, "strata_moe_gu_mckp_batch.cpp", "STRATA_BMGU_COMPUTE"),
                 ):
                     text = module._source(filename, role)
-                    self.assertRegex(
-                        text,
-                        r"(?:silu_rows<2>|silu_tile)\(2u \* p\);\s*\}?\s*(?:smoe_c::|smoe_bc::|smoe_mc::)?clamp_gu_",
-                    )
+                    if filename.endswith("mckp_batch.cpp"):
+                        self.assertRegex(text, r"silu_tile\(2u \* p\);\s*\}?\s*smoe_mc::clamp_gu_")
+                    else:
+                        self.assertIn("CLAMP_AFTER_SILU = true;", text)
+                        self.assertRegex(text, r"if constexpr \(CLAMP_AFTER_SILU\) \{\s*(?:smoe_c::|smoe_bc::)?clamp_gu_")
             self.assertIs(sm._source, before[0])
             self.assertIs(sp._source, before[1])
 

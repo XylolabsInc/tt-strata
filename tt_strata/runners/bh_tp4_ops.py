@@ -630,11 +630,13 @@ def reduce_sum_mesh(y_part, chips: int, *, memory_config=None):
 class MegatronSwiGLU:
     """Megatron-style fused [gate|up] column-parallel + down row-parallel SwiGLU (0 or 1 CCL total!)."""
 
-    def __init__(self, dev, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor, *, fmt: str = "bfp8", chips: int = 1, swiglu_limit: float | None = None):
+    def __init__(self, dev, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor, *, fmt: str = "bfp8", chips: int = 1,
+                 swiglu_limit: float | None = None, clamp_after_silu: bool = False):
         self.dev = dev
         self.chips = int(chips)
         self.fmt = fmt
         self.limit = float(swiglu_limit) if (swiglu_limit is not None and swiglu_limit > 0) else None
+        self.clamp_after_silu = clamp_after_silu
         self.w_glu = sharded_col_glu_matrix(dev, w_gate, w_up, fmt, self.chips) if self.limit is None else None
         if self.w_glu is None:
             self.w_gu, (self.i_loc, _) = sharded_col_fused_matrix(dev, [w_gate, w_up], fmt, self.chips)
@@ -667,16 +669,19 @@ class MegatronSwiGLU:
         gu = local_linear(x, self.w_gu, fid, mc=imc)
         if self.limit is not None and r == 1 and os.environ.get("STRATA_CLAMPED_SWIGLU", "1") == "1":
             from tt_strata.kernels import bh_fast_aux as _fa
-            h = _fa.clamped_swiglu(gu, self.limit, memory_config=imc)
+            h = _fa.clamped_swiglu(gu, self.limit, clamp_after_silu=self.clamp_after_silu, memory_config=imc)
             ttnn.deallocate(gu)
         else:
             g = ttnn.slice(gu, [0, 0, 0, 0], [1, 1, r, self.i_loc], memory_config=imc)
             u = ttnn.slice(gu, [0, 0, 0, self.i_loc], [1, 1, r, 2 * self.i_loc], memory_config=imc)
             ttnn.deallocate(gu)
             if self.limit is not None:
-                g2 = ttnn.clamp(g, max=self.limit, memory_config=imc); ttnn.deallocate(g); g = g2
+                if not self.clamp_after_silu:
+                    g2 = ttnn.clamp(g, max=self.limit, memory_config=imc); ttnn.deallocate(g); g = g2
                 u2 = ttnn.clamp(u, min=-self.limit, max=self.limit, memory_config=imc); ttnn.deallocate(u); u = u2
             gs = ttnn.silu(g, memory_config=imc); ttnn.deallocate(g)
+            if self.clamp_after_silu and self.limit is not None:
+                clipped = ttnn.clamp(gs, max=self.limit, memory_config=imc); ttnn.deallocate(gs); gs = clipped
             h = ttnn.multiply(gs, u, memory_config=imc); ttnn.deallocate(gs); ttnn.deallocate(u)
         if rows is not None:
             h = ops.rows(h, rows)

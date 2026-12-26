@@ -233,7 +233,13 @@ def step_clamp_order(enabled):
     def transform(text):
         import re
 
-        # Move each clamp immediately after its matching SiLU loop.
+        if "CLAMP_AFTER_SILU = " in text:
+            text, count = re.subn(r"CLAMP_AFTER_SILU = get_compile_time_arg_val\(\d+\) != 0;",
+                                  "CLAMP_AFTER_SILU = true;", text)
+            if count != 1:
+                raise ValueError("Step clamp source anchor changed upstream")
+            return text
+        # Move the clamp in the mixed prefill kernel.
         pattern = r"(?P<clamp>(?:smoe_c::|smoe_bc::|smoe_mc::)?clamp_gu_(?:rows|full)<[^;]+;)(?P<middle>\s*silu_tile_init\(\);\s*for \(uint32_t p = 0; p < pc; \+\+p\)\s*(?:\{\s*)?(?:sm_ops::silu_rows<2>|silu_tile)\(2u \* p\);\s*(?:\})?)"
         text, count = re.subn(pattern, lambda m: m["middle"] + "\n" + m["clamp"], text)
         if count == 0:

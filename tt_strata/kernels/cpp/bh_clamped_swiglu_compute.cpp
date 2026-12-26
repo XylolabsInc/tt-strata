@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// Zero-semaphore multicore fused slice + clamp(g, max=lim) + clamp(u, -lim, lim) + silu(g) * u COMPUTE.
+// Fused clamped SwiGLU compute for a gate/up row.
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
@@ -31,6 +31,7 @@ inline void bh_clamp_gu_face() {
 
 void kernel_main() {
     constexpr uint32_t LIM_BITS = get_compile_time_arg_val(0);
+    constexpr bool CLAMP_AFTER_SILU = get_compile_time_arg_val(1) != 0;
     constexpr uint32_t cb_g = 0, cb_u = 1, cb_out = 16;
     compute_kernel_hw_startup(cb_g, cb_u, cb_out);
     cb_wait_front(cb_g, 1);
@@ -40,12 +41,16 @@ void kernel_main() {
     tile_regs_acquire();
     copy_tile(cb_g, 0, 0);
     copy_tile(cb_u, 0, 1);
-    if constexpr (LIM_BITS != 0u) {
+    if constexpr (LIM_BITS != 0u && !CLAMP_AFTER_SILU) {
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ckernel::sfpu::bh_clamp_gu_face<LIM_BITS>, 0, ckernel::VectorMode::R)));
     }
     silu_tile_init();
     silu_tile(0);
+    if constexpr (LIM_BITS != 0u && CLAMP_AFTER_SILU) {
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            ckernel::sfpu::bh_clamp_gu_face<LIM_BITS>, 0, ckernel::VectorMode::R)));
+    }
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
     tile_regs_commit();

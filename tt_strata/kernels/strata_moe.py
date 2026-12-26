@@ -811,6 +811,7 @@ def gate_up(
     exp_cpb: int = 5,
     ids32: bool = False,
     swiglu_limit: Optional[float] = None,
+    clamp_after_silu: bool = False,
     act_mode: Optional[str] = None,
     memory_config=None,
 ):
@@ -859,6 +860,7 @@ def gate_up(
         gt,
         bool(ids32),
         lim_bits,
+        clamp_after_silu,
         act_mode_id,
         str(x_rot.memory_config()),
         str(ids.memory_config()),
@@ -894,7 +896,7 @@ def gate_up(
         ct_w = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id, int(balance)]
         for t in (h, ids, P["gu_meta"]):
             ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits, gt]
+        ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits, gt, int(clamp_after_silu)]
 
         rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, b, idx_in_bank in work:
@@ -1174,6 +1176,7 @@ def moe_layer(
     gu_exp_cpb: int = 5,
     ids32: bool = False,
     swiglu_limit: Optional[float] = None,
+    clamp_after_silu: bool = False,
     act_mode: Optional[str] = None,
     x_rot=None,
     memory_config=None,
@@ -1187,6 +1190,7 @@ def moe_layer(
     h = gate_up(
         x_rot, P, ids, w, k,
         exp_cpb=gu_exp_cpb, ids32=ids32, swiglu_limit=swiglu_limit, act_mode=act_mode,
+        clamp_after_silu=clamp_after_silu,
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
     if own_xrot:
@@ -1371,6 +1375,7 @@ def pack_layer_from_bfp4_store(
     dn_cpb: int = 10,
     max_banks: Optional[int] = None,
     extra_bfp4_experts=None,
+    expected_pack_id: str | None = None,
 ) -> dict:
     """Fast (fast host DMA) zero-FWHT loader from pre-packed experts/layer_XX.bfp4.bin into 1 chip (PP4) or 2-chip Mesh (EP2).
 
@@ -1405,7 +1410,8 @@ def pack_layer_from_bfp4_store(
         epm = _json.loads(bfp4_ep_json.read_text())
         stored_cpb = int(epm.get("dn_cpb", default_cpb))
         if (
-            int(epm["banks"]) == banks and int(epm["H"]) == H
+            (expected_pack_id is None or epm.get("pack_id") == expected_pack_id)
+            and int(epm["banks"]) == banks and int(epm["H"]) == H
             and int(epm["I"]) == I and int(epm["E"]) == E
             and int(epm.get("chips", chips)) == chips and int(epm.get("gu_ps", 1)) == gu_ps
             and _dn_layout_width(stored_cpb, bank_cols) == requested_width
@@ -1796,6 +1802,7 @@ def moe_layer_ep(
     *,
     gu_exp_cpb: int = 10,
     swiglu_limit: Optional[float] = None,
+    clamp_after_silu: bool = False,
     act_mode: Optional[str] = None,
     x_rot=None,
     reduce: bool = True,
@@ -1809,6 +1816,7 @@ def moe_layer_ep(
     y_part = moe_layer(
         x, P, ids_u16, w_bf16, k, h128,
         gu_exp_cpb=gu_exp_cpb, ids32=False, swiglu_limit=swiglu_limit, act_mode=act_mode, x_rot=x_rot,
+        clamp_after_silu=clamp_after_silu,
         memory_config=out_mc,
     )
     if not reduce or chips == 1:

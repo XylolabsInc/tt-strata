@@ -153,7 +153,8 @@ def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: 
     return hdr, desc, bw
 
 
-def _gate_up_bfp4_batch(x_rot_rm, P: dict, hdr, desc, *, max_buckets: int, exp_cpb: int = 10, swiglu_limit: float | None = None):
+def _gate_up_bfp4_batch(x_rot_rm, P: dict, hdr, desc, *, max_buckets: int, exp_cpb: int = 10,
+                        swiglu_limit: float | None = None, clamp_after_silu: bool = False):
     dev = x_rot_rm.device()
     H, I, banks = int(P["H"]), int(P["I"]), int(P["banks"])
     kt, pairs = H // TILE, I // TILE
@@ -167,7 +168,7 @@ def _gate_up_bfp4_batch(x_rot_rm, P: dict, hdr, desc, *, max_buckets: int, exp_c
     )
     work = sm._place_cores(dev, banks, exp_cpb)
     gu_ps = int(P.get("gu_ps", 1))
-    key = ("strata_bgu_bfp4", id(dev), H, I, banks, exp_cpb, max_buckets, lim_bits, gu_ps)
+    key = ("strata_bgu_bfp4", id(dev), H, I, banks, exp_cpb, max_buckets, lim_bits, gu_ps, clamp_after_silu)
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -189,7 +190,7 @@ def _gate_up_bfp4_batch(x_rot_rm, P: dict, hdr, desc, *, max_buckets: int, exp_c
         ct_w = [exp_cpb, banks, pairs, gu_ps]
         for t in (h_bkt, hdr, desc):
             ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_c = [kt, kw, lim_bits, gu_ps]
+        ct_c = [kt, kw, lim_bits, gu_ps, int(clamp_after_silu)]
 
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, b, j in work:
@@ -369,6 +370,7 @@ def moe_prefill_bfp4_ep(
     h128=None,
     gu_exp_cpb: int = 10,
     swiglu_limit: float | None = None,
+    clamp_after_silu: bool = False,
     reduce: bool = True,
 ):
     """100% on-NPU batched expert-grouped BFP4_R Strata MoE prefill for T <= 512 tokens!
@@ -392,7 +394,10 @@ def moe_prefill_bfp4_ep(
 
     hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
     x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
-    h_bkt = _gate_up_bfp4_batch(x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit)
+    h_bkt = _gate_up_bfp4_batch(
+        x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb,
+        swiglu_limit=swiglu_limit, clamp_after_silu=clamp_after_silu,
+    )
     ttnn.deallocate(x_rot_rm)
 
     h_rot_bkt = _fwht128_batched_tile(

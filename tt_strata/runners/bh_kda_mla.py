@@ -44,13 +44,19 @@ def swiglu_clamped_ref(
     w_up: torch.Tensor,
     w_down: torch.Tensor,
     swiglu_limit: float | None = None,
+    *,
+    clamp_after_silu: bool = False,
 ) -> torch.Tensor:
     g = F.linear(x.float(), w_gate.float())
     u = F.linear(x.float(), w_up.float())
     if swiglu_limit is not None and swiglu_limit > 0:
-        g = g.clamp(max=float(swiglu_limit))
-        u = u.clamp(min=-float(swiglu_limit), max=float(swiglu_limit))
-    return F.linear(F.silu(g) * u, w_down.float())
+        if not clamp_after_silu:
+            g = g.clamp(max=swiglu_limit)
+        u = u.clamp(-swiglu_limit, swiglu_limit)
+    g = F.silu(g)
+    if clamp_after_silu and swiglu_limit is not None and swiglu_limit > 0:
+        g = g.clamp(max=swiglu_limit)
+    return F.linear(g * u, w_down.float())
 
 
 def sigmoid_group_router_ref(
@@ -172,12 +178,12 @@ def kda_forward_ref(
     kcw = k_conv_w.float().reshape(D, conv_k)
     vcw = v_conv_w.float().reshape(D, conv_k)
     if conv_states is None:
-        cq = torch.zeros(conv_k - 1, D, dtype=torch.float32)
-        ck = torch.zeros(conv_k - 1, D, dtype=torch.float32)
-        cv = torch.zeros(conv_k - 1, D, dtype=torch.float32)
+        cq = xf.new_zeros((conv_k - 1, D))
+        ck = xf.new_zeros((conv_k - 1, D))
+        cv = xf.new_zeros((conv_k - 1, D))
     else:
         cq, ck, cv = [c.float().clone() for c in conv_states]
-    st = torch.zeros(num_heads, head_dim, head_dim, dtype=torch.float32) if state is None else state.float().clone()
+    st = xf.new_zeros((num_heads, head_dim, head_dim)) if state is None else state.float().clone()
 
     decay_scale = torch.exp(a_log.float()).reshape(num_heads, 1)
     dt_b = dt_bias.float().reshape(num_heads, head_dim)
@@ -212,9 +218,9 @@ def kda_forward_ref(
         ot = (st * qt.unsqueeze(-1)).sum(dim=-2)      # [H, D_v]
 
         on = rms_norm_ref(ot, o_norm_w.float(), eps) * torch.sigmoid(g_all[t].reshape(num_heads, head_dim))
-        outs.append(F.linear(on.reshape(1, D), w_o.float()))
+        outs.append(on.reshape(D))
 
-    return torch.cat(outs, dim=0), st, (cq, ck, cv)
+    return F.linear(torch.stack(outs), w_o.float()), st, (cq, ck, cv)
 
 
 def apply_rope_neox_or_interleave(
@@ -274,8 +280,9 @@ def absorbed_mla_forward_ref(
     k_pe = kv_a[:, kv_lora_rank:] if qk_rope_dim > 0 else None     # [S, qk_rope]
 
     if qk_rope_dim > 0:
-        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, qk_rope_dim, 2, dtype=torch.float32) / qk_rope_dim))
-        pos = torch.arange(pos_start, pos_start + S, dtype=torch.float32)[:, None]
+        rot = torch.arange(0, qk_rope_dim, 2, dtype=torch.float32, device=xf.device)
+        inv_freq = 1.0 / (rope_theta ** (rot / qk_rope_dim))
+        pos = torch.arange(pos_start, pos_start + S, dtype=torch.float32, device=xf.device)[:, None]
         ang = pos * inv_freq[None, :]
         cos_r, sin_r = torch.cos(ang), torch.sin(ang)
         q_rope = apply_rope_neox_or_interleave(q_rope, cos_r[:, None, :], sin_r[:, None, :], interleave=rope_interleave)
@@ -309,8 +316,8 @@ def absorbed_mla_forward_ref(
     scores = scores * scaling
 
     # Causal mask for [pos_start .. pos_start + S - 1] over [0 .. T_tot - 1]
-    q_pos = torch.arange(pos_start, pos_start + S)[:, None]
-    k_pos = torch.arange(0, T_tot)[None, :]
+    q_pos = torch.arange(pos_start, pos_start + S, device=xf.device)[:, None]
+    k_pos = torch.arange(0, T_tot, device=xf.device)[None, :]
     scores = scores.masked_fill((k_pos > q_pos)[None, :, :], float("-inf"))
     probs = F.softmax(scores, dim=-1)  # [n_heads, S, T_tot]
 
@@ -378,7 +385,8 @@ class BlackholeSwiGLUClamped:
     (1 CCL total, or 0 CCLs via forward_partial() when fused with local EP4 MoE output!).
     """
 
-    def __init__(self, dev, w_gate, w_up, w_down, *, fmt: str = "bfp8", swiglu_limit: float | None = None, chips: int | None = None):
+    def __init__(self, dev, w_gate, w_up, w_down, *, fmt: str = "bfp8", swiglu_limit: float | None = None,
+                 chips: int | None = None, clamp_after_silu: bool = False):
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
@@ -387,13 +395,17 @@ class BlackholeSwiGLUClamped:
         self.chips = int(chips)
         self.fmt = fmt
         self.limit = float(swiglu_limit) if (swiglu_limit is not None and swiglu_limit > 0) else None
+        self.clamp_after_silu = clamp_after_silu
         self.megatron = (
             self.chips > 1
             and int(w_gate.shape[0]) % (TILE * self.chips) == 0
             and int(w_down.shape[1]) % (TILE * self.chips) == 0
         )
         if self.megatron:
-            self.impl = tp4.MegatronSwiGLU(dev, w_gate, w_up, w_down, fmt=fmt, chips=self.chips, swiglu_limit=swiglu_limit)
+            self.impl = tp4.MegatronSwiGLU(
+                dev, w_gate, w_up, w_down, fmt=fmt, chips=self.chips, swiglu_limit=swiglu_limit,
+                clamp_after_silu=clamp_after_silu,
+            )
         else:
             self.impl = None
             self.w_gate = ops.matrix(dev, w_gate, fmt, kernel=False)
@@ -416,9 +428,12 @@ class BlackholeSwiGLUClamped:
         g = ops.linear(x, self.w_gate, fid)
         u = ops.linear(x, self.w_up, fid)
         if self.limit is not None:
-            g2 = ttnn.clamp(g, max=self.limit); ttnn.deallocate(g); g = g2
+            if not self.clamp_after_silu:
+                g2 = ttnn.clamp(g, max=self.limit); ttnn.deallocate(g); g = g2
             u2 = ttnn.clamp(u, min=-self.limit, max=self.limit); ttnn.deallocate(u); u = u2
         gs = ttnn.silu(g); ttnn.deallocate(g)
+        if self.clamp_after_silu and self.limit is not None:
+            clipped = ttnn.clamp(gs, max=self.limit); ttnn.deallocate(gs); gs = clipped
         h = ttnn.multiply(gs, u); ttnn.deallocate(gs); ttnn.deallocate(u)
         if rows is not None:
             h = ops.rows(h, rows)
