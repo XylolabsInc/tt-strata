@@ -29,8 +29,12 @@ def device():
 def host_topk(x, *, k, dim, largest, sorted):
     import ttnn
 
-    values = ttnn.to_torch(x).float().topk(k, dim=dim, largest=largest, sorted=sorted).values
-    return ttnn.from_torch(values.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=x.device()), None
+    values, indices = ttnn.to_torch(x).float().topk(k, dim=dim, largest=largest, sorted=sorted)
+    kw = dict(layout=ttnn.TILE_LAYOUT, device=x.device())
+    return (
+        ttnn.from_torch(values.to(torch.bfloat16), dtype=ttnn.bfloat16, **kw),
+        ttnn.from_torch(indices.to(torch.int32), dtype=ttnn.uint16, **kw),
+    )
 
 
 class TinyStore:
@@ -73,7 +77,7 @@ def rope(r, device, rates):
     """Rotary tables in the form of both runners."""
     import ttnn
 
-    rows = MAX_SEQ + 32
+    rows = -(-MAX_SEQ // 512) * 512 + 32  # a padded last piece may end behind the limit
     angle = torch.arange(rows)[:, None] / 10000 ** (torch.arange(0, 64, 2) / 64)
     cos, sin = (f(angle).repeat_interleave(2, dim=1).to(torch.bfloat16).contiguous() for f in (torch.cos, torch.sin))
     both = lambda index: tuple(r._to_dev_rep(device, t[index].reshape(1, 1, -1, 64).contiguous(), 1) for t in (cos, sin))

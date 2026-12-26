@@ -36,7 +36,8 @@ import torch
 from safetensors import safe_open
 
 from ..format.tensix_format import check_s15_5trit_layout
-from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair
+from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding
+from ..kernels.q8_embedding import unpack_q8_g32 as _unpack_q8_g32
 from . import paths as _paths, server_stop
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
@@ -101,11 +102,6 @@ def _to_dev_rep(dev, t: torch.Tensor, chips: int, *, dtype=None, layout=None, mc
     lo = layout or ttnn.TILE_LAYOUT
     m = mc or ttnn.DRAM_MEMORY_CONFIG
     return ttnn.from_torch(t, dtype=dt, layout=lo, device=dev, memory_config=m, **tp4.rep_kw(dev, chips))
-
-
-def _unpack_q8_g32(q: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
-    sh = q.shape
-    return (q.float().reshape(*sh[:-1], sh[-1] // 32, 32) * sc.float().unsqueeze(-1)).reshape(sh).to(torch.bfloat16).contiguous()
 
 
 def _is_prime(n: int) -> bool:
@@ -322,17 +318,20 @@ class DeepSeekV41Store:
         raise KeyError(f"{key!r} not in {path}")
 
     def get_global(self, key: str) -> torch.Tensor:
+        if key == "embed.weight":
+            return unpack_embedding(self._embedding_data)
         return self._get_from_st(self.dense_dir / "global.safetensors", key)
 
     @cached_property
-    def packed_embedding(self):
+    def _embedding_data(self):
         h = self._open(self.dense_dir / "global.safetensors")
-        keys = h.keys()
-        if "embed.weight" in keys:
-            return None
-        return packed_embedding_pair(
-            h, keys, "embed.weight", (int(self.cfg["vocab_size"]), int(self.cfg["hidden_size"])),
+        return read_embedding(
+            h, h.keys(), "embed.weight", (int(self.cfg["vocab_size"]), int(self.cfg["hidden_size"])), prefer_raw=True,
         )
+
+    @cached_property
+    def packed_embedding(self):
+        return packed_embedding_pair(self._embedding_data)
 
     def get_layer(self, lid: int, key: str) -> torch.Tensor:
         return self._get_from_st(self.dense_dir / f"layer_{lid:02d}.safetensors", key)

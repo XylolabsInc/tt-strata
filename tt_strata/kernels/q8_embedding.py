@@ -7,19 +7,47 @@ import torch
 from ._source import load_cpp
 
 
-def packed_embedding_pair(handle, keys, key, shape):
+def read_embedding(handle, keys, key, shape, *, prefer_raw=False):
     code_key, scale_key = key + ".q8", key + ".q8_s"
-    if code_key not in keys or scale_key not in keys:
-        return None
-    codes, scales = handle.get_tensor(code_key), handle.get_tensor(scale_key)
-    vocab, hidden = shape
-    if (
-        hidden % 32 or codes.dtype != torch.int8 or codes.shape != (vocab, hidden)
-        or scales.dtype != torch.bfloat16 or scales.shape != (vocab, hidden // 32)
-        or codes.amin().item() < -127 or not torch.isfinite(scales).all().item()
-    ):
-        return None
-    return codes, scales
+    if (not prefer_raw or key not in keys) and (code_key in keys or scale_key in keys):
+        if code_key not in keys or scale_key not in keys:
+            error = "missing Q8 codes or scales"
+        else:
+            codes, scales = handle.get_tensor(code_key), handle.get_tensor(scale_key)
+            vocab, hidden = shape
+            if hidden % 32 or codes.shape != shape or scales.shape != (vocab, hidden // 32):
+                error = f"unexpected Q8 table shape for {shape}"
+            elif codes.dtype != torch.int8 or not scales.is_floating_point():
+                error = "expected int8 codes and floating-point scales"
+            elif not torch.isfinite(scales).all().item():
+                error = "non-finite Q8 scale"
+            else:
+                return codes, scales
+        if key not in keys:
+            raise ValueError(f"{error} in {key}")
+
+    raw = handle.get_tensor(key)
+    if raw.shape != shape:
+        raise ValueError(f"expected embedding shape {shape} for {key}, got {tuple(raw.shape)}")
+    return raw
+
+
+def packed_embedding_pair(source):
+    if isinstance(source, tuple):
+        codes, scales = source
+        if scales.dtype == torch.bfloat16 and codes.amin().item() >= -127:
+            return source
+    return None
+
+
+def unpack_q8_g32(codes, scales):
+    shape = codes.shape
+    groups = codes.float().reshape(*shape[:-1], shape[-1] // 32, 32)
+    return (groups * scales.float().unsqueeze(-1)).reshape(shape).to(torch.bfloat16).contiguous()
+
+
+def unpack_embedding(source):
+    return unpack_q8_g32(*source) if isinstance(source, tuple) else source
 
 
 class PackedEmbedding:
@@ -40,7 +68,7 @@ class PackedEmbedding:
         self.codes = ttnn.from_torch(codes.contiguous().view(torch.uint32), **kw)
         self.scales = ttnn.from_torch(scales.contiguous().view(torch.uint32), **kw)
 
-    def lookup(self, ids, *, rows=None, output_rows=None):
+    def lookup(self, ids, *, rows=None, output_rows=None, decode=False):
         """Write rows from one ID page, with the option to expose its final tile's padding."""
         import ttnn
 
@@ -55,20 +83,20 @@ class PackedEmbedding:
         )
         tensors = [ids, self.codes, self.scales, out]
         addrs = [t.buffer_address() for t in tensors]
-        key = (rows, id_count)
+        tiles = 1 if decode or rows == 1 else 4
+        key = (rows, id_count, tiles)
         program = self.programs.get(key)
         if program is None:
-            program = self._program(tensors, addrs, rows)
+            program = self._program(tensors, addrs, rows, tiles)
             self.programs[key] = program
         else:
             program.kernels[0].common_runtime_args = addrs
         return ttnn.generic_op(tensors, program)
 
-    def _program(self, tensors, addrs, rows):
+    def _program(self, tensors, addrs, rows, tiles):
         import ttnn
 
         groups = self.hidden // 32
-        tiles = 1 if rows == 1 else 4
         work = ((rows + 31) // 32) * (groups // tiles)
         grid = self.dev.compute_with_storage_grid_size()
         workers = min(work, grid.x * grid.y)
@@ -83,7 +111,8 @@ class PackedEmbedding:
         ct = [groups, rows, tiles]
         for t in tensors:
             ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        scratch = 2304 if rows == 1 else 14464
+        code_bytes = max(64, tiles * 32)
+        scratch = 128 + min(rows, 32) * (code_bytes + 64) + tiles * 2048
         return ttnn.ProgramDescriptor(
             kernels=[ttnn.KernelDescriptor(
                 kernel_source=load_cpp("q8_embedding.cpp"),

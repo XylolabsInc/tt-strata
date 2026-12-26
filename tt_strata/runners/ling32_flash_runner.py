@@ -29,7 +29,7 @@ import time
 import torch
 from safetensors import safe_open
 
-from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair
+from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding, unpack_q8_g32
 from . import paths as _paths, server_stop, server_warmup
 from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_stats import out_of_dram, trace_stats
@@ -135,6 +135,8 @@ class Ling32FlashStore:
         return self._handles[sp]
 
     def get(self, key: str) -> torch.Tensor:
+        if key == "model.word_embeddings.weight":
+            return unpack_embedding(self._embedding_data)
         if ".layers." in key:
             lay = int(key.split(".layers.", 1)[1].split(".", 1)[0])
             h, keys = self._open(self.root / f"dense_q8/layer_{lay:02d}.safetensors")
@@ -144,16 +146,19 @@ class Ling32FlashStore:
         if qkey in keys:
             q = h.get_tensor(qkey)
             sc = h.get_tensor(key + ".q8_s")
-            sh = q.shape
-            return (q.float().reshape(*sh[:-1], sh[-1] // 32, 32) * sc.float().unsqueeze(-1)).reshape(sh).to(torch.bfloat16).contiguous()
+            return unpack_q8_g32(q, sc)
         return h.get_tensor(key)
 
     @cached_property
-    def packed_embedding(self):
+    def _embedding_data(self):
         h, keys = self._open(self.root / "dense_q8/global.safetensors")
-        return packed_embedding_pair(
+        return read_embedding(
             h, keys, "model.word_embeddings.weight", (int(self.cfg["vocab_size"]), int(self.cfg["hidden_size"])),
         )
+
+    @cached_property
+    def packed_embedding(self):
+        return packed_embedding_pair(self._embedding_data)
 
     def expert_prefix(self, layer: int) -> Path:
         return self.root / f"experts/layer_{layer:02d}.mckp"
@@ -523,7 +528,7 @@ class Ling32FlashHost:
         import ttnn
         from tensix_runner import ops
         if self.packed_embedding is not None:
-            e4 = self.packed_embedding.lookup(tok_t, rows=rows, output_rows=int(tok_t.shape[-1]))
+            e4 = self.packed_embedding.lookup(tok_t, decode=rows == 1)
         else:
             e = ttnn.embedding(tok_t, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))

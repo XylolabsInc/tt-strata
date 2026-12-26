@@ -11,8 +11,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from tt_strata.kernels.q8_embedding import packed_embedding_pair
-from tt_strata.runners.deepseek_v41_runner import DeepSeekV41Store
+from tt_strata.kernels.q8_embedding import packed_embedding_pair, read_embedding
+from tt_strata.runners.deepseek_v41_runner import DeepSeekV41Store, DeepSeekV41StrataHost
 from tt_strata.runners.ling32_flash_runner import Ling32FlashStore
 
 
@@ -93,4 +93,20 @@ def test_ineligible_pack(kind):
     if kind == "pair":
         del pairs["w.q8_s"]
     handle = type("Handle", (), {"get_tensor": staticmethod(pairs.__getitem__)})
-    assert packed_embedding_pair(handle, pairs, "w", (4, 128)) is None
+    if kind in ("shape", "scale", "pair"):
+        with pytest.raises(ValueError, match="w"):
+            read_embedding(handle, pairs, "w", (4, 128))
+    else:
+        assert packed_embedding_pair(read_embedding(handle, pairs, "w", (4, 128))) is None
+
+
+
+def test_deepseek_real_vocabulary_borders_and_padding():
+    host = DeepSeekV41StrataHost.__new__(DeepSeekV41StrataHost)
+    host.chips, host.embed_sharded, host.embed_part_v = 4, True, 32320
+    tokens = [0, 32319, 32320, 64639, 64640, 96959, 96960, 129279] + [0] * 24
+    local, masks = host._embedding_inputs(tokens)
+    for row, token in enumerate(tokens):
+        rank, index = divmod(token, host.embed_part_v)
+        assert masks[:, 0, row, 0].tolist() == [float(r == rank) for r in range(4)]
+        assert local[:, row].tolist() == [index if r == rank else 0 for r in range(4)]
