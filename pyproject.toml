@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tt-strata"
-version = "0.2.0.dev0"
+version = "0.1.2"
 description = "Strata v1.2 mixed-precision quantization, zero-semaphore Tenstorrent Blackhole kernels, and 4-chip TP4+EP4 runners"
 readme = "README.md"
 license = "Apache-2.0"
