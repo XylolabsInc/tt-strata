@@ -14,6 +14,7 @@ Host-importable without `ttnn`: `import ttnn` is kept inside device upload funct
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -1333,6 +1334,28 @@ def transcode_ep4_slices_to_tp4i_arrays(
     return {"gu": gu_stack, "gu_meta": gum_stack, "dn": dn_stack, "dn_meta": dnm_stack, "meta": out_meta}
 
 
+def check_sidecar_size(path: Path, meta: dict[str, Any]) -> None:
+    """Refuse a file that ends before its last tensor, as an interrupted write leaves it."""
+    end = 0
+    for name in ("gu", "gu_meta", "dn", "dn_meta"):
+        tensor = meta["tensors"][name]
+        if tensor["nbytes"] != math.prod(tensor["shape"]):
+            raise ValueError(f"{path}: invalid {name} byte range")
+        end = max(end, tensor["off"] + tensor["nbytes"])
+    size = path.stat().st_size
+    if size < end:
+        raise ValueError(f"{path}: expected {end} bytes, found {size}")
+
+
+def check_sidecar(path: Path, meta: dict[str, Any]) -> None:
+    check_sidecar_size(path, meta)
+    digest = meta.get("payload_sha256")
+    if digest:
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                raise ValueError(f"{path}: TP4_I payload checksum mismatch")
+
+
 def write_tp4i_sidecar(
     out_prefix: str | Path,
     packed: dict[str, Any],
@@ -1348,6 +1371,7 @@ def write_tp4i_sidecar(
     tensors_meta: dict[str, Any] = {}
     off_b = 0
     tmp_bin = Path(f"{bin_path}.tmp")
+    digest = hashlib.sha256()
     with tmp_bin.open("wb") as fb:
         for name in ("gu", "gu_meta", "dn", "dn_meta"):
             arr = np.ascontiguousarray(packed[name], dtype=np.uint8)
@@ -1359,10 +1383,12 @@ def write_tp4i_sidecar(
                 "dtype": "uint8",
             }
             fb.write(mv)
+            digest.update(mv)
             off_b += mv.nbytes
+    json_path.unlink(missing_ok=True)
     os.replace(tmp_bin, bin_path)
 
-    meta = {**packed["meta"], **(extra_meta or {}), "tensors": tensors_meta}
+    meta = {**packed["meta"], **(extra_meta or {}), "tensors": tensors_meta, "payload_sha256": digest.hexdigest()}
     tmp_json = Path(f"{json_path}.tmp")
     tmp_json.write_text(json.dumps(meta, indent=2) + "\n")
     os.replace(tmp_json, json_path)
@@ -1379,6 +1405,7 @@ def read_tp4i_sidecar(tp4i_prefix: str | Path) -> dict[str, Any]:
     json_path = Path(f"{pref}.bh_tp4i.json")
     bin_path = Path(f"{pref}.bh_tp4i.bin")
     meta = json.loads(json_path.read_text())
+    check_sidecar_size(bin_path, meta)
     raw = np.fromfile(str(bin_path), dtype=np.uint8)
 
     def _sl(name: str) -> np.ndarray:
@@ -1411,7 +1438,9 @@ def transcode_ep4_layer_files(
         p = str(sp)
         ep_json = Path(f"{p}.bh_ep{chips}.json")
         ep_bin = Path(f"{p}.bh_ep{chips}.bin")
-        metas.append(json.loads(ep_json.read_text()))
+        meta = json.loads(ep_json.read_text())
+        check_sidecar_size(ep_bin, meta)
+        metas.append(meta)
         raws.append(np.memmap(str(ep_bin), dtype=np.uint8, mode="r"))
     packed = transcode_ep4_slices_to_tp4i_arrays(metas, raws)
     del raws
@@ -1683,46 +1712,54 @@ def pack_layer_tp4i_from_mixed_store(
     bank_cols = shape["bank_cols"]
     gu_ps_want = int(gu_ps) if gu_ps is not None else shape["gu_ps"]
 
+    bad_tp4i = None
     if tp4i_prefix is not None:
         pref = str(tp4i_prefix)
         tp_json = Path(f"{pref}.bh_tp4i.json")
         tp_bin = Path(f"{pref}.bh_tp4i.bin")
         if tp_json.is_file() and tp_bin.is_file():
-            loaded = read_tp4i_sidecar(pref)
-            m = loaded["meta"]
-            stored_cpb = int(m.get("dn_cpb", dn_cpb_use))
-            if (
-                int(m["banks"]) == banks
-                and int(m["H"]) == H
-                and int(m["I"]) == I_loc
-                and int(m["E"]) == E
-                and int(m.get("chips", chips)) == chips
-                and str(m.get("act_mode", act_mode)) == act_mode
-                and int(m.get("gu_ps", gu_ps_want)) == gu_ps_want
-                and dn_layout_width(stored_cpb, bank_cols) == dn_layout_width(dn_cpb_use, bank_cols)
-            ):
-                P = upload_packed_layer(device, loaded, dn_cpb_override=dn_cpb_use, alloc_inv_sxd=alloc_inv_sxd)
+            try:
+                loaded = read_tp4i_sidecar(pref)
+                m = loaded["meta"]
+                stored_cpb = int(m.get("dn_cpb", dn_cpb_use))
+                matches = (
+                    int(m["banks"]) == banks
+                    and int(m["H"]) == H
+                    and int(m["I"]) == I_loc
+                    and int(m["E"]) == E
+                    and int(m.get("chips", chips)) == chips
+                    and str(m.get("act_mode", act_mode)) == act_mode
+                    and int(m.get("gu_ps", gu_ps_want)) == gu_ps_want
+                    and dn_layout_width(stored_cpb, bank_cols) == dn_layout_width(dn_cpb_use, bank_cols)
+                )
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                bad_tp4i = exc
+            else:
+                if matches:
+                    return upload_packed_layer(device, loaded, dn_cpb_override=dn_cpb_use, alloc_inv_sxd=alloc_inv_sxd)
                 del loaded
-                return P
 
+    bad_ep4 = None
     if ep4_slice_prefixes is not None and len(ep4_slice_prefixes) == chips:
         metas = []
         raws = []
-        all_exist = True
-        for sp in ep4_slice_prefixes:
-            ep_json = Path(f"{sp}.bh_ep{chips}.json")
-            ep_bin = Path(f"{sp}.bh_ep{chips}.bin")
-            if not (ep_json.is_file() and ep_bin.is_file()):
-                all_exist = False
-                break
-            metas.append(json.loads(ep_json.read_text()))
-            raws.append(np.memmap(str(ep_bin), dtype=np.uint8, mode="r"))
-        if all_exist:
+        try:
+            for sp in ep4_slice_prefixes:
+                ep_json = Path(f"{sp}.bh_ep{chips}.json")
+                ep_bin = Path(f"{sp}.bh_ep{chips}.bin")
+                meta = json.loads(ep_json.read_text())
+                check_sidecar_size(ep_bin, meta)
+                metas.append(meta)
+                raws.append(np.memmap(str(ep_bin), dtype=np.uint8, mode="r"))
             packed = transcode_ep4_slices_to_tp4i_arrays(metas, raws)
-            del raws
-            P = upload_packed_layer(device, packed, dn_cpb_override=dn_cpb_use, alloc_inv_sxd=alloc_inv_sxd)
-            del packed
-            return P
+        except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
+            bad_ep4 = exc
+        else:
+            if bad_tp4i is not None:
+                print(f"Ignoring bad TP4_I sidecar and using EP4: {bad_tp4i}", flush=True)
+            return upload_packed_layer(device, packed, dn_cpb_override=dn_cpb_use, alloc_inv_sxd=alloc_inv_sxd)
+        finally:
+            raws.clear()
 
     if mckp_prefix is not None:
         packed = _pack_tp4i_from_mckp_file(
@@ -1740,6 +1777,12 @@ def pack_layer_tp4i_from_mixed_store(
         del packed
         return P
 
+    if bad_tp4i is not None and bad_ep4 is not None:
+        raise ValueError(f"Cannot load {tp4i_prefix}: {bad_tp4i}; EP4 fallback also failed: {bad_ep4}") from bad_ep4
+    if bad_tp4i is not None:
+        raise ValueError(f"Cannot load {tp4i_prefix}: {bad_tp4i}") from bad_tp4i
+    if bad_ep4 is not None and not isinstance(bad_ep4, FileNotFoundError):
+        raise ValueError(f"Cannot load EP4 fallback: {bad_ep4}") from bad_ep4
     raise FileNotFoundError(
         f"No TP4_I sidecar ({tp4i_prefix}.bh_tp4i.{{json,bin}}), EP{chips} slice sidecars, or .mckp file found"
     )

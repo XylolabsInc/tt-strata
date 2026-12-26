@@ -61,6 +61,7 @@ from tt_strata.format.tensix_format import (
 )
 from tt_strata.kernels.strata_moe_tp4i import (
     align_wrow,
+    check_sidecar,
     transcode_ep4_layer_files,
     validate_tp4i_shape,
 )
@@ -800,13 +801,14 @@ def pack_moe_sublayer_tp4i(
     tp_json = exp_dir / f"layer_{sub:02d}.mckp.bh_tp4i.json"
     mckp_json = exp_dir / f"layer_{sub:02d}.mckp.json"
     if resume and tp_bin.exists() and tp_json.exists() and mckp_json.exists():
-        tot_b = tp_bin.stat().st_size
-        print(
-            f"[moe L{sub:02d} tp4_i] already packed ({tot_b / (1024**3):.3f} GiB total / "
-            f"{tot_b / chips / (1024**3):.3f} GiB/chip), skipping",
-            flush=True,
-        )
-        return {"sublayer": sub, "skipped": True, "per_chip_bytes": tot_b // chips}
+        try:
+            check_sidecar(tp_bin, json.loads(tp_json.read_text()))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[moe L{sub:02d} tp4_i] repacking: {exc}", flush=True)
+        else:
+            tot_b = tp_bin.stat().st_size
+            print(f"[moe L{sub:02d} tp4_i] already packed, skipping", flush=True)
+            return {"sublayer": sub, "skipped": True, "per_chip_bytes": tot_b // chips}
 
     mckp_json.unlink(missing_ok=True)
     t0 = time.time()
@@ -985,12 +987,15 @@ def pack_moe_sublayer_tp4i(
 
     tensors_meta = {}
     off_b = 0
+    digest = hashlib.sha256()
     with open(str(tp_bin) + ".tmp", "wb") as fb:
         for name, arr in (("gu", gu_stack), ("gu_meta", gum_stack), ("dn", dn_stack), ("dn_meta", dnm_stack)):
             mv = memoryview(arr).cast("B")
             tensors_meta[name] = {"off": off_b, "nbytes": mv.nbytes, "shape": list(arr.shape), "dtype": "uint8"}
             fb.write(mv)
+            digest.update(mv)
             off_b += mv.nbytes
+    tp_json.unlink(missing_ok=True)
     os.replace(str(tp_bin) + ".tmp", tp_bin)
     del gu_chunks, dn_chunks, gu_ranks, dn_ranks, gu_stack, gum_stack, dn_stack, dnm_stack
 
@@ -1017,7 +1022,10 @@ def pack_moe_sublayer_tp4i(
         "calibrated": calib_store is not None,
         "calib_sha256": calib_store.get("sha256") if calib_store is not None else None,
     }
-    tp_json.write_text(json.dumps(tp_meta, indent=2) + "\n")
+    tp_meta["payload_sha256"] = digest.hexdigest()
+    tmp_json = tp_json.with_suffix(".json.tmp")
+    tmp_json.write_text(json.dumps(tp_meta, indent=2) + "\n")
+    os.replace(tmp_json, tp_json)
     mckp_json.write_text(
         json.dumps(
             {
@@ -1267,7 +1275,12 @@ def main() -> None:
         want = (plan[sub_id], plan_dn.get(sub_id, plan[sub_id]), _calib_sha(sub_id))
         if args.sharding == "tp4_i":
             stem = args.out_dir / "experts" / f"layer_{sub_id:02d}.mckp"
-            m = json.loads(Path(f"{stem}.bh_tp4i.json").read_text())
+            try:
+                m = json.loads(Path(f"{stem}.bh_tp4i.json").read_text())
+                check_sidecar(Path(f"{stem}.bh_tp4i.bin"), m)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print(f"[moe L{sub_id:02d} tp4_i] repacking: {exc}", flush=True)
+                return False
             have_sha = m.get("calib_sha256") or ("unknown" if m.get("calibrated") else None)
             if "codecs" in m and (m["codecs"], m.get("codecs_dn", m["codecs"]), have_sha) != want:
                 raise ValueError(
@@ -1277,7 +1290,12 @@ def main() -> None:
             return True
         for s in range(n_slices):
             stem = args.out_dir / "experts" / f"layer_{sub_id:02d}_s{s}.mckp"
-            m = json.loads(Path(f"{stem}.bh_ep{chips}.json").read_text())
+            try:
+                m = json.loads(Path(f"{stem}.bh_ep{chips}.json").read_text())
+                check_sidecar(Path(f"{stem}.bh_ep{chips}.bin"), m)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print(f"[moe L{sub_id:02d} ep{chips}] repacking: {exc}", flush=True)
+                return False
             if "codecs" not in m:  # packs from before the image recorded it: the shared manifest may describe another image
                 if args.calib_codes is not None:
                     raise ValueError(f"{args.out_dir}: L{sub_id:02d} s{s} does not record its codes; use a new --out-dir or --no-resume")

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -363,7 +364,7 @@ def test_small_page_sharded_layout_preserves_every_bank_byte(w0: int):
 
 
 @pytest.mark.parametrize("I_full", [2048, 3072])
-def test_ep4_slices_to_tp4i_zero_requant_transcode_is_byte_exact(tmp_path: Path, I_full: int):
+def test_ep4_slices_to_tp4i_zero_requant_transcode_is_byte_exact(tmp_path: Path, monkeypatch, capsys, I_full: int):
     H, E, chips, banks, dn_cpb = 512, 16, 4, 8, 2
     codecs = [CODEC_S3K if (e % 3 == 0) else CODEC_S2K for e in range(E)]
     experts_gu, experts_dn = _make_random_strata_experts(E, H, I_full, codecs, act_mode="clamped_relu2", seed=7 + I_full)
@@ -430,6 +431,25 @@ def test_ep4_slices_to_tp4i_zero_requant_transcode_is_byte_exact(tmp_path: Path,
     for meta_arr in (gum_u32, dnm_u32):
         for col in (1, 2, 3):
             assert np.all((meta_arr[:, :, :, col] % 64) == 0)
+
+    # A half-written image doesn't hide the whole EP4 files beside it; without them the error names the file.
+    import tt_strata.kernels.strata_moe_tp4i as tp4i
+
+    monkeypatch.setattr(tp4i, "upload_packed_layer", lambda device, packed, **kw: packed)
+    from tt_strata import kernels
+
+    monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(_dram_banks=lambda device, most: banks), raising=False)
+    load = dict(H=H, I_full=I_full, E=E, chips=chips, dn_cpb=dn_cpb, act_mode="clamped_relu2", tp4i_prefix=out_pref)
+    image = Path(f"{out_pref}.bh_tp4i.bin")
+    whole = image.read_bytes()
+    image.write_bytes(whole[: len(whole) // 2])
+    loaded = tp4i.pack_layer_tp4i_from_mixed_store(None, ep4_slice_prefixes=slice_prefixes, **load)
+    assert all(np.array_equal(loaded[k], direct[k]) for k in ("gu", "gu_meta", "dn", "dn_meta"))
+    assert "using EP4" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="expected .* bytes, found"):
+        tp4i.pack_layer_tp4i_from_mixed_store(None, ep4_slice_prefixes=None, **load)
+    image.write_bytes(whole + bytes(64))  # padding at the end is no damage
+    assert np.array_equal(tp4i.pack_layer_tp4i_from_mixed_store(None, ep4_slice_prefixes=None, **load)["gu"], direct["gu"])
 
 
 def test_sidecar_write_read_roundtrip_and_replication_exact(tmp_path: Path):
