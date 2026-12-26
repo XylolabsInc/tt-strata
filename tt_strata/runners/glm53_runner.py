@@ -726,14 +726,13 @@ def _stage_worker(sid: int, spec: dict, store_dir: str, max_seq: int, use_trace:
     try: os.sched_setaffinity(0, set(spec["cpus"]))
     except Exception: pass
 
-    import ttnn
     from tensix_runner import ops
     from . import bh_tp4_ops as tp4
 
     chips = len(spec["visible"].split(","))
-    dev = tp4.open_mesh(chips=chips, trace_region_size=(96 * 1024 * 1024 if use_trace else 0))
-    stage = None
+    dev = stage = None
     try:
+        dev = tp4.open_mesh(chips=chips, trace_region_size=(96 * 1024 * 1024 if use_trace else 0))
         stage = Glm53StageHost(
             Glm53Store(store_dir), dev, spec["layers"],
             chips=chips, has_embed=spec["has_embed"], has_head=spec["has_head"],
@@ -759,11 +758,8 @@ def _stage_worker(sid: int, spec: dict, store_dir: str, max_seq: int, use_trace:
         cmd_q.put(("ERR", sid, repr(exc)))
         raise
     finally:
-        if stage is not None: stage.release_trace()
-        if chips > 1:
-            ttnn.close_mesh_device(dev)
-        else:
-            ttnn.close_device(dev)
+        if dev is not None:
+            tp4.close_stage(dev, chips, stage)
         ops._COLUMN_SPLIT.clear()
 
 
@@ -854,80 +850,78 @@ def main():
     direct_stage = None
     direct_dev = None
 
-    if args.mode == "tp4ep4":
-        sp = specs[0]
-        os.environ["TT_VISIBLE_DEVICES"] = sp["visible"]
-        os.environ["TT_MESH_GRAPH_DESC_PATH"] = sp["mgd"]
-        os.environ["TT_METAL_CACHE"] = sp["cache"]
-        os.environ["TENSIX_DECODE_PROGRAM"] = "fast"
-        os.environ["STRATA_FABRIC"] = args.fabric
-        enable_measured("glm53")
-        Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
-        import ttnn
-        from . import bh_tp4_ops as tp4
-        direct_dev = tp4.open_mesh(chips=4, trace_region_size=(96 * 1024 * 1024 if args.trace else 0), fabric=args.fabric)
-        direct_stage = Glm53StageHost(
-            store_info, direct_dev, sp["layers"],
-            chips=4, has_embed=True, has_head=True, max_seq=args.max_seq, use_trace=args.trace,
-            expert_sharding=args.expert_sharding,
-        )
-        stage_dram["stage_0"] = dram_usage_summary(direct_dev)
-        load_s = time.perf_counter() - t_load0
-        layout = "TP4+EP4" if args.expert_sharding == "ep" else "TP4_I"
-        print(f"[GLM53 4-CHIP {layout} READY in {load_s:.1f}s] dram={stage_dram['stage_0']}", flush=True)
-
-        def _reset():
-            direct_stage.reset_states()
-
-        def _prefill(toks, dset=None, rlog=False):
-            tok_id, dmps = direct_stage.prefill_stage(toks, None, dump_layers=dset, return_logits=rlog)
-            return int(tok_id), dmps
-
-        def _step(tok_id, pos, dset=None, rlog=False):
-            res, dmps = direct_stage.step(tok_id, pos, None, dump_layers=dset, ret_logits=rlog)
-            return int(res), dmps
-    else:
-        ctx = mp.get_context("spawn")
-        in_qs = [ctx.Queue() for _ in specs]
-        out_qs = [ctx.Queue() for _ in specs]
-        cmd_q = ctx.Queue()
-        for sid, sp in enumerate(specs):
-            Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
-            p = ctx.Process(target=_stage_worker, args=(sid, sp, str(store), args.max_seq, args.trace, in_qs[sid], out_qs[sid], cmd_q))
-            p.start(); procs.append(p)
-
-        for _ in specs:
-            tag, sid, dinfo = cmd_q.get(timeout=400)
-            if tag != "READY":
-                raise RuntimeError(f"Stage {sid} failed: {dinfo}")
-            stage_dram[f"stage_{sid}"] = dinfo
-            print(f"  [GLM53 STAGE {sid} READY] dram={dinfo}", flush=True)
-        load_s = time.perf_counter() - t_load0
-        print(f"[GLM53 ALL 4 CHIPS READY in {load_s:.1f}s]", flush=True)
-
-        def _reset():
-            for sid in range(len(in_qs)):
-                in_qs[sid].put(("RESET",)); out_qs[sid].get(timeout=60)
-
-        def _prefill(toks, dset=None, rlog=False):
-            pl, dmps = None, {}
-            for sid in range(len(in_qs)):
-                in_qs[sid].put(("PREFILL", toks, pl, dset, rlog))
-                _, pl, d = out_qs[sid].get(timeout=300)
-                dmps.update(d)
-            return int(pl), dmps
-
-        def _step(tok_id, pos, dset=None, rlog=False):
-            pl, dmps = None, {}
-            for sid in range(len(in_qs)):
-                in_qs[sid].put(("STEP", tok_id, pos, pl, dset, rlog))
-                _, pl, d = out_qs[sid].get(timeout=180)
-                dmps.update(d)
-            return int(pl), dmps
-
-    use_batched_pf = (os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1")
-
     try:
+        if args.mode == "tp4ep4":
+            sp = specs[0]
+            os.environ["TT_VISIBLE_DEVICES"] = sp["visible"]
+            os.environ["TT_MESH_GRAPH_DESC_PATH"] = sp["mgd"]
+            os.environ["TT_METAL_CACHE"] = sp["cache"]
+            os.environ["TENSIX_DECODE_PROGRAM"] = "fast"
+            os.environ["STRATA_FABRIC"] = args.fabric
+            enable_measured("glm53")
+            Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
+            from . import bh_tp4_ops as tp4
+            direct_dev = tp4.open_mesh(chips=4, trace_region_size=(96 * 1024 * 1024 if args.trace else 0), fabric=args.fabric)
+            direct_stage = Glm53StageHost(
+                store_info, direct_dev, sp["layers"],
+                chips=4, has_embed=True, has_head=True, max_seq=args.max_seq, use_trace=args.trace,
+                expert_sharding=args.expert_sharding,
+            )
+            stage_dram["stage_0"] = dram_usage_summary(direct_dev)
+            load_s = time.perf_counter() - t_load0
+            layout = "TP4+EP4" if args.expert_sharding == "ep" else "TP4_I"
+            print(f"[GLM53 4-CHIP {layout} READY in {load_s:.1f}s] dram={stage_dram['stage_0']}", flush=True)
+
+            def _reset():
+                direct_stage.reset_states()
+
+            def _prefill(toks, dset=None, rlog=False):
+                tok_id, dmps = direct_stage.prefill_stage(toks, None, dump_layers=dset, return_logits=rlog)
+                return int(tok_id), dmps
+
+            def _step(tok_id, pos, dset=None, rlog=False):
+                res, dmps = direct_stage.step(tok_id, pos, None, dump_layers=dset, ret_logits=rlog)
+                return int(res), dmps
+        else:
+            ctx = mp.get_context("spawn")
+            in_qs = [ctx.Queue() for _ in specs]
+            out_qs = [ctx.Queue() for _ in specs]
+            cmd_q = ctx.Queue()
+            for sid, sp in enumerate(specs):
+                Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
+                p = ctx.Process(target=_stage_worker, args=(sid, sp, str(store), args.max_seq, args.trace, in_qs[sid], out_qs[sid], cmd_q))
+                p.start(); procs.append(p)
+
+            for _ in specs:
+                tag, sid, dinfo = cmd_q.get(timeout=400)
+                if tag != "READY":
+                    raise RuntimeError(f"Stage {sid} failed: {dinfo}")
+                stage_dram[f"stage_{sid}"] = dinfo
+                print(f"  [GLM53 STAGE {sid} READY] dram={dinfo}", flush=True)
+            load_s = time.perf_counter() - t_load0
+            print(f"[GLM53 ALL 4 CHIPS READY in {load_s:.1f}s]", flush=True)
+
+            def _reset():
+                for sid in range(len(in_qs)):
+                    in_qs[sid].put(("RESET",)); out_qs[sid].get(timeout=60)
+
+            def _prefill(toks, dset=None, rlog=False):
+                pl, dmps = None, {}
+                for sid in range(len(in_qs)):
+                    in_qs[sid].put(("PREFILL", toks, pl, dset, rlog))
+                    _, pl, d = out_qs[sid].get(timeout=300)
+                    dmps.update(d)
+                return int(pl), dmps
+
+            def _step(tok_id, pos, dset=None, rlog=False):
+                pl, dmps = None, {}
+                for sid in range(len(in_qs)):
+                    in_qs[sid].put(("STEP", tok_id, pos, pl, dset, rlog))
+                    _, pl, d = out_qs[sid].get(timeout=180)
+                    dmps.update(d)
+                return int(pl), dmps
+
+        use_batched_pf = (os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1")
         if args.bench_prefill_only:
             print("\n=== RUNNING GLM-5.3-FLASH PREFILL (pp32 + pp512) BENCHMARK SUITE ===", flush=True)
             fox_ids = tok.encode(" ".join(["The quick brown fox jumps over the lazy dog."] * 100), add_special_tokens=False).ids
@@ -1057,11 +1051,8 @@ def main():
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,
         }, indent=2))
     finally:
-        if direct_stage is not None:
-            direct_stage.release_trace()
         if direct_dev is not None:
-            import ttnn
-            ttnn.close_mesh_device(direct_dev)
+            tp4.close_stage(direct_dev, 4, direct_stage)
         for q in in_qs:
             try: q.put(None)
             except Exception: pass

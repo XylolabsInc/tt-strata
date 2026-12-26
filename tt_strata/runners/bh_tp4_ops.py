@@ -366,6 +366,23 @@ def open_mesh(chips: int = 4, *, trace_region_size: int = 64 << 20, l1_small_siz
     )
 
 
+def close_stage(dev, chips: int, stage):
+    import ttnn
+
+    error = sys.exception()
+    try:
+        try:
+            if stage is not None:
+                stage.release_trace()
+        finally:
+            close = ttnn.close_mesh_device if chips > 1 else ttnn.close_device
+            close(dev)
+    except Exception as exc:
+        if error is None:
+            raise
+        error.add_note(f"Stage cleanup failed: {exc!r}")
+
+
 def rep_kw(dev, chips: int) -> dict:
     import ttnn
     return {"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if chips > 1 else {}

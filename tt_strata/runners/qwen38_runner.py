@@ -1794,14 +1794,14 @@ def _stage_worker(stage_id: int, spec: dict, store_dir: str, max_seq: int, use_t
     except Exception:
         pass
 
-    import ttnn
     from . import bh_tp4_ops as tp4
 
     chips = len(spec["visible"].split(","))
     trace_bytes = 96 * 1024 * 1024 if use_trace else 0
-    dev = tp4.open_mesh(chips=chips, trace_region_size=trace_bytes)
-    stage = None
+    dev = stage = None
+    ready = False
     try:
+        dev = tp4.open_mesh(chips=chips, trace_region_size=trace_bytes)
         store = Qwen38Store(store_dir, fmt="bfp8", head_fmt="bfp8")
         stage = Qwen38StageHost(
             store, dev, spec["layers"],
@@ -1810,6 +1810,7 @@ def _stage_worker(stage_id: int, spec: dict, store_dir: str, max_seq: int, use_t
             fast_kernels=fast_kernels,
         )
         cmd_q.put(("READY", stage_id, dram_usage_summary(dev)))
+        ready = True
 
         while True:
             msg = in_q.get()
@@ -1824,13 +1825,13 @@ def _stage_worker(stage_id: int, spec: dict, store_dir: str, max_seq: int, use_t
                 _, tok, pos, payload = msg
                 res = stage.decode_stage(tok, pos, payload)
                 out_q.put(("DECODE_RES", res))
+    except Exception as exc:
+        if not ready:
+            cmd_q.put(("ERR", stage_id, repr(exc)))
+        raise
     finally:
-        if stage is not None:
-            stage.release_trace()
-        if chips > 1:
-            ttnn.close_mesh_device(dev)
-        else:
-            ttnn.close_device(dev)
+        if dev is not None:
+            tp4.close_stage(dev, chips, stage)
 
 
 def build_stage_specs(
@@ -1919,63 +1920,63 @@ def run_4chip(args):
     direct_stage = None
     direct_dev = None
 
-    if args.mode == "tp4ep4":
-        sp = specs[0]
-        os.environ["TT_VISIBLE_DEVICES"] = sp["visible"]
-        os.environ["TT_MESH_GRAPH_DESC_PATH"] = sp["mgd"]
-        os.environ["TT_METAL_CACHE"] = sp["cache"]
-        os.environ["STRATA_FABRIC"] = args.fabric
-        if args.fast_kernels:
-            os.environ.setdefault("TENSIX_DECODE_PROGRAM", "fast")
-            enable_measured("qwen38")
-        Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
-        from . import bh_tp4_ops as tp4
-        direct_dev = tp4.open_mesh(chips=4, trace_region_size=(96 * 1024 * 1024 if args.trace else 0), fabric=args.fabric)
-        direct_stage = Qwen38StageHost(
-            Qwen38Store(str(store), fmt="bfp8", head_fmt="bfp8"),
-            direct_dev, sp["layers"],
-            chips=4, has_embed=True, has_head=True, is_int4_ple=True,
-            max_seq=args.max_seq, use_trace=args.trace, fast_kernels=args.fast_kernels,
-        )
-        stage_dram["stage_0"] = dram_usage_summary(direct_dev)
-        load_s = time.perf_counter() - t_load0
-        print(f"[QWEN38 4-CHIP TP4+EP4 READY in {load_s:.1f}s] dram={stage_dram['stage_0']} | power_w={read_board_power_w()}", flush=True)
-
-        def _pf(tokens, dump_layers=None, ret_logits=False):
-            tok_id, dumps = direct_stage.prefill_stage(tokens, None, dump_layers=dump_layers, return_logits=ret_logits)
-            return int(tok_id), dumps
-
-        def _dec(tok_id, pos):
-            return int(direct_stage.decode_stage(tok_id, pos, None))
-    else:
-        ctx = mp.get_context("spawn")
-        in_qs = [ctx.Queue() for _ in specs]
-        out_qs = [ctx.Queue() for _ in specs]
-        cmd_q = ctx.Queue()
-
-        for sid, sp in enumerate(specs):
-            Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
-            p = ctx.Process(target=_stage_worker, args=(sid, sp, str(store), args.max_seq, args.trace, args.fast_kernels, in_qs[sid], out_qs[sid], cmd_q))
-            p.start()
-            procs.append(p)
-
-        ready = 0
-        while ready < len(specs):
-            tag, sid, dinfo = cmd_q.get(timeout=600)
-            assert tag == "READY"
-            stage_dram[f"stage_{sid}"] = dinfo
-            ready += 1
-            print(f"  Stage {sid} READY ({ready}/{len(specs)}) | dram={dinfo} | power_w={read_board_power_w()}", flush=True)
-        load_s = time.perf_counter() - t_load0
-        print(f"[ALL 4 CHIPS READY in {load_s:.1f}s]", flush=True)
-
-        def _pf(tokens, dump_layers=None, ret_logits=False):
-            return _run_prefill(in_qs, out_qs, tokens, dump_layers=dump_layers, ret_logits=ret_logits)
-
-        def _dec(tok_id, pos):
-            return _run_decode_step(in_qs, out_qs, tok_id, pos)
-
     try:
+        if args.mode == "tp4ep4":
+            sp = specs[0]
+            os.environ["TT_VISIBLE_DEVICES"] = sp["visible"]
+            os.environ["TT_MESH_GRAPH_DESC_PATH"] = sp["mgd"]
+            os.environ["TT_METAL_CACHE"] = sp["cache"]
+            os.environ["STRATA_FABRIC"] = args.fabric
+            if args.fast_kernels:
+                os.environ.setdefault("TENSIX_DECODE_PROGRAM", "fast")
+                enable_measured("qwen38")
+            Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
+            from . import bh_tp4_ops as tp4
+            direct_dev = tp4.open_mesh(chips=4, trace_region_size=(96 * 1024 * 1024 if args.trace else 0), fabric=args.fabric)
+            direct_stage = Qwen38StageHost(
+                Qwen38Store(str(store), fmt="bfp8", head_fmt="bfp8"),
+                direct_dev, sp["layers"],
+                chips=4, has_embed=True, has_head=True, is_int4_ple=True,
+                max_seq=args.max_seq, use_trace=args.trace, fast_kernels=args.fast_kernels,
+            )
+            stage_dram["stage_0"] = dram_usage_summary(direct_dev)
+            load_s = time.perf_counter() - t_load0
+            print(f"[QWEN38 4-CHIP TP4+EP4 READY in {load_s:.1f}s] dram={stage_dram['stage_0']} | power_w={read_board_power_w()}", flush=True)
+
+            def _pf(tokens, dump_layers=None, ret_logits=False):
+                tok_id, dumps = direct_stage.prefill_stage(tokens, None, dump_layers=dump_layers, return_logits=ret_logits)
+                return int(tok_id), dumps
+
+            def _dec(tok_id, pos):
+                return int(direct_stage.decode_stage(tok_id, pos, None))
+        else:
+            ctx = mp.get_context("spawn")
+            in_qs = [ctx.Queue() for _ in specs]
+            out_qs = [ctx.Queue() for _ in specs]
+            cmd_q = ctx.Queue()
+
+            for sid, sp in enumerate(specs):
+                Path(sp["cache"]).mkdir(parents=True, exist_ok=True)
+                p = ctx.Process(target=_stage_worker, args=(sid, sp, str(store), args.max_seq, args.trace, args.fast_kernels, in_qs[sid], out_qs[sid], cmd_q))
+                p.start()
+                procs.append(p)
+
+            ready = 0
+            while ready < len(specs):
+                tag, sid, dinfo = cmd_q.get(timeout=600)
+                if tag != "READY":
+                    raise RuntimeError(f"Stage {sid} failed: {dinfo}")
+                stage_dram[f"stage_{sid}"] = dinfo
+                ready += 1
+                print(f"  Stage {sid} READY ({ready}/{len(specs)}) | dram={dinfo} | power_w={read_board_power_w()}", flush=True)
+            load_s = time.perf_counter() - t_load0
+            print(f"[ALL 4 CHIPS READY in {load_s:.1f}s]", flush=True)
+
+            def _pf(tokens, dump_layers=None, ret_logits=False):
+                return _run_prefill(in_qs, out_qs, tokens, dump_layers=dump_layers, ret_logits=ret_logits)
+
+            def _dec(tok_id, pos):
+                return _run_decode_step(in_qs, out_qs, tok_id, pos)
         dump_set = {0, 1, args.split - 1, args.split, 31, 47} if args.dump_checkpoints else None
         t_p0 = time.perf_counter()
         next_tok, dumps = _pf(prompt_ids, dump_layers=dump_set, ret_logits=bool(args.dump_checkpoints))
@@ -2131,13 +2132,13 @@ def run_4chip(args):
             Path(args.out_json).write_text(json.dumps(res, indent=2))
             print(f"Wrote {args.out_json}", flush=True)
     finally:
-        if direct_stage is not None:
-            direct_stage.release_trace()
         if direct_dev is not None:
-            import ttnn
-            ttnn.close_mesh_device(direct_dev)
+            tp4.close_stage(direct_dev, 4, direct_stage)
         for q in in_qs:
-            q.put(None)
+            try:
+                q.put(None)
+            except Exception:
+                pass
         for p in procs:
             p.join(timeout=30)
 
