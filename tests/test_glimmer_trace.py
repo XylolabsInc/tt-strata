@@ -156,7 +156,7 @@ def test_capture_failure_falls_back_once(glimmer, capsys, failure):
     assert capsys.readouterr().out.splitlines() == ["[glimmer_strata] TRACE FALLBACK -> EAGER: failed trace"]
 
 
-@pytest.mark.parametrize("mode", ["trace", "eager", "failed_end"])
+@pytest.mark.parametrize("mode", ["trace", "eager", "failed_end", "no_room"])
 def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, monkeypatch, capsys, mode):
     host, events = glimmer
     use_trace = mode != "eager"
@@ -173,11 +173,13 @@ def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, mon
 
         events.end.side_effect = fail_end
 
+    if mode == "no_room":
+        hosts.insert(0, RuntimeError("Out of Memory: Not enough space to allocate 1 B DRAM buffer"))
     options = ["--no-trace"] if not use_trace else []
     monkeypatch.setattr(sys, "argv", ["glimmer_runner", "--store", "dummy", "--mode", "serve", *options])
     monkeypatch.setattr(runner, "GlimmerStore", Mock())
     monkeypatch.setattr(runner, "GlimmerStrataHost", Mock(side_effect=hosts))
-    monkeypatch.setattr(tp4, "open_mesh", Mock(side_effect=[h.dev for h in hosts]))
+    monkeypatch.setattr(tp4, "open_mesh", Mock(side_effect=[getattr(h, "dev", host.dev) for h in hosts]))
     tokenizer = SimpleNamespace(eos_token_id=None)
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=Mock()))
     sys.modules["transformers"].AutoTokenizer.from_pretrained.return_value = tokenizer
@@ -199,7 +201,7 @@ def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, mon
         signal.signal(signal.SIGTERM, old_handler)
     assert stopped.value.code == 0
     opens = [call(chips=4, trace_region_size=runner.TRACE_REGION_SIZE if use_trace else 0)]
-    if mode == "failed_end":
+    if mode in ("failed_end", "no_room"):
         opens.append(call(chips=4, trace_region_size=0))
     assert tp4.open_mesh.call_args_list == opens
     assert runner.GlimmerStrataHost.call_args.kwargs["use_trace"] == use_trace
@@ -213,4 +215,4 @@ def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, mon
         assert capsys.readouterr().out.count("TRACE FALLBACK -> EAGER") == 1
     else:
         assert "begin" not in calls and "release" not in calls
-    assert events.close.call_args_list == [call(h.dev) for h in hosts]
+    assert events.close.call_args_list == [call(getattr(h, "dev", host.dev)) for h in hosts]

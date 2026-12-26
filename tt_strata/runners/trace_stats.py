@@ -14,3 +14,8 @@ def trace_stats(stage, requested: bool) -> dict:
         "trace_replays": replays,
         "trace_fallback": stage._trace_failed,
     }
+
+
+def out_of_dram(exc: BaseException) -> bool:
+    """TT-Metal's message for an allocation that found no room in the chips' DRAM."""
+    return isinstance(exc, RuntimeError) and "Out of Memory:" in str(exc) and " DRAM " in str(exc)

@@ -243,6 +243,34 @@ def test_failed_capture_falls_back(tt, capsys, failure):
     assert capsys.readouterr().out.count("TRACE FALLBACK -> EAGER:") == 1
 
 
+@pytest.mark.parametrize("message, reloads", [
+    ("TT_FATAL\nOut of Memory: Not enough space to allocate 1 B DRAM buffer", True), ("Out of Memory: L1 buffer", False), ("broken file", False),
+])
+def test_a_model_that_does_not_fit_beside_the_trace_region_loads_without_it(tt, capsys, message, reloads):
+    opened, closed = [], []
+    tt.close_device = closed.append
+
+    def open_device(region):
+        opened.append(region)
+        return SimpleNamespace(enable_program_cache=lambda: None, region=region)
+
+    def load(dev, record):
+        if dev.region:
+            raise RuntimeError(message)
+        return Host(tt, 128, {}, trace=record)
+
+    start = cd.warmed_model(load, open_device, chips=1, trace_region=1024, requested=True, warm=False)
+    if not reloads:
+        with pytest.raises(RuntimeError, match="L1|broken"):
+            start.__enter__()
+        assert opened == [1024] and len(closed) == 1
+        return
+    with start as host:
+        assert opened == [1024, 0] and [d.region for d in closed] == [1024]
+        assert host._decode_trace.stats(0)["trace_fallback"]
+    assert len(closed) == 2 and "TRACE FALLBACK -> EAGER" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("requested", [False, True])
 def test_sigterm_releases_traces_then_closes_device(tt, monkeypatch, requested):
     import threading

@@ -30,7 +30,7 @@ from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
 from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
-from .trace_stats import trace_stats
+from .trace_stats import out_of_dram, trace_stats
 
 _paths.ensure_kernels_on_path()
 
@@ -1012,20 +1012,26 @@ def _run(args, store, tok, eos, *, trace: bool) -> None:
     try:
         if trace:
             dev.enable_program_cache()
-        host = GlimmerStrataHost(
-            store,
-            dev,
-            chips=args.chips,
-            max_seq=args.max_seq,
-            attn_fmt=args.attn_fmt,
-            lm_head_fmt=args.lm_head_fmt,
-            prefill_mode=args.prefill_mode,
-            max_layers=args.max_layers,
-            use_trace=not args.no_trace,
-        )
-        host._trace_failed = host.use_trace and not trace
-        if args.mode == "serve" or host.use_trace:
-            server_warmup.warm_up(host.warm_up_steps())
+        try:
+            host = GlimmerStrataHost(
+                store,
+                dev,
+                chips=args.chips,
+                max_seq=args.max_seq,
+                attn_fmt=args.attn_fmt,
+                lm_head_fmt=args.lm_head_fmt,
+                prefill_mode=args.prefill_mode,
+                max_layers=args.max_layers,
+                use_trace=not args.no_trace,
+            )
+            host._trace_failed = host.use_trace and not trace
+            if args.mode == "serve" or host.use_trace:
+                server_warmup.warm_up(host.warm_up_steps())
+        except RuntimeError as exc:
+            if not trace or not out_of_dram(exc):
+                raise
+            print(f"[glimmer_strata] TRACE FALLBACK -> EAGER: {str(exc).splitlines()[0]}", flush=True)
+            raise _DecodeTraceError from exc
         if args.mode == "serve":
             run_server(host, tok, eos, args.model_name, args.host, args.port)
         elif args.mode == "generate":

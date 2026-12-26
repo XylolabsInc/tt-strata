@@ -10,7 +10,7 @@ import torch
 
 from . import server_warmup
 from .prompt_pieces import PROMPT_LENGTHS, TILE, groups_capacity, groups_mask, pages_from, window_mask, window_span
-from .trace_stats import trace_stats
+from .trace_stats import out_of_dram, trace_stats
 
 
 def window_pages(max_seq, window, trace):
@@ -240,9 +240,9 @@ class DecodeTraceError(RuntimeError):
     pass
 
 
-def _log_fallback(host, exc):
+def _log_fallback(name, exc):
     message = str(exc).split("\n", 1)[0] or type(exc).__name__
-    print(f"[{host.TRACE_NAME}] TRACE FALLBACK -> EAGER: {message}", flush=True)
+    print(f"[{name}] TRACE FALLBACK -> EAGER: {message}", flush=True)
 
 
 class CompressedDecode:
@@ -299,7 +299,7 @@ class CompressedDecode:
                 self._record(self.key(pos))
             except Exception as exc:
                 self._trace_failed = True
-                _log_fallback(self.host, exc)
+                _log_fallback(self.host.TRACE_NAME, exc)
                 import ttnn
 
                 if ttnn.is_trace_capture_active(self.host.dev):
@@ -393,7 +393,7 @@ class CompressedDecode:
             if not record:
                 raise
             self._trace_failed = True
-            _log_fallback(host, exc)
+            _log_fallback(host.TRACE_NAME, exc)
             if ttnn.is_trace_capture_active(dev):
                 raise DecodeTraceError from exc
             try:
@@ -426,19 +426,19 @@ def warmed_model(load, open_device, *, chips, trace_region, requested, warm):
         try:
             if record:
                 dev.enable_program_cache()
-            host = load(dev, record)
-            host.use_trace = requested
-            host._decode_trace._trace_failed = requested and not record
             try:
+                host = load(dev, record)
+                host.use_trace = requested
+                host._decode_trace._trace_failed = requested and not record
                 if warm or record:
                     server_warmup.warm_up(host.warm_up_steps())
             except DecodeTraceError:
                 host = None
                 continue
             except RuntimeError as exc:
-                if not record or "Out of Memory:" not in str(exc) or " DRAM " not in str(exc):
+                if not record or not out_of_dram(exc):
                     raise
-                _log_fallback(host, exc)
+                _log_fallback("trace", exc)  # The model needs the memory reserved for the trace.
                 continue
             yield host
             return
