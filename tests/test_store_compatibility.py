@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from weakref import ref
 
 import numpy as np
 import pytest
@@ -143,3 +144,29 @@ def test_in_memory_and_file_packing_put_the_same_bytes_in_each_bank(tmp_path):
         file_packed = sm.pack_layer_from_mixed_store(dev, prefix, H=h, I=i, E=4, chips=1)
     for part in ("gu", "gu_meta", "dn", "dn_meta"):
         assert torch.equal(host_packed[part], file_packed[part]), part
+
+
+@pytest.mark.parametrize("kind", ("bfp4", "mixed"))
+@pytest.mark.parametrize("chips", (1, 4))
+def test_host_packing_releases_gu_source_before_staging_down(tmp_path, monkeypatch, kind, chips):
+    prefix = tmp_path / "layer.mckp"
+    if kind == "mixed":
+        _mixed_codes(prefix)
+    else:
+        prefix.write_bytes(bytes(4 * 3 * 8 * 8 * 576))
+    sources = []
+
+    with upstream_loader() as (sm, dev, _):
+        bank_pages = sm._bank_pages
+
+        def repage(source, *args):
+            if sources:
+                assert sources[0]() is None
+            sources.append(ref(source))
+            staged, config = bank_pages(source, *args)
+            return staged.clone(), config
+
+        monkeypatch.setattr(sm, "_bank_pages", repage)
+        load = sm.pack_layer_from_bfp4_store if kind == "bfp4" else sm.pack_layer_from_mixed_store
+        load(dev, prefix, H=256, I=256, E=4, chips=chips)
+    assert len(sources) == 2

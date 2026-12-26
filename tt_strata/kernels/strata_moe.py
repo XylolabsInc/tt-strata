@@ -1538,7 +1538,9 @@ def pack_layer_from_bfp4_store(
                 extra_bfp4_experts, H=H, I=I, E=E, chips=1, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
             )
         gu_t, gu_mc = _bank_pages(gu_h, gu_r, gu_wrow, banks)
+        del gu_h
         dn_t, dn_mc = _bank_pages(dn_h, dn_r, dn_wrow, banks)
+        del dn_h
         gu_dev = ttnn.from_torch(gu_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc)
         gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         dn_dev = ttnn.from_torch(dn_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc)
@@ -1564,13 +1566,16 @@ def pack_layer_from_bfp4_store(
         gum_stack = np.stack([x[1] for x in ranks], axis=0)
         dn_stack = np.stack([_pad_w(x[2], dn_wrow) for x in ranks], axis=0)
         dnm_stack = np.stack([x[3] for x in ranks], axis=0)
+        del ranks
         if extra_bfp4_experts:
             gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
                 gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, gu_wrow, dn_r, dn_wrow,
                 extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
             )
         gu_t, gu_mc = _bank_pages(gu_stack, gu_r, gu_wrow, banks)
+        del gu_stack
         dn_t, dn_mc = _bank_pages(dn_stack, dn_r, dn_wrow, banks)
+        del dn_stack
         smap = ttnn.ShardTensorToMesh(device, dim=0)
         rmap = ttnn.ReplicateTensorToMesh(device)
         gu_dev = ttnn.from_torch(gu_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc, mesh_mapper=smap)
@@ -2117,7 +2122,9 @@ def pack_layer_from_mixed_store(
                 extra_bfp4_experts, H=H, I=I, E=E, chips=1, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
             )
         gu_t, gu_mc = _bank_pages(gu_h, gu_r, gu_wrow, banks)
+        del gu_h
         dn_t, dn_mc = _bank_pages(dn_h, dn_r, dn_wrow, banks)
+        del dn_h
         gu_dev = ttnn.from_torch(gu_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc)
         gu_meta_dev = ttnn.from_torch(torch.from_numpy(gum_h), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         dn_dev = ttnn.from_torch(dn_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dn_mc)
@@ -2146,13 +2153,16 @@ def pack_layer_from_mixed_store(
         gum_stack = np.stack([x[1] for x in ranks], axis=0)
         dn_stack = np.stack([_pad_w(x[2], dn_wrow) for x in ranks], axis=0)
         dnm_stack = np.stack([x[3] for x in ranks], axis=0)
+        del ranks
         if extra_bfp4_experts:
             gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
                 gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, gu_wrow, dn_r, dn_wrow,
                 extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
             )
         gu_t, gu_mc = _bank_pages(gu_stack, gu_r, gu_wrow, banks)
+        del gu_stack
         dn_t, dn_mc = _bank_pages(dn_stack, dn_r, dn_wrow, banks)
+        del dn_stack
         smap = ttnn.ShardTensorToMesh(device, dim=0)
         rmap = ttnn.ReplicateTensorToMesh(device)
         gu_dev = ttnn.from_torch(gu_t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=gu_mc, mesh_mapper=smap)
