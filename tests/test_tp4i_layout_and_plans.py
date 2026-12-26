@@ -404,6 +404,21 @@ def test_small_page_sharded_layout_preserves_every_bank_byte(w0: int):
     assert np.array_equal(re_2d, re[0])
 
 
+def test_small_page_repack_uses_at_most_one_bank_of_scratch():
+    import tracemalloc
+
+    chips, banks, rows, width = 4, 8, 16, 33088
+    source = np.zeros((chips, rows, banks * width), dtype=np.uint8)
+    tracemalloc.start()
+    try:
+        pages, _, _ = small_page_sharded_layout(source, rows, width, banks)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak <= pages.nbytes + rows * width + 16384
+
+
 @pytest.mark.parametrize("I_full", [2048, 3072])
 def test_ep4_slices_to_tp4i_zero_requant_transcode_is_byte_exact(tmp_path: Path, monkeypatch, capsys, I_full: int):
     H, E, chips, banks, dn_cpb = 512, 16, 4, 8, 2

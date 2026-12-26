@@ -582,16 +582,18 @@ def small_page_sharded_layout(
     w2 = min(16384, (max_page_bytes // 64) * 64)
     bank_bytes = r0 * w0
     r2 = (bank_bytes + w2 - 1) // w2
-    linear = np.ascontiguousarray(
-        arr_np.reshape(chips, r0, banks, w0)
-        .transpose(0, 2, 1, 3)
-        .reshape(chips, banks, bank_bytes)
-    )
-    padded = np.zeros((chips, banks, r2 * w2), dtype=np.uint8)
-    padded[:, :, :bank_bytes] = linear
-    re = np.ascontiguousarray(
-        padded.reshape(chips, banks, r2, w2).transpose(0, 2, 1, 3).reshape(chips, r2, banks * w2)
-    )
+    source = arr_np.reshape(chips, r0, banks, w0)
+    pages = np.empty((chips, r2, banks, w2), dtype=np.uint8)
+    full, tail = divmod(bank_bytes, w2)
+    for chip in range(chips):
+        for bank in range(banks):
+            linear = source[chip, :, bank, :].ravel()
+            pages[chip, :full, bank] = linear[:full * w2].reshape(full, w2)
+            if tail:
+                pages[chip, full, bank, :tail] = linear[full * w2:]
+                pages[chip, full, bank, tail:] = 0
+            del linear
+    re = pages.reshape(chips, r2, banks * w2)
     return (re[0] if squeeze else re), r2, w2
 
 
