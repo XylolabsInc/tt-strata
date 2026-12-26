@@ -149,7 +149,8 @@ def test_host_reads_the_layout_from_the_environment(monkeypatch):
 
 
 @pytest.mark.parametrize("sharding, fused, fast_router", [
-    ("ep", "0", "1"), ("ep", "1", "1"), ("tp4_i", "0", "1"), ("tp4_i", "1", "0"), ("tp4_i", "1", "1"),
+    ("ep", "0", "1"), ("ep", "1", "1"), ("tp4_i", "0", "0"),
+    ("tp4_i", "0", "1"), ("tp4_i", "1", "0"), ("tp4_i", "1", "1"),
 ])
 def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_router):
     calls = []
@@ -167,12 +168,13 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     monkeypatch.setitem(sys.modules, "ttnn", tt)
     monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=SimpleNamespace(rows=lambda x, _: x)))
     sm = SimpleNamespace(
-        pack_layer_from_mixed_store=Mock(return_value={"ep": True}),
+        pack_layer_from_mixed_store=Mock(side_effect=lambda *a, **kw:
+                                       {"E": 288 + int(bool(kw["extra_bfp4_experts"])), "E_loc": 72}),
         moe_layer_ep=lambda *a, **kw: calls.append(("decode", a[4], kw["gu_exp_cpb"], kw["reduce"])) or "routed",
         ccl_mem_cfg=lambda: "ccl", reduce_sum_mesh=lambda a, n: calls.append(("reduce", n)) or a,
     )
     smp = SimpleNamespace(
-        moe_prefill_mckp_ep=lambda *a, **kw: calls.append(("prefill", a[1].get("E"), kw["T"], kw["k"], kw["gu_exp_cpb"], kw["reduce"])) or "routed",
+        moe_prefill_mckp_ep=lambda *a, **kw: calls.append(("prefill", a[1]["E"], a[1]["E_loc"], kw["T"], kw["k"], kw["gu_exp_cpb"], kw["reduce"])) or "routed",
     )
     monkeypatch.setattr(kernels, "strata_moe", sm, raising=False)
     monkeypatch.setattr(kernels, "strata_moe_prefill", smp, raising=False)
@@ -180,7 +182,11 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
 
     append = Mock(return_value="width_sharded_merged")
     monkeypatch.setattr(strata_moe_tp4i, "append_shared_bfp4_expert", append)
-    upload = Mock(return_value={"E": 289})
+    def packed_sizes(dev, data, **kwargs):
+        experts = 289 if data == "width_sharded_merged" else 288
+        return {"E": experts, "E_loc": experts}
+
+    upload = Mock(side_effect=packed_sizes)
     monkeypatch.setattr(strata_moe_tp4i, "upload_packed_layer", upload)
     router = Mock(return_value=SimpleNamespace(
         route_row=lambda x, *, include_extra=True: calls.append(
@@ -227,7 +233,7 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     assert calls == decode
     calls.clear()
     layer.prefill(x, 13)
-    assert calls == [("route_batch", 13 if ep else 32), ("prefill", 288 if not ep and merged else layer.P.get("E"), 13, 8, 3 if ep else 8, False),
+    assert calls == [("route_batch", 13 if ep else 32), ("prefill", 288 + int(ep and merged), 72 if ep else 288, 13, 8, 3 if ep else 8, False),
                      ("shared", 32), ("add", "routed", "shared"), ("reduce", 4)]
     calls.clear()
     monkeypatch.setenv("STRATA_BATCHED_PREFILL", "0")

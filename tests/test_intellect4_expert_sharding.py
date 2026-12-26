@@ -43,6 +43,8 @@ def test_layout_selection_before_open(monkeypatch, tmp_path, capsys):
 
 @pytest.mark.parametrize("layout", ("ep", "tp4_i"))
 def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layout):
+    monkeypatch.setenv("STRATA_FUSED_SHARED", "1")
+    monkeypatch.setenv("STRATA_FAST_ROUTER", "1")
     calls = []
     sm = SimpleNamespace(
         pack_layer_from_mixed_store=Mock(return_value="ep"),
