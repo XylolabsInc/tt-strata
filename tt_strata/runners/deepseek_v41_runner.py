@@ -627,6 +627,20 @@ class SharedKVState:
     cand_mask_dev: object = None  # [1, 1, t_pad, c_pad] candidate block mask from L20
 
 
+def _index_selection_mask(scores, causal, top_k):
+    import ttnn
+
+    masked = ttnn.add(scores, causal)
+    values, indices = ttnn.topk(masked, k=top_k, dim=3, largest=True, sorted=True)
+    ttnn.deallocate(masked)
+    selected = ttnn.multiply(values, 0.0); ttnn.deallocate(values)
+    hidden = ttnn.subtract(causal, 1e9)
+    sparse = ttnn.scatter(hidden, 3, indices, selected)
+    ttnn.deallocate(hidden); ttnn.deallocate(indices); ttnn.deallocate(selected)
+    out = ttnn.add(sparse, causal); ttnn.deallocate(sparse)
+    return out
+
+
 class BlackholeDeepSeekV41Attention:
     """100% on-NPU TP4 DeepSeek-V4.1 Attention: sliding window 128 + 4 shared compressed KV pools + on-NPU Indexer."""
 
@@ -946,19 +960,8 @@ class BlackholeDeepSeekV41Attention:
         if mask is None:
             cm = groups_mask(start_pos, real_n, t_pad, shared.comp_ratio, shared.n_comp, c_pad)
             cm_dev = _to_dev_rep(self.dev, cm, self.chips)
-        sc_m = ttnn.add(scores, cm_dev); ttnn.deallocate(scores)
-
-        # Top-k threshold on NPU: keep positions with score >= k-th largest score AND reachable (`cm_dev == 0`)!
-        vals, _ = ttnn.topk(sc_m, k=self.idx_topk, dim=3, largest=True, sorted=True)
-        # k-th largest is at index idx_topk - 1
-        vals_rm = ttnn.to_layout(vals, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(vals)
-        thr_rm = ttnn.slice(vals_rm, [0, 0, 0, self.idx_topk - 1], [1, 1, t_pad, self.idx_topk]); ttnn.deallocate(vals_rm)
-        thr = ttnn.to_layout(thr_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(thr_rm)
-        keep_mask = ttnn.ge(sc_m, thr); ttnn.deallocate(sc_m); ttnn.deallocate(thr)  # 1.0 or 0.0
-        # Map 1.0 -> 0.0, 0.0 -> -1e9, and re-apply `cm_dev` so unreachable slots stay <= -1e9 even if < topk reachable!
-        drop = ttnn.subtract(keep_mask, 1.0); ttnn.deallocate(keep_mask)
-        am0 = ttnn.multiply(drop, 1e9); ttnn.deallocate(drop)
-        add_mask = ttnn.add(am0, cm_dev); ttnn.deallocate(am0)
+        add_mask = _index_selection_mask(scores, cm_dev, self.idx_topk)
+        ttnn.deallocate(scores)
         if mask is None:
             ttnn.deallocate(cm_dev)
         return add_mask
@@ -1207,7 +1210,7 @@ class BlackholeDeepSeekV41MoE:
 
         t_pad = int(x_tile.shape[-2])
         real_n = max(real_n, 4)  # one row alone would need kernels of its own
-        ids_rm, w_rm = self._route_npu(x_tile, real_n)
+        ids_rm, w_rm = self._route_npu(x_tile, t_pad)
         yr_loc = smp.moe_prefill_mckp_ep(
             x_tile, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.h128,
             gu_exp_cpb=3, swiglu_limit=self.limit, act_mode="swiglu", reduce=False,
