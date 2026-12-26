@@ -500,7 +500,7 @@ int main(){emit<40>(5);emit<48>(5);emit<64>(5);}
                 for part in ("gu", "gu_meta", "dn", "dn_meta"):
                     actual = image_array(image, part)
                     np.testing.assert_array_equal(
-                        expected[part].numpy(), actual, err_msg=part
+                        undo_upload_pages(expected[part], image, part), actual, err_msg=part
                     )
                     np.testing.assert_array_equal(
                         undo_upload_pages(direct[part], image, part), actual
