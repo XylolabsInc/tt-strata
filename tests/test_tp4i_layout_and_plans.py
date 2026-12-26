@@ -22,10 +22,12 @@ from tt_strata.bench.bench_tp4i_1layer import (
     validate_e_unique,
 )
 from tt_strata.format.tensix_format import (
+    CODEC_BFP4_R,
     CODEC_S2K,
     CODEC_S3K,
     GROUP_G,
     TILE,
+    bfp4_tiles_bytes,
     fwht128,
     pack_scales_compact_bank,
     pack_strata_bank_codes,
@@ -33,6 +35,7 @@ from tt_strata.format.tensix_format import (
 )
 from tt_strata.kernels.strata_moe_tp4i import (
     CODEC_SKIP,
+    append_shared_bfp4_expert,
     bank_blob_lengths,
     build_ep_slice_rank_buffers,
     build_tp4i_rank_buffers,
@@ -105,6 +108,44 @@ def _fake_packed_meta(
             "dn_wrow": 64,
         }
     }
+
+
+def test_tp4i_shared_matches_full_width_bfp4_tiles():
+    H, I, E = 4096, 2048, 2
+    experts = _make_random_strata_experts(E, H, I, [CODEC_S2K, CODEC_S3K], act_mode="swiglu")
+    base = build_tp4i_rank_buffers(*experts, H=H, I_full=I, dn_cpb=13, act_mode="swiglu", workers=1)
+    del base["meta"]["act_mode"], base["meta"]["group_size"]
+    rng = torch.Generator().manual_seed(612)
+    gate = torch.randn((I, H), generator=rng).bfloat16()
+    up = torch.randn((I, H), generator=rng).bfloat16()
+    down = torch.randn((H, I), generator=rng).bfloat16()
+    out = append_shared_bfp4_expert(base, gate, up, down)
+    assert base["meta"]["codecs"] == [CODEC_S2K, CODEC_S3K]
+    assert out["meta"]["codecs"] == out["meta"]["codecs_dn"] == [CODEC_S2K, CODEC_S3K, CODEC_BFP4_R]
+
+    tg, tu, td = [bfp4_tiles_bytes(fwht128(w.float()).T.contiguous()).numpy() for w in (gate, up, down)]
+    for name in ("gu", "dn"):
+        rows, width = (base["meta"][f"{name}_{key}"] for key in ("r", "wrow"))
+        np.testing.assert_array_equal(out[name][:, :rows], base[name])
+        np.testing.assert_array_equal(out[f"{name}_meta"][:, :E * 8], base[f"{name}_meta"])
+        entry = np.zeros((4, 8, 16), dtype=np.uint32)
+        entry[:, :, 0] = CODEC_BFP4_R
+        entry[:, :, 1] = rows * width
+        np.testing.assert_array_equal(out[f"{name}_meta"][:, E * 8:], entry.view(np.uint8))
+        pages, new_rows, new_width = small_page_sharded_layout(out[name], out["meta"][f"{name}_r"], width, 8)
+        banks = pages.reshape(4, new_rows, 8, new_width).transpose(0, 2, 1, 3).reshape(4, 8, -1)
+        for rank in range(4):
+            for bank in range(8):
+                if name == "gu":
+                    p0 = rank * 16 + (bank - E) % 8 * 2
+                    ref = np.stack((tg[:, p0:p0 + 2], tu[:, p0:p0 + 2]), axis=2).ravel()
+                else:
+                    cols = iter(range(bank * 16, (bank + 1) * 16))
+                    chunks = [[next(cols) for _ in range(n)] for n in [2] * 3 + [1] * 10]
+                    ref = np.concatenate([td[rank * 16:(rank + 1) * 16][:, cols].ravel() for cols in chunks])
+                tail = banks[rank, bank, rows * width:]
+                np.testing.assert_array_equal(tail[:ref.size], ref)
+                assert not tail[ref.size:].any()
 
 
 def test_validate_tp4i_shape_supported_models():

@@ -511,7 +511,7 @@ class BlackholeSigmoidGroupRouter:
         ttnn.deallocate(scores); ttnn.deallocate(choice)
         return ids_rm, w_rm
 
-    def route_row(self, x_row):
+    def route_row(self, x_row, *, include_extra: bool = True):
         """Route one [1, 1, 1, H] token completely on Blackhole NPU."""
         import ttnn
         from tensix_runner import ops
@@ -523,7 +523,8 @@ class BlackholeSigmoidGroupRouter:
             ids_l1, w_l1 = sigmoid_group_router_from_logits(
                 logits, self.bias_dense, E=self.E, top_k=self.top_k,
                 n_group=self.n_group, topk_group=self.topk_group, routed_scaling_factor=self.scale,
-                extra_cnt=self.extra_cnt, extra_id0=self.extra_id0,
+                extra_cnt=self.extra_cnt if include_extra else 0,
+                extra_id0=self.extra_id0 if include_extra else 0,
             )
             ttnn.deallocate(logits)
             return ids_l1, w_l1

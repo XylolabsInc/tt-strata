@@ -36,6 +36,7 @@ from tt_strata.format.tensix_format import (
     GROUP_G,
     TILE,
     bfp4_tiles_bytes,
+    fwht128,
     pack_bfp2c_tiles,
     pack_s15_5trit_tiles,
     pack_scales_compact_bank,
@@ -760,6 +761,55 @@ def _append_bank_entry(
         off += hpad
 
     return off, woff, soff, hoff
+
+
+def append_shared_bfp4_expert(packed: dict, w_gate, w_up, w_down) -> dict:
+    """Append one decode-only SwiGLU expert, width-sharded across the existing ranks."""
+    m = packed["meta"]
+    H, I, I_full, E, chips, banks = (m[key] for key in ("H", "I", "I_full", "E", "chips", "banks"))
+    if (m["sharding"], m.get("act_mode", "swiglu")) != ("tp4_i", "swiglu"):
+        raise ValueError("A shared BFP4 expert needs a SwiGLU TP4_I image")
+    if w_gate.shape != (I_full, H) or w_up.shape != (I_full, H) or w_down.shape != (H, I_full):
+        raise ValueError("Shared expert shape differs from the routed expert shape")
+
+    gu = {"codec": CODEC_BFP4_R, "w": torch.cat((fwht128(w_gate.float()), fwht128(w_up.float())))}
+    dn = {"codec": CODEC_BFP4_R, "w": fwht128(w_down.float())}
+    group_size = m.get("group_size", GROUP_G)
+    bank_cols = dn_bank_cols(H, banks)
+    core_slices = dn_core_slices(bank_cols, m["dn_cpb"])
+    gu_ranks, dn_ranks = [], []
+    for r in range(chips):
+        r0, r1 = r * I, (r + 1) * I
+        gu_ranks.append(_encode_gu_slice_banks(
+            gu, E, H=H, I_sub=I, r0=r0, r1=r1, I_full=I_full, banks=banks,
+            gu_ps=m["gu_ps"], act_mode="swiglu", group_size=group_size,
+        ))
+        dn_ranks.append(_encode_dn_slice_banks(
+            dn, r0=r0, r1=r1, bank_cols=bank_cols, core_slices=core_slices, group_size=group_size,
+        ))
+
+    meta = dict(m, E=E + 1, E_loc=E + 1, codecs=[*m["codecs"], CODEC_BFP4_R],
+                codecs_dn=[*m.get("codecs_dn", m["codecs"]), CODEC_BFP4_R])
+    meta.pop("tensors", None)
+    out = {"meta": meta}
+    for name, ranks in (("gu", gu_ranks), ("dn", dn_ranks)):
+        rows, width = m[f"{name}_r"], m[f"{name}_wrow"]
+        extra_rows = -(-max(blob.numel() for rank in ranks for _, blob, _, _ in rank) // width)
+        extra = np.zeros((chips, banks, extra_rows * width), dtype=np.uint8)
+        for r, rank in enumerate(ranks):
+            for b, (_, blob, _, _) in enumerate(rank):
+                extra[r, b, :blob.numel()] = blob.numpy()
+        ext = extra.reshape(chips, banks, extra_rows, width).transpose(0, 2, 1, 3).reshape(
+            chips, extra_rows, banks * width,
+        )
+        out[name] = np.concatenate((packed[name], ext), axis=1)
+        entry = np.zeros((chips, banks, 16), dtype=np.uint32)
+        entry[:, :, 0] = CODEC_BFP4_R
+        entry[:, :, 1] = rows * width
+        name_meta = f"{name}_meta"
+        out[name_meta] = np.concatenate((packed[name_meta], entry.view(np.uint8)), axis=1)
+        meta[f"{name}_r"] = rows + extra_rows
+    return out
 
 
 def _replicate_rank_banks(

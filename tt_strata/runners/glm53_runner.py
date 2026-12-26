@@ -75,7 +75,7 @@ def _tp4i_shape(cfg: dict) -> dict:
 
 def _tp4i_source(prefix: Path, shape: dict) -> str:
     """Choose a compatible expert image from the current pack."""
-    from tt_strata.kernels.strata_moe_tp4i import CODEC_S2K, CODEC_S3K, dn_layout_width
+    from tt_strata.kernels.strata_moe_tp4i import CODEC_S2K, CODEC_S3K
     from tt_strata.packers.prepack_glm53_bh_ep4 import ep4_codec_tables, sidecar_matches_mckp
 
     H, I, E, I_loc, banks = (shape[k] for k in ("H", "I_full", "E", "I_loc", "banks"))
@@ -106,9 +106,7 @@ def _tp4i_source(prefix: Path, shape: dict) -> str:
                 if m["chips"] != 4 or m["banks"] != banks:
                     raise ValueError("expected four chips and eight banks")
                 if kind == "bh_tp4i":
-                    cols = shape["bank_cols"]
-                    if (m["sharding"] != "tp4_i" or m["I_full"] != I or m["gu_ps"] != shape["gu_ps"]
-                            or dn_layout_width(m["dn_cpb"], cols) != dn_layout_width(shape["dn_cpb"], cols)):
+                    if m["sharding"] != "tp4_i" or m["I_full"] != I or m["gu_ps"] != shape["gu_ps"]:
                         raise ValueError("TP4_I sidecar layout differs from the requested layout")
                     if (len(m["codecs"]) != E or m.get("codecs_dn", m["codecs"]) != m["codecs"]
                             or any(c not in codecs for c in m["codecs"])):
@@ -161,7 +159,10 @@ class Glm53Store:
         prefix = self.expert_prefix(layer)
         source = _tp4i_source(prefix, shape)
         if source == "bh_tp4i":
-            return read_tp4i_sidecar(prefix)
+            packed = read_tp4i_sidecar(prefix)
+            # The routed-only S2_K/S3_K image stores whole down banks regardless of the worker split.
+            packed["meta"]["dn_cpb"] = shape["dn_cpb"]
+            return packed
         if source == "bh_ep4":
             from tt_strata.packers.prepack_glm53_bh_ep4 import transcode_ep4_to_tp4i
 
@@ -234,14 +235,12 @@ class Glm53StrataMoELayer:
         w_sh_u = st.get(p + "shared_experts.up_proj.weight")
         w_sh_d = st.get(p + "shared_experts.down_proj.weight")
         self.fuse_shared = (
-            not self.tp4i  # there the shared expert stays its own operation, whatever STRATA_FUSED_SHARED says
-            and os.environ.get("STRATA_FUSED_SHARED", "0") == "1"
+            os.environ.get("STRATA_FUSED_SHARED", "0") == "1"
             and os.environ.get("STRATA_FAST_ROUTER", "0") == "1"
             and int(w_sh_g.shape[0]) == I_exp
             and (self.k + 1) <= 16
         )
         self.k_decode = self.k + 1 if self.fuse_shared else self.k
-        extra_exps = [(w_sh_g, w_sh_u, w_sh_d, layer_id % max(self.chips, 1))] if self.fuse_shared else None
         self.router = BlackholeSigmoidGroupRouter(
             dev, self.chips,
             st.get(p + "gate.weight"),
@@ -262,11 +261,15 @@ class Glm53StrataMoELayer:
             swiglu_limit=self.limit,
         )
         if self.tp4i:
-            from tt_strata.kernels.strata_moe_tp4i import upload_packed_layer
+            from tt_strata.kernels.strata_moe_tp4i import append_shared_bfp4_expert, upload_packed_layer
 
             shape = _tp4i_shape(c)
-            self.P = upload_packed_layer(dev, st.pack_tp4i(layer_id, shape), dn_cpb_override=shape["dn_cpb"])
+            packed = st.pack_tp4i(layer_id, shape)
+            if self.fuse_shared:
+                packed = append_shared_bfp4_expert(packed, w_sh_g, w_sh_u, w_sh_d)
+            self.P = upload_packed_layer(dev, packed, dn_cpb_override=shape["dn_cpb"])
         else:
+            extra_exps = [(w_sh_g, w_sh_u, w_sh_d, layer_id % max(self.chips, 1))] if self.fuse_shared else None
             from tt_strata.packers.prepack_glm53_bh_ep4 import sidecar_matches_mckp
 
             prefix = st.expert_prefix(layer_id)
@@ -280,36 +283,39 @@ class Glm53StrataMoELayer:
                 chips=self.chips, dn_cpb=10,
                 extra_bfp4_experts=extra_exps, **options,
             )
+        # Batched prefill routes only the base experts and keeps the same bucket sizes.
+        self.prefill_P = dict(self.P, E=E_base, E_loc=E_base) if self.tp4i and self.fuse_shared else self.P
 
-    def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None):
+    def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None, prefill: bool = False):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
 
-        ids_l1, w_l1 = self.router.route_row(x_row)
+        ids_l1, w_l1 = self.router.route_row(x_row, include_extra=not prefill)
         _x_own_l1 = (x_row.memory_config().buffer_type != ttnn.BufferType.L1)
         x_l1 = ttnn.to_memory_config(x_row, ttnn.L1_MEMORY_CONFIG) if _x_own_l1 else x_row
-        kw = {"gu_exp_cpb": 8 if self.tp4i else 4, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG, "swiglu_limit": self.limit}
-        k_use = self.k_decode
+        P, k_use = (self.prefill_P, self.k) if prefill else (self.P, self.k_decode)
+        exp_cpb = max(8, k_use) if self.tp4i else 4
+        kw = {"gu_exp_cpb": exp_cpb, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG, "swiglu_limit": self.limit}
         if self.chips > 1:
-            y = sm.moe_layer_ep(x_l1, self.P, ids_l1, w_l1, k_use, self.host.h128, reduce=reduce, **kw)
+            y = sm.moe_layer_ep(x_l1, P, ids_l1, w_l1, k_use, self.host.h128, reduce=reduce, **kw)
         else:
-            y = sm.moe_layer(x_l1, self.P, ids_l1, w_l1, k_use, self.host.h128, **kw)
+            y = sm.moe_layer(x_l1, P, ids_l1, w_l1, k_use, self.host.h128, **kw)
         if _x_own_l1: ttnn.deallocate(x_l1)
         ttnn.deallocate(ids_l1); ttnn.deallocate(w_l1)
         return y
 
-    def decode(self, x_row, *, reduce: bool = True):
+    def decode(self, x_row, *, reduce: bool = True, prefill: bool = False):
         import ttnn
         from tensix_runner import ops
         from tt_strata.kernels import strata_moe as sm
         x1 = ops.rows(x_row, 1)
-        if self.fuse_shared:
+        if self.fuse_shared and not prefill:
             y_loc = self._run_routed_row(x1, reduce=(reduce if self.chips <= 1 else False), out_mc=sm.ccl_mem_cfg())
             if self.chips <= 1 or not reduce:
                 return y_loc
             return sm.reduce_sum_mesh(y_loc, self.chips)
         if self.chips > 1 and self.shared_mlp.megatron:
-            yr_loc = self._run_routed_row(x1, reduce=False, out_mc=ttnn.L1_MEMORY_CONFIG)
+            yr_loc = self._run_routed_row(x1, reduce=False, out_mc=ttnn.L1_MEMORY_CONFIG, prefill=prefill)
             if os.environ.get("STRATA_SHARED_FL_DOWN", "0") == "1":
                 y_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=sm.ccl_mem_cfg(), residual=yr_loc)
                 ttnn.deallocate(yr_loc)
@@ -320,7 +326,7 @@ class Glm53StrataMoELayer:
             if not reduce:
                 return y_loc
             return sm.reduce_sum_mesh(y_loc, self.chips)
-        yr = self._run_routed_row(x1, reduce=True)
+        yr = self._run_routed_row(x1, reduce=True, prefill=prefill)
         ys = self.shared_mlp(x1, rows=1)
         out = ttnn.add(yr, ys)
         ttnn.deallocate(yr); ttnn.deallocate(ys)
@@ -340,7 +346,7 @@ class Glm53StrataMoELayer:
             gu_exp_cpb = 8 if self.tp4i else 3
             if self.chips > 1 and self.shared_mlp.megatron:
                 yr_loc = smp.moe_prefill_mckp_ep(
-                    x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.host.h128,
+                    x, self.prefill_P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.host.h128,
                     gu_exp_cpb=gu_exp_cpb, swiglu_limit=self.limit, reduce=False,
                 )
                 ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
@@ -348,7 +354,7 @@ class Glm53StrataMoELayer:
                 y_loc = ttnn.add(yr_loc, ys_loc); ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
                 return ops.rows(sm.reduce_sum_mesh(y_loc, self.chips), t)
             yr = smp.moe_prefill_mckp_ep(
-                x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.host.h128,
+                x, self.prefill_P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.host.h128,
                 gu_exp_cpb=gu_exp_cpb, swiglu_limit=self.limit, reduce=True,
             )
             ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
@@ -359,7 +365,7 @@ class Glm53StrataMoELayer:
         rows = []
         for r in range(real_n):
             xr = ttnn.slice(x, [0, 0, r, 0], [1, 1, r + 1, self.dim])
-            rows.append(self.decode(xr))
+            rows.append(self.decode(xr, prefill=self.tp4i))
             ttnn.deallocate(xr)
         out = _concat_chunked(rows, dim=2, chunk=16)
         if real_n < t:

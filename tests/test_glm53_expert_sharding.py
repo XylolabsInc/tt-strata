@@ -60,8 +60,13 @@ def test_three_sources_have_identical_mixed_codes(tmp_path):
     assert prepack.prepack_tp4i_one_layer(manifest, workers=2, resume=False)
     sidecar = store.pack_tp4i(0, shape)
     assert "tensors" in sidecar["meta"]
+    bundle_shape = validate_tp4i_shape(4096, 2048, 4, 4, dn_cpb=13)
+    bundle_sidecar = store.pack_tp4i(0, bundle_shape)
+    assert bundle_sidecar["meta"]["dn_cpb"] == 13
+    assert bundle_sidecar["meta"]["tensors"] == sidecar["meta"]["tensors"]
     for key in ("gu", "gu_meta", "dn", "dn_meta"):
         np.testing.assert_array_equal(sidecar[key], reference[key])
+        np.testing.assert_array_equal(bundle_sidecar[key], reference[key])
     # Missing one sidecar member rebuilds it from MCKP. Then leave only the EP4 pair.
     sidecar_bin.unlink()
     assert prepack.prepack_tp4i_one_layer(manifest, workers=2)
@@ -108,67 +113,94 @@ def test_host_reads_the_layout_from_the_environment(monkeypatch):
     assert glm._resolve_expert_sharding("ep") == "ep"
 
 
-@pytest.mark.parametrize("sharding, fused", [("ep", "0"), ("tp4_i", "0"), ("tp4_i", "1")])
-def test_routed_and_shared_program_order(monkeypatch, sharding, fused):
+@pytest.mark.parametrize("sharding, fused, fast_router", [
+    ("ep", "0", "1"), ("ep", "1", "1"), ("tp4_i", "0", "1"), ("tp4_i", "1", "0"), ("tp4_i", "1", "1"),
+])
+def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_router):
     calls = []
-    # The published bundles set both. TP4_I keeps the shared expert as its own operation all the same.
     monkeypatch.setenv("STRATA_FUSED_SHARED", fused)
-    monkeypatch.setenv("STRATA_FAST_ROUTER", fused)
+    monkeypatch.setenv("STRATA_FAST_ROUTER", fast_router)
+    monkeypatch.setenv("STRATA_DN_CPB", "13")
     monkeypatch.delenv("STRATA_SHARED_FL_DOWN", raising=False)
     monkeypatch.setenv("STRATA_BATCHED_PREFILL", "1")
     tt = SimpleNamespace(
         L1_MEMORY_CONFIG="l1", DRAM_MEMORY_CONFIG="dram", BufferType=SimpleNamespace(L1="L1"),
         add=lambda a, b, **kw: calls.append(("add", a, b)) or "sum",
         deallocate=lambda _: None,
+        slice=lambda x, _start, _end: x,
     )
     monkeypatch.setitem(sys.modules, "ttnn", tt)
     monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=SimpleNamespace(rows=lambda x, _: x)))
     sm = SimpleNamespace(
         pack_layer_from_mixed_store=Mock(return_value={"ep": True}),
-        moe_layer_ep=lambda *a, **kw: calls.append(("decode", kw["gu_exp_cpb"], kw["reduce"])) or "routed",
+        moe_layer_ep=lambda *a, **kw: calls.append(("decode", a[4], kw["gu_exp_cpb"], kw["reduce"])) or "routed",
         ccl_mem_cfg=lambda: "ccl", reduce_sum_mesh=lambda a, n: calls.append(("reduce", n)) or a,
     )
     smp = SimpleNamespace(
-        moe_prefill_mckp_ep=lambda *a, **kw: calls.append(("prefill", kw["T"], kw["gu_exp_cpb"], kw["reduce"])) or "routed",
+        moe_prefill_mckp_ep=lambda *a, **kw: calls.append(("prefill", a[1].get("E"), kw["T"], kw["k"], kw["gu_exp_cpb"], kw["reduce"])) or "routed",
     )
     monkeypatch.setattr(kernels, "strata_moe", sm, raising=False)
     monkeypatch.setattr(kernels, "strata_moe_prefill", smp, raising=False)
     from tt_strata.kernels import strata_moe_tp4i
 
-    upload = Mock(return_value={"tp4_i": True})
+    append = Mock(return_value="width_sharded_merged")
+    monkeypatch.setattr(strata_moe_tp4i, "append_shared_bfp4_expert", append)
+    upload = Mock(return_value={"E": 289})
     monkeypatch.setattr(strata_moe_tp4i, "upload_packed_layer", upload)
-    monkeypatch.setattr(glm, "BlackholeSigmoidGroupRouter", lambda *a, **kw: SimpleNamespace(
-        route_row=lambda x: calls.append("route") or ("ids", "weights"),
+    router = Mock(return_value=SimpleNamespace(
+        route_row=lambda x, *, include_extra=True: calls.append(
+            ("route", include_extra and bool(router.call_args.kwargs["extra_cnt"]))
+        ) or ("ids", "weights"),
         route_batch=lambda x, t: calls.append(("route_batch", t)) or ("ids", "weights"),
     ))
+    monkeypatch.setattr(glm, "BlackholeSigmoidGroupRouter", router)
     monkeypatch.setattr(glm, "BlackholeSwiGLUClamped", lambda *a, **kw: SimpleNamespace(
         megatron=True, forward_partial=lambda x, **kw: calls.append(("shared", kw["rows"])) or "shared",
     ))
 
-    store = SimpleNamespace(get=lambda k: torch.empty(2048, 1), expert_prefix=lambda l: f"layer_{l:02d}",
+    shared_weight = torch.empty(2048, 1)
+    store = SimpleNamespace(get=lambda k: shared_weight, expert_prefix=lambda l: f"layer_{l:02d}",
                             pack_tp4i=Mock(return_value="width_sharded"))
     host = SimpleNamespace(store=store, cfg=cfg(), device="device", chips=4, expert_sharding=sharding, h128=None)
     layer = glm.Glm53StrataMoELayer(host, 0)
     ep = sharding == "ep"
+    merged = fused == fast_router == "1"
+    assert router.call_args.kwargs["extra_cnt"] == int(merged)
+    assert router.call_args.kwargs["extra_id0"] == (288 if merged else 0)
     if ep:
         sm.pack_layer_from_mixed_store.assert_called_once_with(
-            "device", "layer_00", H=4096, I=2048, E=288, chips=4, dn_cpb=10, extra_bfp4_experts=None,
+            "device", "layer_00", H=4096, I=2048, E=288, chips=4, dn_cpb=10,
+            extra_bfp4_experts=[(shared_weight, shared_weight, shared_weight, 0)] if merged else None,
         )
         upload.assert_not_called()
     else:
         sm.pack_layer_from_mixed_store.assert_not_called()
-        upload.assert_called_once_with("device", "width_sharded", dn_cpb_override=10)
+        if merged:
+            append.assert_called_once_with("width_sharded", shared_weight, shared_weight, shared_weight)
+        else:
+            append.assert_not_called()
+        upload.assert_called_once_with("device", "width_sharded_merged" if merged else "width_sharded", dn_cpb_override=13)
 
     x = SimpleNamespace(shape=(1, 1, 32, 4096), memory_config=lambda: SimpleNamespace(buffer_type="L1"))
+    decode = [("route", merged), ("decode", 9 if merged else 8, 4 if ep else 9 if merged else 8, False)]
+    if not merged:
+        decode.extend([("shared", 1), ("add", "routed", "shared")])
     layer.decode(x)
-    assert calls == ["route", ("decode", 4 if ep else 8, False), ("shared", 1), ("add", "routed", "shared"), ("reduce", 4)]
+    assert calls == [*decode, ("reduce", 4)]
     calls.clear()
     layer.decode(x, reduce=False)
-    assert calls == ["route", ("decode", 4 if ep else 8, False), ("shared", 1), ("add", "routed", "shared")]
+    assert calls == decode
     calls.clear()
     layer.prefill(x, 13)
-    assert calls == [("route_batch", 13 if ep else 32), ("prefill", 13, 3 if ep else 8, False),
+    assert calls == [("route_batch", 13 if ep else 32), ("prefill", 288 if not ep and merged else layer.P.get("E"), 13, 8, 3 if ep else 8, False),
                      ("shared", 32), ("add", "routed", "shared"), ("reduce", 4)]
+    calls.clear()
+    monkeypatch.setenv("STRATA_BATCHED_PREFILL", "0")
+    monkeypatch.setattr(glm, "_concat_chunked", lambda rows, **kw: rows)
+    x.shape = (1, 1, 4, 4096)
+    layer.prefill(x, 4)
+    row = decode if ep else [("route", False), ("decode", 8, 8, False), ("shared", 1), ("add", "routed", "shared")]
+    assert calls == [*row, ("reduce", 4)] * 4
 
 
 def test_mckp_workspace_follows_prompt_pieces():
