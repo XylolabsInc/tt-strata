@@ -137,7 +137,7 @@ def test_recording_that_fails_in_an_answer_goes_on_without_a_trace(glimmer, caps
     assert "TRACE FALLBACK -> EAGER: region full" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("failure", ["begin", "body", "end", "replay"])
+@pytest.mark.parametrize("failure", ["begin", "body", "end"])
 def test_capture_failure_falls_back_once(glimmer, capsys, failure):
     host, events = glimmer
     error = RuntimeError("failed trace\nextra details")
@@ -165,13 +165,13 @@ def test_capture_failure_falls_back_once(glimmer, capsys, failure):
     assert capsys.readouterr().out.splitlines() == ["[glimmer_strata] TRACE FALLBACK -> EAGER: failed trace"]
 
 
-@pytest.mark.parametrize("mode", ["trace", "eager", "failed_end", "no_room"])
+@pytest.mark.parametrize("mode", ["trace", "eager", "failed_end", "failed_replay", "no_room"])
 def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, monkeypatch, capsys, mode):
     host, events = glimmer
     use_trace = mode != "eager"
     host.use_trace = use_trace
     hosts = [host]
-    if mode == "failed_end":
+    if mode in ("failed_end", "failed_replay"):
         eager = copy(host)
         eager.dev = object()
         hosts.append(eager)
@@ -180,7 +180,10 @@ def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, mon
             sys.modules["ttnn"].is_trace_capture_active = lambda dev: dev is mesh
             raise RuntimeError("queue still recording")
 
-        events.end.side_effect = fail_end
+        if mode == "failed_end":
+            events.end.side_effect = fail_end
+        else:
+            events.replay.side_effect = RuntimeError("replay failed on CQ 0")
 
     if mode == "no_room":
         hosts.insert(0, RuntimeError("Out of Memory: Not enough space to allocate 1 B DRAM buffer"))
@@ -212,7 +215,7 @@ def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, mon
         signal.signal(signal.SIGTERM, old_handler)
     assert stopped.value.code == 0
     opens = [call(chips=4, trace_region_size=runner.TRACE_REGION_SIZE if use_trace else 0)]
-    if mode in ("failed_end", "no_room"):
+    if mode in ("failed_end", "failed_replay", "no_room"):
         opens.append(call(chips=4, trace_region_size=0))
     assert tp4.open_mesh.call_args_list == opens
     assert runner.GlimmerStrataHost.call_args.kwargs["use_trace"] == use_trace
@@ -220,10 +223,11 @@ def test_server_releases_trace_on_sigterm_and_reopens_on_failed_end(glimmer, mon
     if mode == "trace":
         assert calls.index("cache") < calls.index("begin") < calls.index("end") < calls.index("listen")
         assert calls.index("listen") < len(calls) - 1 - calls[::-1].index("release") < calls.index("close")
-    elif mode == "failed_end":
+    elif mode in ("failed_end", "failed_replay"):
         assert calls.index("end") < calls.index("close") < calls.index("listen")
         assert eager._trace_failed and "release" not in calls and calls.count("begin") == 1
-        assert capsys.readouterr().out.count("TRACE FALLBACK -> EAGER") == 1
+        if mode == "failed_end":
+            assert capsys.readouterr().out.count("TRACE FALLBACK -> EAGER") == 1
     else:
         assert "begin" not in calls and "release" not in calls
     assert events.close.call_args_list == [call(getattr(h, "dev", host.dev)) for h in hosts]

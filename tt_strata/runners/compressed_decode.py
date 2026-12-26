@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import torch
 
-from . import server_warmup
+from . import server_stop, server_warmup
 from .prompt_pieces import PROMPT_LENGTHS, TILE, groups_capacity, groups_mask, pages_from, window_mask, window_span
 from .trace_stats import out_of_dram, trace_stats
 
@@ -317,11 +317,12 @@ class CompressedDecode:
         ttnn.synchronize_device(dev, cq_id=0)
         dev.set_program_cache_misses_allowed(False)
         try:
-            tid = self.traces[caps] = ttnn.begin_trace_capture(dev, cq_id=0)
-            try:
-                self.outputs[caps] = self.host._decode_body(self.inputs[caps])
-            finally:
-                ttnn.end_trace_capture(dev, tid, cq_id=0)
+            with server_stop.finish_capture_on_sigterm():
+                tid = self.traces[caps] = ttnn.begin_trace_capture(dev, cq_id=0)
+                try:
+                    self.outputs[caps] = self.host._decode_body(self.inputs[caps])
+                finally:
+                    ttnn.end_trace_capture(dev, tid, cq_id=0)
         finally:
             dev.set_program_cache_misses_allowed(True)
 
@@ -345,10 +346,14 @@ class CompressedDecode:
         import ttnn
 
         caps = self.key(pos)
-        self._write(tok, pos, self.inputs[caps])
-        ttnn.execute_trace(self.host.dev, self.traces[caps], cq_id=0, blocking=False)
+        try:
+            self._write(tok, pos, self.inputs[caps])
+            ttnn.execute_trace(self.host.dev, self.traces[caps], cq_id=0, blocking=False)
+            token = read_head(self.host, *self.outputs[caps])
+        except Exception as exc:
+            raise DecodeTraceError("failed to replay the decode trace") from exc
         self._trace_replays += 1
-        return read_head(self.host, *self.outputs[caps])
+        return token
 
     def run(self, tok, pos):
         """Run the same device body directly for slow dispatch."""
@@ -396,6 +401,8 @@ class CompressedDecode:
                 if (first, self.step(first, len(prompt) + 1, eager)) != expected or self._trace_replays != before + 1:
                     raise RuntimeError("replay disagrees with eager decode at warm-up")
                 self._trace_replays = 0
+        except DecodeTraceError:
+            raise
         except Exception as exc:
             if not record:
                 raise
@@ -448,7 +455,11 @@ def warmed_model(load, open_device, *, chips, trace_region, requested, warm):
                     raise
                 _log_fallback("trace", exc)  # The model needs the memory reserved for the trace.
                 continue
-            yield host
+            try:
+                yield host
+            except DecodeTraceError:
+                host = None  # Close the queue without submitting work to it.
+                raise
             return
         finally:
             try:

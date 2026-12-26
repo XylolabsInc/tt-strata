@@ -12,6 +12,7 @@ import signal
 import threading
 
 _stopping = threading.Event()
+_defer_exit = False
 
 
 def exit_on_sigterm() -> None:
@@ -19,9 +20,26 @@ def exit_on_sigterm() -> None:
     def stop(_signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one must not interrupt the closing
         _stopping.set()
-        raise SystemExit(0)
+        if not _defer_exit:
+            raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
+
+
+@contextmanager
+def finish_capture_on_sigterm():
+    """Let a main-thread capture finish even if SIGTERM arrives as Metal returns its trace ID."""
+    global _defer_exit
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous, _defer_exit = _defer_exit, True
+    try:
+        yield
+    finally:
+        _defer_exit = previous
+        if not previous and requested():
+            raise SystemExit(0)
 
 
 def requested() -> bool:

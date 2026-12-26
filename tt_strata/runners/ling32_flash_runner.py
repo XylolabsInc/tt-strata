@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 from functools import cached_property
 import glob
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -31,6 +31,7 @@ from safetensors import safe_open
 
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding, unpack_q8_g32
 from . import paths as _paths, server_stop, server_warmup
+from .compressed_decode import DecodeTraceError
 from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_stats import out_of_dram, trace_stats
 
@@ -540,24 +541,19 @@ class Ling32FlashHost:
 
     def release_trace(self):
         import ttnn
-        if self._trace is not None:
-            try:
+        try:
+            if self._trace is not None:
+                ttnn.synchronize_device(self.device, cq_id=0)
                 ttnn.release_trace(self.device, self._trace)
-            except Exception:
-                pass
-            self._trace = None
-        for t in (self._trace_in or []):
-            try:
+                self._trace = None
+            for t in self._trace_in or ():
                 ttnn.deallocate(t)
-            except Exception:
-                pass
-        self._trace_in = None
-        if self._trace_out is not None:
-            try:
+            self._trace_in = None
+            if self._trace_out is not None:
                 ttnn.deallocate(self._trace_out)
-            except Exception:
-                pass
-            self._trace_out = None
+                self._trace_out = None
+        except Exception as exc:
+            raise DecodeTraceError("failed to release the decode trace") from exc
 
     def warm_up_steps(self):
         return warm_up_steps(reset=self.reset, prefill=lambda ids: self.prefill(ids)[0], decode=self.decode, limit=self.max_seq - 1, lengths=self.pieces)
@@ -662,29 +658,41 @@ class Ling32FlashHost:
                 try:
                     self._trace_in = [self._make_ids([token], device=True), *self._position(pos, device=True)]
                     oe = self._decode_body(*self._trace_in)
-                    res = self._read_out(oe)
-                    ttnn.deallocate(oe)
-                    tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-                    self._trace = tid
                     try:
-                        self._trace_out = self._decode_body(*self._trace_in)
+                        res = self._read_out(oe)
                     finally:
-                        ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                    return res
-                except Exception as e:
-                    print(f"  [LING32-FLASH TRACE FALLBACK -> EAGER] {e}", flush=True)
+                        ttnn.deallocate(oe)
+                except Exception as exc:
+                    self._trace_failed = True
+                    try:
+                        self.release_trace()
+                    except Exception as cleanup_error:
+                        exc.add_note(f"Trace input cleanup failed: {cleanup_error!r}")
+                    raise
+                try:
+                    with server_stop.finish_capture_on_sigterm():
+                        self._trace = ttnn.begin_trace_capture(self.device, cq_id=0)
+                        try:
+                            self._trace_out = self._decode_body(*self._trace_in)
+                        finally:
+                            ttnn.end_trace_capture(self.device, self._trace, cq_id=0)
+                except Exception as exc:
+                    if ttnn.is_trace_capture_active(self.device):
+                        raise DecodeTraceError("decode trace did not finish recording") from exc
                     self.release_trace()
                     self._trace_failed = True
-                    if "res" in locals():
-                        return res
-                    raise  # A partial eager step may already have updated the cache.
-            else:
+                    print(f"  [LING32-FLASH TRACE FALLBACK -> EAGER] {exc}", flush=True)
+                return res
+            try:
                 h_in = [self._make_ids([token], device=False), *self._position(pos, device=False)]
                 for h, d in zip(h_in, self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)
                 ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
-                self._trace_replays += 1
-                return self._read_out(self._trace_out)
+                res = self._read_out(self._trace_out)
+            except Exception as exc:
+                raise DecodeTraceError("failed to replay the decode trace") from exc
+            self._trace_replays += 1
+            return res
         ins = [self._make_ids([token], device=True), *self._position(pos, device=True)]
         od = self._decode_body(*ins)
         res = self._read_out(od)
@@ -774,7 +782,7 @@ def main():
                     server_warmup.warm_up(host.warm_up_steps())
                 break
             except RuntimeError as exc:
-                if not region or not out_of_dram(exc):
+                if not region or not (isinstance(exc, DecodeTraceError) or out_of_dram(exc)):
                     raise
                 print(f"[ling32_flash_strata] TRACE FALLBACK -> EAGER: {str(exc).splitlines()[0]}", flush=True)
             host = None
@@ -851,7 +859,9 @@ def main():
                         pids = _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False))
                     except TypeError:
                         pids = _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True))
-                    with srv_lock:
+                    with self.server.trace_request(srv_lock, DecodeTraceError) as ready:
+                        if not ready:
+                            return self._send(503, {"error": "decoder unavailable"})
                         g_ids, ms_l, pf_s = _gen(pids, max_new)
                     reply = tok.decode(g_ids, skip_special_tokens=True)
                     return self._send(200, {
@@ -863,7 +873,7 @@ def main():
                         "x_tt_stats": {"prefill_s": round(pf_s, 3), "decode_tok_s": round(1000.0 / (sum(ms_l) / max(len(ms_l), 1)), 2) if ms_l else 0.0},
                     })
 
-            srv = ThreadingHTTPServer((args.host, args.port), Handler)
+            srv = server_stop.TraceThreadingHTTPServer((args.host, args.port), Handler)
             print(f"[ling32_flash_strata] Serving {model_name} on http://{args.host}:{args.port}", flush=True)
             server_stop.serve(srv, srv_lock)
             return
@@ -949,11 +959,13 @@ def main():
                 "ans7": ans7_res,
                 "bench": bench,
             }, indent=2) + "\n")
+    except DecodeTraceError:
+        host = None
+        raise
     finally:
-        if host is not None:
-            host.release_trace()
         if dev is not None:
-            ttnn.close_mesh_device(dev)
+            stage = host if host is not None and not ttnn.is_trace_capture_active(dev) else None
+            tp4.close_stage(dev, 4, stage)
 
 
 if __name__ == "__main__":

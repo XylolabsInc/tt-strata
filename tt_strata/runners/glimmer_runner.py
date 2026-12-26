@@ -692,11 +692,12 @@ class GlimmerStrataHost:
             ttnn.synchronize_device(self.dev, cq_id=0)
             self.dev.set_program_cache_misses_allowed(False)
             try:
-                self._trace = ttnn.begin_trace_capture(self.dev, cq_id=0)
-                try:
-                    self._trace_out = self._decode_body(*self._trace_in)
-                finally:
-                    ttnn.end_trace_capture(self.dev, self._trace, cq_id=0)
+                with server_stop.finish_capture_on_sigterm():
+                    self._trace = ttnn.begin_trace_capture(self.dev, cq_id=0)
+                    try:
+                        self._trace_out = self._decode_body(*self._trace_in)
+                    finally:
+                        ttnn.end_trace_capture(self.dev, self._trace, cq_id=0)
             finally:
                 self.dev.set_program_cache_misses_allowed(True)
         except Exception as exc:
@@ -876,7 +877,10 @@ class GlimmerStrataHost:
         elif self._trace_ready and not self._trace_failed:
             if self._trace is None:
                 return self._record_step(tok_id, pos_int)
-            result = self._replay_decode(tok_id, pos_int)
+            try:
+                result = self._replay_decode(tok_id, pos_int)
+            except Exception as exc:
+                raise _DecodeTraceError("failed to replay the decode trace") from exc
             self._trace_replays += 1
             return result
         return self._decode_eager(tok_id, pos_int, return_logits=return_logits)
