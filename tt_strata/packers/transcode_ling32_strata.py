@@ -283,6 +283,12 @@ def ensure_file_size(path: Path, size: int):
             f.truncate(size)
 
 
+def save_state(path: Path, state: dict) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-store", default=_paths.default_store_dir("ling32_store"))
@@ -370,7 +376,7 @@ def main():
             if lay % 10 == 0 or lay == 41:
                 print(f"  [S1 LAYER] L{lay:02d} saved ({len(d)} tensors, elapsed={time.time()-t0:.1f}s)", flush=True)
         state["s1_done"] = True
-        state_path.write_text(json.dumps(state, indent=2))
+        save_state(state_path, state)
         print(f"[LING32] S1 trunk extraction DONE in {time.time()-t0:.1f}s!", flush=True)
 
     # 3) Parse S3 expert directory (20,480 entries) and sort by ascending S4 offset for pure sequential streaming!
@@ -386,13 +392,17 @@ def main():
     entries.sort(key=lambda x: x[0])
 
     done_set = set(state.get("done_entries", []))
+    layers = [store / f"experts/layer_{ml + FIRST_MOE_LAYER:02d}.bfp4.bin" for ml in range(MOE_LAYERS)]
+    for ml, ep in enumerate(layers):
+        if not ep.is_file() or ep.stat().st_size != LAYER_EXP_BYTES:
+            done_set.difference_update(range(ml * E_MOE, (ml + 1) * E_MOE))
+    state["done_entries"] = sorted(done_set)
+    save_state(state_path, state)
+
     todo = [e for e in entries if e[1] not in done_set]
     print(f"[LING32] S4 experts: {len(done_set)}/{n_ent} done, {len(todo)} remaining (sequential stream)", flush=True)
-
-    # Pre-allocate memmaps for all 40 MoE layers (L02..L41)
     mmaps = {}
-    for ml in range(MOE_LAYERS):
-        ep = store / f"experts/layer_{ml + FIRST_MOE_LAYER:02d}.bfp4.bin"
+    for ml, ep in enumerate(layers):
         ensure_file_size(ep, LAYER_EXP_BYTES)
         mmaps[ml] = np.memmap(ep, dtype=np.uint8, mode="r+", shape=(E_MOE, EXP_BYTES))
 
@@ -451,8 +461,10 @@ def main():
                 done_set.add(s3_i)
                 n_proc += 1
 
+            for ml in {e[2] for e in grp}:
+                mmaps[ml].flush()
             state["done_entries"] = sorted(done_set)
-            state_path.write_text(json.dumps(state))
+            save_state(state_path, state)
             el = time.time() - t_s4
             eff_mbps = (n_proc * 4.027e6 * 8 / 1e6) / max(el, 1e-6)
             eta_m = (el / max(n_proc, 1)) * (len(todo) - n_proc) / 60.0

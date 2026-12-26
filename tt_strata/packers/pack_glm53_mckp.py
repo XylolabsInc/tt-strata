@@ -336,6 +336,8 @@ def main(argv: list[str] | None = None):
     state_path = store / "pack_state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
     check_state_repo(state, args.repo, store)
+    if state.get("done_shards") and state.get("revision") != args.revision:
+        raise ValueError(f"{store} has shards from revision {state.get('revision')!r}. Use a new --out-store for {args.revision}.")
     (store / "dense").mkdir(parents=True, exist_ok=True)
     (store / "experts").mkdir(parents=True, exist_ok=True)
     if local_dir is None:
@@ -526,6 +528,9 @@ def main(argv: list[str] | None = None):
 
     if dl_err:
         raise RuntimeError(f"Download errors: {dl_err}")
+    missing = set(range(FIRST_MOE_LAYER, N_LAYERS)) - set(state["done_layers_exp"])
+    if not dense_only and missing:
+        raise RuntimeError(f"{store} has incomplete expert layers {sorted(missing)}. Repack into a new --out-store.")
     print(f"PACK_GLM53_MCKP_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state['done_layers_exp'])}/42", flush=True)
 
 
