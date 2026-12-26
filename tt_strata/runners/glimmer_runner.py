@@ -28,7 +28,8 @@ import time
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths, server_stop
+from . import paths as _paths, server_stop, server_warmup
+from .prompt_pieces import attend_paged, one_row, prompt_pieces, warm_up_steps
 
 _paths.ensure_kernels_on_path()
 
@@ -235,7 +236,7 @@ class BlackholeGlimmerAttention:
         ttnn.deallocate(x_l1)
         return _to_mc_consume(y, mc)
 
-    def prefill(self, x, cos, sin):
+    def prefill(self, x, cos, sin, pos_start: int = 0):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -269,13 +270,13 @@ class BlackholeGlimmerAttention:
             ttnn.deallocate(k)
             k = k_r
 
-        self.kv.fill(k, v)
         sdpa_kw = {"sliding_window_size": self.window} if self.window is not None else {}
-        a = ttnn.transformer.scaled_dot_product_attention(
+        a = attend_paged(
+            self.kv,
             q,
             k,
             v,
-            is_causal=True,
+            pos_start,
             scale=self.scale,
             compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=self.dev),
             program_config=ops.sdpa_config(self.dev),
@@ -562,13 +563,13 @@ class GlimmerStrataHost:
         for lay in self.layers:
             lay["attn"].reset()
 
-    def _embed_normed(self, ids: list[int], *, pad_to_tile: bool = True):
+    def _embed_normed(self, ids: list[int], *, pad_to_tile: bool = True, rows: int = TILE):
         import ttnn
         from tensix_runner import ops
 
         real_n = len(ids)
         raw_ids = list(ids)
-        t_pad = ((real_n + TILE - 1) // TILE) * TILE
+        t_pad = ((max(rows, real_n) + TILE - 1) // TILE) * TILE
         if t_pad > real_n:
             raw_ids.extend([0] * (t_pad - real_n))
         t_ids = _to_dev_rep(
@@ -611,28 +612,33 @@ class GlimmerStrataHost:
         lg = self.softcap * torch.tanh((lg * self.out_mult) / self.softcap)
         return int(lg.argmax().item()), (lg if return_logits else None)
 
-    def prefill(self, ids: list[int], *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+    def warm_up_steps(self):
+        return warm_up_steps(
+            reset=self.reset_states, prefill=lambda ids: self.prefill(ids)[0],
+            decode=lambda tok, pos: self.decode_step(tok, pos)[0], limit=self.max_seq - 1,
+        )
+
+    def _prefill_piece(self, ids: list[int], start: int, t_pad: int):
+        """Run one piece of a prompt through the layers. The caches carry over to the next piece."""
         import ttnn
         from . import bh_tp4_ops as tp4
 
-        self.reset_states()
-        real_n = len(ids)
-        t_pad = ((real_n + TILE - 1) // TILE) * TILE
-        h = self._embed_normed(ids, pad_to_tile=True)
-        cos_p, sin_p = self.rope.prefill(0, t_pad)
+        h = self._embed_normed(ids, pad_to_tile=True, rows=t_pad)
+        cos_p, sin_p = self.rope.prefill(start, t_pad)
 
         ids_rm = w_rm = None
-        if self.prefill_mode == "batch" and real_n <= 512:
-            ids_t = torch.full((1, 1, real_n, 32), 0xFFFF, dtype=torch.int32)
+        if self.prefill_mode == "batch":
+            # Every row uses all of the virtual experts, the padded ones too, so that no shape depends on the prompt.
+            ids_t = torch.full((1, 1, t_pad, 32), 0xFFFF, dtype=torch.int32)
             ids_t[0, 0, :, : self.E_v] = torch.arange(self.E_v, dtype=torch.int32)
-            w_t = torch.zeros((1, 1, real_n, 32), dtype=torch.bfloat16)
+            w_t = torch.zeros((1, 1, t_pad, 32), dtype=torch.bfloat16)
             w_t[0, 0, :, : self.E_v] = 1.0
             ids_rm = _to_dev_rep(self.dev, ids_t.to(torch.uint16), self.chips, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT)
             w_rm = _to_dev_rep(self.dev, w_t, self.chips, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         for lay in self.layers:
             xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
-            ao = lay["attn"].prefill(xn, cos_p, sin_p)
+            ao = lay["attn"].prefill(xn, cos_p, sin_p, start)
             ttnn.deallocate(xn)
             an = tp4.fast_rms_norm(ao, lay["post_attn_norm"], self.post_eps)
             ttnn.deallocate(ao)
@@ -642,7 +648,7 @@ class GlimmerStrataHost:
             h = h2
 
             xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
-            mo = lay["mlp"].forward_seq(xm, real_n, ids_rm=ids_rm, w_rm=w_rm)
+            mo = lay["mlp"].forward_seq(xm, t_pad, ids_rm=ids_rm, w_rm=w_rm)
             ttnn.deallocate(xm)
             mn = tp4.fast_rms_norm(mo, lay["post_ffn_norm"], self.post_eps)
             ttnn.deallocate(mo)
@@ -656,13 +662,16 @@ class GlimmerStrataHost:
         if ids_rm is not None:
             ttnn.deallocate(ids_rm)
             ttnn.deallocate(w_rm)
+        return h
 
-        h_rm = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(h)
-        last_rm = ttnn.slice(h_rm, [0, 0, real_n - 1, 0], [1, 1, real_n, self.H])
-        ttnn.deallocate(h_rm)
-        last = ttnn.to_layout(last_rm, ttnn.TILE_LAYOUT)
-        ttnn.deallocate(last_rm)
+    def prefill(self, ids: list[int], *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+        import ttnn
+
+        self.reset_states()
+        *earlier, (start, n, t_pad) = prompt_pieces(len(ids), self.max_seq)
+        for first, count, rows in earlier:
+            ttnn.deallocate(self._prefill_piece(ids[first:first + count], first, rows))
+        last = one_row(self._prefill_piece(ids[start:], start, t_pad), n - 1)
         nxt, logits = self._lm_head_next(last, return_logits=return_logits)
         ttnn.deallocate(last)
         return nxt, logits
@@ -718,7 +727,7 @@ class GlimmerStrataHost:
         pos = len(prompt_ids)
         t_dec0 = time.perf_counter()
         for _ in range(max_new_tokens - 1):
-            if nxt in eos or server_stop.requested():
+            if nxt in eos or pos >= self.max_seq or server_stop.requested():
                 break
             nxt, _ = self.decode_step(nxt, pos)
             gen.append(nxt)
@@ -834,6 +843,7 @@ def main() -> None:
             max_layers=args.max_layers,
         )
         if args.mode == "serve":
+            server_warmup.warm_up(host.warm_up_steps())
             run_server(host, tok, eos, args.model_name, args.host, args.port)
         elif args.mode == "generate":
             ids = _chat_ids(tok, [{"role": "user", "content": args.prompt}])

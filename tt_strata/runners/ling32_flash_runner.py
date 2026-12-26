@@ -28,7 +28,8 @@ import time
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths, server_stop
+from . import paths as _paths, server_stop, server_warmup
+from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
@@ -241,7 +242,8 @@ class Ling32FlashStrataMoELayer:
         from tt_strata.kernels import strata_moe as sm
 
         t = int(x.shape[-2])
-        if real_n >= 4 and real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+        real_n = max(real_n, 4)  # fewer rows would need kernels of their own
+        if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             from tt_strata.kernels import strata_moe_prefill as smp
             ids_rm, w_rm = self.router.route_batch(x, real_n)
             lim = self.exp_limit if self.exp_limit > 0.0 else None
@@ -362,11 +364,11 @@ class Ling32FlashDecoderLayer:
         if hasattr(self.attn, "reset"):
             self.attn.reset()
 
-    def prefill(self, x, real_n: int, mask_tab):
+    def prefill(self, x, real_n: int, mask_tab, *, pos_start: int = 0, mask=None):
         import ttnn
         from tensix_runner import ops
         h = ops.rms_norm(x, self.in_norm, self.eps)
-        ya = self.attn.prefill(h, real_n, mask_tab) if self.is_mla else self.attn.prefill(h, real_n)
+        ya = self.attn.prefill(h, real_n, mask_tab, pos_start=pos_start, mask=mask) if self.is_mla else self.attn.prefill(h, real_n, pos_start=pos_start)
         ttnn.deallocate(h)
         x2 = ttnn.add(x, ya)
         ttnn.deallocate(x)
@@ -480,9 +482,9 @@ class Ling32FlashHost:
         for lid in self.layer_ids:
             self.layers[lid].reset()
 
-    def _make_ids(self, tokens: list[int], *, device: bool):
+    def _make_ids(self, tokens: list[int], *, device: bool, rows: int = TILE):
         import ttnn
-        pad_to = ((len(tokens) + TILE - 1) // TILE) * TILE
+        pad_to = ((max(rows, len(tokens)) + TILE - 1) // TILE) * TILE
         t = torch.zeros((1, pad_to), dtype=torch.int32)
         t[0, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
         return ttnn.from_torch(
@@ -532,25 +534,43 @@ class Ling32FlashHost:
                 pass
             self._trace_out = None
 
+    def warm_up_steps(self):
+        return warm_up_steps(reset=self.reset, prefill=lambda ids: self.prefill(ids)[0], decode=self.decode, limit=self.max_seq - 1)
+
+    def _prefill_layers(self, x, n: int, start: int, t_pad: int, dump_layers=None, dumps=None):
+        """Run one piece of a prompt through the layers. States and caches carry over to the next piece."""
+        import ttnn
+
+        mask = later_piece_mask(self.device, self.chips, start, t_pad, self.max_seq, hidden_value=-1e4) if start else None
+        for lid in self.layer_ids:
+            x = self.layers[lid].prefill(x, n, self.mask_tab, pos_start=start, mask=mask)
+            if dump_layers and lid in dump_layers:
+                xt = ttnn.get_device_tensors(x)[0] if self.chips > 1 else x
+                dumps[f"L{lid:02d}"] = ttnn.to_torch(xt).reshape(t_pad, self.dim)[:n].to(torch.bfloat16).contiguous()
+        if mask is not None:
+            ttnn.deallocate(mask)
+        return x
+
+    def _embed_piece(self, tokens: list[int], t_pad: int):
+        import ttnn
+
+        tok_t = self._make_ids(tokens, device=True, rows=t_pad)
+        x = self._embed(tok_t, t_pad)
+        ttnn.deallocate(tok_t)
+        return x
+
     def prefill(self, tokens: list[int], dump_layers: set[int] | None = None, return_logits: bool = False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
         self.release_trace()
-        n = len(tokens)
-        t_pad = ((n + TILE - 1) // TILE) * TILE
+        *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq)
+        for first, count, rows in earlier:
+            ttnn.deallocate(self._prefill_layers(self._embed_piece(tokens[first:first + count], rows), count, first, rows))
         dumps: dict[str, torch.Tensor] = {}
-        tok_t = self._make_ids(tokens, device=True)
-        x = self._embed(tok_t, t_pad)
-        ttnn.deallocate(tok_t)
-        for lid in self.layer_ids:
-            x = self.layers[lid].prefill(x, n, self.mask_tab)
-            if dump_layers and lid in dump_layers:
-                xt = ttnn.get_device_tensors(x)[0] if self.chips > 1 else x
-                dumps[f"L{lid:02d}"] = ttnn.to_torch(xt).reshape(t_pad, self.dim)[:n].to(torch.bfloat16).contiguous()
-        row = ttnn.slice(x, [0, 0, n - 1, 0], [1, 1, n, self.dim])
-        ttnn.deallocate(x)
+        x = self._prefill_layers(self._embed_piece(tokens[start:], t_pad), n, start, t_pad, dump_layers, dumps)
+        row = one_row(x, n - 1)
         h = ops.rms_norm(row, self.final_norm, self.eps)
         ttnn.deallocate(row)
         logits = tp4.lm_head_linear(h, self.lm_head, self.chips, "hifi2")
@@ -745,7 +765,7 @@ def main():
             gen = [nxt]
             ms = []
             for s in range(max_new - 1):
-                if nxt in eos_ids or server_stop.requested():
+                if nxt in eos_ids or len(prompt_ids) + s >= host.max_seq or server_stop.requested():
                     break
                 ts = time.perf_counter()
                 nxt = host.decode(nxt, len(prompt_ids) + s)
@@ -754,6 +774,7 @@ def main():
             return gen, ms, dt_pf
 
         if args.serve:
+            server_warmup.warm_up(host.warm_up_steps())
             srv_lock = threading.Lock()
             model_name = args.model_name
 

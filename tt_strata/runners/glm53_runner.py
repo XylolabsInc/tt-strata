@@ -30,6 +30,7 @@ from safetensors import safe_open
 
 from . import paths as _paths
 from .decode_options import enable_measured
+from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -177,7 +178,8 @@ class Glm53StrataMoELayer:
         from tt_strata.kernels import strata_moe as sm
 
         t = int(x.shape[-2])
-        if 4 <= real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+        real_n = max(real_n, 4)  # fewer rows would need kernels of their own
+        if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             from tt_strata.kernels import strata_moe_prefill as smp
             ids_rm, w_rm = self.router.route_batch(x, real_n)
             if self.chips > 1 and self.shared_mlp.megatron:
@@ -285,12 +287,12 @@ class Glm53DecoderLayer:
                 fmt="bfp8", swiglu_limit=float(c.get("swiglu_limit", 10.0)),
             )
 
-    def prefill(self, streams: tuple, real_n: int, mask_tab):
+    def prefill(self, streams: tuple, real_n: int, mask_tab, *, pos_start: int = 0, mask=None):
         import ttnn
         from tensix_runner import ops
         mhc_a, col_a = self.attn_hc.collapse_batch(streams)
         ha = ops.rms_norm(col_a, self.in_norm, self.eps); ttnn.deallocate(col_a)
-        ya = self.attn.prefill(ha, real_n, mask_tab) if self.is_mla else self.attn.prefill(ha, real_n)
+        ya = self.attn.prefill(ha, real_n, mask_tab, pos_start=pos_start, mask=mask) if self.is_mla else self.attn.prefill(ha, real_n, pos_start=pos_start)
         ttnn.deallocate(ha)
         streams = self.attn_hc.inject_batch(streams, ya, mhc_a)
 
@@ -385,9 +387,9 @@ class Glm53StageHost:
             self.lm_head = tp4.sharded_col_lm_head(dev, store.get("lm_head.weight"), "bfp8", chips)
         print(f"  [GLM53 STAGE chips={chips} L{self.layer_ids[0]}..{self.layer_ids[-1]}] loaded in {time.time()-t0:.1f}s | dram={dram_usage_summary(dev)}", flush=True)
 
-    def _make_ids(self, tokens: list[int], *, device: bool):
+    def _make_ids(self, tokens: list[int], *, device: bool, rows: int = TILE):
         import ttnn
-        pad_to = ((len(tokens) + TILE - 1) // TILE) * TILE
+        pad_to = ((max(rows, len(tokens)) + TILE - 1) // TILE) * TILE
         t = torch.zeros((1, pad_to), dtype=torch.int32)
         t[0, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
         return ttnn.from_torch(
@@ -445,24 +447,61 @@ class Glm53StageHost:
                 if getattr(lay.attn, "conv_state_3d", None) is not None:
                     zc = ttnn.zeros_like(lay.attn.conv_state_3d); ttnn.copy(zc, lay.attn.conv_state_3d); ttnn.deallocate(zc)
 
+    def warm_up_steps(self):
+        return warm_up_steps(
+            reset=self.reset_states, prefill=lambda ids: self.prefill_stage(ids, None)[0],
+            decode=lambda tok, pos: self.step(tok, pos, None)[0], limit=self.max_seq - 1,
+        )
+
+    def _prefill_piece(self, tokens: list[int], start: int, t_pad: int):
+        """Run a piece of a prompt that another one follows. States and caches carry over."""
+        import ttnn
+
+        for s in self._prefill_layers(self._embed_streams(tokens, t_pad), len(tokens), start, t_pad):
+            ttnn.deallocate(s)
+
+    def _embed_streams(self, tokens: list[int], t_pad: int) -> tuple:
+        import ttnn
+        from tensix_runner import ops
+
+        tok_t = self._make_ids(tokens, device=True, rows=t_pad)
+        e = ttnn.embedding(tok_t, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(tok_t)
+        e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
+        if self.chips > 1:
+            ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(e4); e4 = ef
+        e_pad = ops.rows(e4, t_pad)
+        return tuple([e_pad] + [ttnn.clone(e_pad) for _ in range(self.hc_mult - 1)])
+
+    def _prefill_layers(self, streams: tuple, n: int, start: int, t_pad: int, dump_layers=None, dumps=None) -> tuple:
+        import ttnn
+
+        mask = later_piece_mask(self.device, self.chips, start, t_pad, self.max_seq, hidden_value=-1e4) if start else None
+        for lid in self.layer_ids:
+            streams = self.layers[lid].prefill(streams, n, self.mask_tab, pos_start=start, mask=mask)
+            if dump_layers and lid in dump_layers:
+                dumps[f"L{lid:02d}"] = torch.stack(
+                    [ttnn.to_torch(streams[s]).reshape(t_pad, self.dim)[n - 1] for s in range(self.hc_mult)],
+                    dim=0,
+                ).to(torch.bfloat16).contiguous()
+        if mask is not None:
+            ttnn.deallocate(mask)
+        return streams
+
     def prefill_stage(self, tokens: list[int], streams_host_bf16: torch.Tensor | None = None, *, dump_layers: set[int] | None = None, return_logits: bool = False):
         import ttnn
         from tensix_runner import ops
 
         self.release_trace()
-        n = len(tokens)
-        t_pad = ((n + TILE - 1) // TILE) * TILE
+        *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq)
+        if earlier and not (self.has_embed and self.has_head):
+            raise ValueError("A prompt in several pieces needs all layers in one process")
+        for first, count, rows in earlier:
+            self._prefill_piece(tokens[first:first + count], first, rows)
         dumps: dict[str, torch.Tensor] = {}
         if self.has_embed:
-            tok_t = self._make_ids(tokens, device=True)
-            e = ttnn.embedding(tok_t, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(tok_t)
-            e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
-            if self.chips > 1:
-                ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                ttnn.deallocate(e4); e4 = ef
-            e_pad = ops.rows(e4, t_pad)
-            streams = tuple([e_pad] + [ttnn.clone(e_pad) for _ in range(self.hc_mult - 1)])
+            streams = self._embed_streams(tokens[start:], t_pad)
         else:
             streams = tuple(
                 ttnn.from_torch(
@@ -472,18 +511,11 @@ class Glm53StageHost:
                 )
                 for s in range(self.hc_mult)
             )
-        for lid in self.layer_ids:
-            streams = self.layers[lid].prefill(streams, n, self.mask_tab)
-            if dump_layers and lid in dump_layers:
-                dumps[f"L{lid:02d}"] = torch.stack(
-                    [ttnn.to_torch(streams[s]).reshape(t_pad, self.dim)[n - 1] for s in range(self.hc_mult)],
-                    dim=0,
-                ).to(torch.bfloat16).contiguous()
+        streams = self._prefill_layers(streams, n, start, t_pad, dump_layers, dumps)
         if self.has_head:
             summed = None
             for s in range(self.hc_mult):
-                row_s = ttnn.slice(streams[s], [0, 0, n - 1, 0], [1, 1, n, self.dim])
-                ttnn.deallocate(streams[s])
+                row_s = one_row(streams[s], n - 1)
                 if summed is None:
                     summed = row_s
                 else:
