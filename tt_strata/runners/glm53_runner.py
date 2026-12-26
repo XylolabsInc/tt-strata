@@ -80,7 +80,8 @@ def _tp4i_source(prefix: Path, shape: dict) -> str:
     H, I, E, I_loc, banks = (shape[k] for k in ("H", "I_full", "E", "I_loc", "banks"))
     codecs = (CODEC_S2K, CODEC_S3K)
     errors = []
-    for kind in ("bh_tp4i", "mckp", "bh_ep4"):
+    # Fastest first: the EP4 image splits about ten times faster than the codes pack, to the same bytes.
+    for kind in ("bh_tp4i", "bh_ep4", "mckp"):
         stem = str(prefix) if kind == "mckp" else f"{prefix}.{kind}"
         jp, bp = Path(f"{stem}.json"), Path(f"{stem}.bin")
         if not (jp.is_file() and bp.is_file()):
