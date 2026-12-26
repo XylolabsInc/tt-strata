@@ -33,6 +33,7 @@ from safetensors import safe_open
 
 from . import paths as _paths
 from .decode_options import enable_measured
+from .prompt_pieces import attend_paged, one_row, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -305,23 +306,16 @@ class PleLayer160:
             for _ in range(self.state_len)
         ]
 
-    def _conv_prefill_stream(self, gn_rm, s: int, t: int):
+    def _conv_prefill_stream(self, history_rm, s: int, t: int):
+        """Dilated causal convolution of t rows; history_rm holds the state_len rows before them first."""
         import ttnn
-        dev = self.model.device
         acc = None
         for j in range(self.conv_k):
             shift = (self.conv_k - 1 - j) * self.dilation
-            if shift == 0:
-                shifted = ttnn.to_layout(gn_rm, ttnn.TILE_LAYOUT)
-            elif shift >= t:
-                continue
-            else:
-                z = ttnn.zeros([1, 1, shift, self.dim], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                body = ttnn.slice(gn_rm, [0, 0, 0, 0], [1, 1, t - shift, self.dim])
-                cat = ttnn.concat([z, body], dim=2)
-                ttnn.deallocate(z); ttnn.deallocate(body)
-                shifted = ttnn.to_layout(cat, ttnn.TILE_LAYOUT)
-                ttnn.deallocate(cat)
+            first = self.state_len - shift
+            part = ttnn.slice(history_rm, [0, 0, first, 0], [1, 1, first + t, self.dim])
+            shifted = ttnn.to_layout(part, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(part)
             term = ttnn.multiply(shifted, self.conv_taps_streams[s][j])
             ttnn.deallocate(shifted)
             if acc is None:
@@ -332,7 +326,7 @@ class PleLayer160:
                 acc = nxt
         return ttnn.silu(acc)
 
-    def prefill(self, streams, tokens: list[int], real_n: int):
+    def prefill(self, streams, tokens: list[int], real_n: int, *, pos_start: int = 0):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -343,7 +337,7 @@ class PleLayer160:
         row_ids, next_prev = qwen4_moe.ngram_row_ids(
             tokens[:real_n], self.multipliers, self.vocab_sizes, self.offsets,
             eos_token_id=self.eos_token_id, ngram_size=self.ngram_size, heads_per_ngram=self.heads_per_ngram,
-            prev_context=None,
+            prev_context=self.prev_context if pos_start else None,
         )
         self.prev_context = next_prev
         self.table.reset_history(next_prev)
@@ -364,7 +358,9 @@ class PleLayer160:
         ttnn.deallocate(emb)
 
         inv_sqrt_h = 1.0 / math.sqrt(self.dim)
-        gn_rm_streams, out_streams = [], []
+        # The rows before this piece, oldest first: what the previous piece left, or zeros.
+        rings_rm = [ttnn.to_layout(r, ttnn.ROW_MAJOR_LAYOUT) if pos_start else None for r in self.conv_ring]
+        history_streams, out_streams = [], []
         for s in range(self.hc_count):
             k_s = ttnn.slice(key_all, [0, 0, 0, s * self.dim], [1, 1, t, (s + 1) * self.dim])
             kn = ops.rms_norm(k_s, self.norm_k_streams[s], self.eps)
@@ -385,9 +381,21 @@ class PleLayer160:
             gn = ops.rms_norm(gated, self.norm_c_streams[s], self.eps)
             gn_rm = ttnn.to_layout(gn, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(gn)
-            gn_rm_streams.append(gn_rm)
+            if pos_start:
+                olds = [ttnn.slice(r, [0, 0, s, 0], [1, 1, s + 1, self.dim]) for r in rings_rm]
+                before = ttnn.concat(olds, dim=2)
+                for r in olds:
+                    ttnn.deallocate(r)
+            else:
+                before = ttnn.zeros(
+                    [1, 1, self.state_len, self.dim], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            history = ttnn.concat([before, gn_rm], dim=2)
+            ttnn.deallocate(before); ttnn.deallocate(gn_rm)
+            history_streams.append(history)
 
-            conv_s = self._conv_prefill_stream(gn_rm, s, t)
+            conv_s = self._conv_prefill_stream(history, s, t)
             delta = ttnn.add(gated, conv_s)
             ttnn.deallocate(gated); ttnn.deallocate(conv_s)
             updated = ttnn.add(streams[s], delta)
@@ -396,23 +404,21 @@ class PleLayer160:
 
         ttnn.deallocate(key_all); ttnn.deallocate(val)
 
+        for r in rings_rm:
+            if r is not None:
+                ttnn.deallocate(r)
         for slot in range(self.state_len):
-            r = real_n - self.state_len + slot
-            if r >= 0:
-                rows_4 = [ttnn.slice(gn_rm_streams[s], [0, 0, r, 0], [1, 1, r + 1, self.dim]) for s in range(self.hc_count)]
-                ring_rm = ttnn.concat(rows_4, dim=2)
-                for rt in rows_4:
-                    ttnn.deallocate(rt)
-                ring_tile = ttnn.to_layout(ring_rm, ttnn.TILE_LAYOUT)
-                ttnn.deallocate(ring_rm)
-                ttnn.copy(ring_tile, self.conv_ring[slot])
-                ttnn.deallocate(ring_tile)
-            else:
-                z = ttnn.zeros_like(self.conv_ring[slot])
-                ttnn.copy(z, self.conv_ring[slot])
-                ttnn.deallocate(z)
-        for gn_rm in gn_rm_streams:
-            ttnn.deallocate(gn_rm)
+            r = real_n + slot  # the last state_len rows up to the last real one, counted in the history
+            rows_4 = [ttnn.slice(history_streams[s], [0, 0, r, 0], [1, 1, r + 1, self.dim]) for s in range(self.hc_count)]
+            ring_rm = ttnn.concat(rows_4, dim=2)
+            for rt in rows_4:
+                ttnn.deallocate(rt)
+            ring_tile = ttnn.to_layout(ring_rm, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(ring_rm)
+            ttnn.copy(ring_tile, self.conv_ring[slot])
+            ttnn.deallocate(ring_tile)
+        for history in history_streams:
+            ttnn.deallocate(history)
         return tuple(out_streams)
 
     def decode(self, hyper, tok_u32_dev):
@@ -682,13 +688,16 @@ class BlackholeQwen38GDN:
         ttnn.deallocate(o_3d)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), 1)
 
-    def prefill(self, h, cos, sin, real_n: int):
+    def prefill(self, h, cos, sin, real_n: int, *, pos_start: int = 0):
+        """All padded rows run, because the kernels are compiled for the number of rows; they leave the state alone."""
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
+        from .prompt_pieces import set_padded_rows
 
-        z_st = ttnn.zeros_like(self.state); ttnn.copy(z_st, self.state); ttnn.deallocate(z_st)
-        z_cs = ttnn.zeros_like(self.conv_state_3d); ttnn.copy(z_cs, self.conv_state_3d); ttnn.deallocate(z_cs)
+        if pos_start == 0:
+            z_st = ttnn.zeros_like(self.state); ttnn.copy(z_st, self.state); ttnn.deallocate(z_st)
+            z_cs = ttnn.zeros_like(self.conv_state_3d); ttnn.copy(z_cs, self.conv_state_3d); ttnn.deallocate(z_cs)
 
         t_pad = int(h.shape[-2])
         if self.fuse_ab:
@@ -707,14 +716,27 @@ class BlackholeQwen38GDN:
             gdec_all, beta_all = self._gates_local(h, t_pad)
 
         w_tot = self.conv_loc + self.vd_loc
+        # Log decay 0 and step 0: a padded row neither decays nor updates the state.
+        gdec_4d, beta_4d = set_padded_rows(
+            [ttnn.reshape(gdec_all, (1, 1, t_pad, self.pad_v)), ttnn.reshape(beta_all, (1, 1, t_pad, self.pad_v))],
+            real_n, 0.0, self.model.device, self.chips,
+        )
         qkvz_rm = ttnn.to_layout(qkvz_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qkvz_all)
-        gdec_rm = ttnn.to_layout(ttnn.reshape(gdec_all, (1, 1, t_pad, self.pad_v)), ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(gdec_all)
-        beta_rm = ttnn.to_layout(ttnn.reshape(beta_all, (1, 1, t_pad, self.pad_v)), ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(beta_all)
+        conv_after = None
+        if real_n < t_pad:
+            # The convolution's memory: the last three real rows, which may reach back into the piece before.
+            before = ttnn.to_layout(ttnn.reshape(self.conv_state_3d, (1, 1, 3, self.conv_loc)), ttnn.ROW_MAJOR_LAYOUT)
+            conv_rows = ttnn.slice(qkvz_rm, [0, 0, 0, 0], [1, 1, t_pad, self.conv_loc])
+            rows_rm = ttnn.concat([before, conv_rows], dim=2); ttnn.deallocate(before); ttnn.deallocate(conv_rows)
+            last_rm = ttnn.slice(rows_rm, [0, 0, real_n, 0], [1, 1, real_n + 3, self.conv_loc]); ttnn.deallocate(rows_rm)
+            conv_after = ttnn.reshape(ttnn.to_layout(last_rm, ttnn.TILE_LAYOUT), (1, 3, self.conv_loc)); ttnn.deallocate(last_rm)
+        gdec_rm = ttnn.to_layout(gdec_4d, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(gdec_4d)
+        beta_rm = ttnn.to_layout(beta_4d, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(beta_4d)
 
         o_rm_chunks = []
         CHUNK = 28
-        for s0 in range(0, real_n, CHUNK):
-            s1 = min(real_n, s0 + CHUNK)
+        for s0 in range(0, t_pad, CHUNK):
+            s1 = min(t_pad, s0 + CHUNK)
             R = s1 - s0
             qc = ttnn.to_layout(ttnn.slice(qkvz_rm, [0, 0, s0, 0], [1, 1, s1, w_tot]), ttnn.TILE_LAYOUT)
             gc = ttnn.reshape(ttnn.to_layout(ttnn.slice(gdec_rm, [0, 0, s0, 0], [1, 1, s1, self.pad_v]), ttnn.TILE_LAYOUT), (1, R, self.pad_v))
@@ -725,10 +747,9 @@ class BlackholeQwen38GDN:
             ttnn.deallocate(o_3d)
         ttnn.deallocate(qkvz_rm); ttnn.deallocate(gdec_rm); ttnn.deallocate(beta_rm)
 
+        if conv_after is not None:
+            ttnn.copy(conv_after, self.conv_state_3d); ttnn.deallocate(conv_after)
         o_rm = _concat_chunked(o_rm_chunks, dim=2, chunk=16)
-        if real_n < t_pad:
-            o_rm2 = ttnn.pad(o_rm, [(0, 0), (0, 0), (0, t_pad - real_n), (0, 0)], 0.0)
-            ttnn.deallocate(o_rm); o_rm = o_rm2
         o_tile = ttnn.to_layout(o_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(o_rm)
         y_part = tp4.local_linear(o_tile, self.w_out, ops.fidelity_for(self.out_fmt)); ttnn.deallocate(o_tile)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), t_pad)
@@ -871,7 +892,7 @@ class BlackholeQwen38GatedAttnTP4:
             except Exception:
                 self.attn_prep_mod = None
 
-    def prefill(self, h, cos, sin, n):
+    def prefill(self, h, cos, sin, n, *, pos_start: int = 0):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -899,13 +920,12 @@ class BlackholeQwen38GatedAttnTP4:
         k = ttnn.experimental.rotary_embedding_hf(kn, cos, sin, is_decode_mode=False); ttnn.deallocate(kn)
         k8 = ttnn.typecast(k, ttnn.bfloat8_b)
         v8 = ttnn.typecast(v, ttnn.bfloat8_b)
-        self.kv.fill(k8, v8)
-        ttnn.deallocate(k8); ttnn.deallocate(v8)
-        a = ttnn.transformer.scaled_dot_product_attention(
-            q, k, v, is_causal=True, scale=1.0 / math.sqrt(c.head_dim),
+        a = attend_paged(
+            self.kv, q, k, v, pos_start, fill=(k8, v8), scale=1.0 / math.sqrt(c.head_dim),
             compute_kernel_config=ops.compute_config("hifi4"),
             program_config=ops.sdpa_config(self.model.device),
         )
+        ttnn.deallocate(k8); ttnn.deallocate(v8)
         ttnn.deallocate(q); ttnn.deallocate(k); ttnn.deallocate(v)
         o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(a)
@@ -1214,7 +1234,8 @@ class StrataBFP4MoELayer:
         from tt_strata.kernels import strata_moe as sm
 
         t = int(x.shape[-2])
-        if real_n >= 4 and real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+        real_n = max(real_n, 4)  # fewer rows would need kernels of their own
+        if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             from tt_strata.kernels import strata_moe_prefill as smp
             ids_rm, w_rm = self._route_batch(x, real_n)
             if self.chips > 1 and self.megatron_shared:
@@ -1290,13 +1311,13 @@ class Qwen38DecoderLayer:
         self.mlp_hc = qwen4_moe.HyperConnection(model, p + "mlp_hyper_connection.", lambda _n: "bfp8", use_combine=True)
         self.mlp = StrataBFP4MoELayer(model, i)
 
-    def prefill(self, streams, cos, sin, real_n: int, tokens: list[int]):
+    def prefill(self, streams, cos, sin, real_n: int, tokens: list[int], *, pos_start: int = 0):
         import ttnn
 
         if self.ple is not None:
-            streams = self.ple.prefill(streams, tokens, real_n)
+            streams = self.ple.prefill(streams, tokens, real_n, pos_start=pos_start)
         mixed_a, inj_a = self.attn_hc.prefill(streams)
-        y_a = self.mixer.prefill(mixed_a, cos, sin, real_n)
+        y_a = self.mixer.prefill(mixed_a, cos, sin, real_n, **({"pos_start": pos_start} if pos_start else {}))
         ttnn.deallocate(mixed_a)
         streams = self.attn_hc.inject_prefill(streams, y_a, inj_a)
 
@@ -1527,6 +1548,36 @@ class Qwen38StageHost:
                 pass
             self._trace_out = None
 
+    def warm_up_steps(self):
+        return warm_up_steps(
+            reset=lambda: None, prefill=lambda ids: self.prefill_stage(ids, None)[0],
+            decode=lambda tok, pos: self.decode_stage(tok, pos, None), limit=self.max_seq - 1,
+        )
+
+    def _embed_piece(self, tokens: list[int], t_pad: int) -> tuple:
+        import ttnn
+
+        tok_t = self._make_ids_tensor(tokens + [0] * (t_pad - len(tokens)), device=True)
+        e = self._embed_from_ids(tok_t, t_pad)
+        ttnn.deallocate(tok_t)
+        return tuple([e] + [ttnn.clone(e) for _ in range(self.cfg.hc_count - 1)])
+
+    def _prefill_layers(self, streams: tuple, tokens: list[int], start: int, t_pad: int, dump_layers=None, dumps=None) -> tuple:
+        """Run one piece of a prompt through the layers. States and caches carry over to the next piece."""
+        import ttnn
+
+        n = len(tokens)
+        cos, sin = self.rope.prefill(start, t_pad)
+        for lid in self.layer_ids:
+            streams = self.layers[lid].prefill(streams, cos, sin, n, tokens, pos_start=start)
+            if dump_layers and lid in dump_layers:
+                dumps[f"L{lid:02d}"] = torch.stack(
+                    [ttnn.to_torch(s).reshape(t_pad, self.cfg.dim)[:n].to(torch.bfloat16).contiguous() for s in streams],
+                    dim=0,
+                )
+        ttnn.deallocate(cos); ttnn.deallocate(sin)
+        return streams
+
     def prefill_stage(
         self,
         tokens: list[int],
@@ -1538,16 +1589,18 @@ class Qwen38StageHost:
         from tensix_runner import ops
 
         self.release_trace()
-        n = len(tokens)
-        t_pad = ((n + TILE - 1) // TILE) * TILE
+        *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq)
+        if earlier and not (self.has_embed and self.has_head):
+            raise ValueError("A prompt in several pieces needs all layers in one process")
+        for first, count, rows in earlier:
+            piece = tokens[first:first + count]
+            for s in self._prefill_layers(self._embed_piece(piece, rows), piece, first, rows):
+                ttnn.deallocate(s)
         kw = self._mesh_kw(True)
         dumps: dict[str, torch.Tensor] = {}
 
         if self.has_embed:
-            tok_t = self._make_ids_tensor(tokens, device=True)
-            e = self._embed_from_ids(tok_t, t_pad)
-            ttnn.deallocate(tok_t)
-            streams = tuple([e] + [ttnn.clone(e) for _ in range(self.cfg.hc_count - 1)])
+            streams = self._embed_piece(tokens[start:], t_pad)
         else:
             assert streams_host_bf16 is not None
             streams = tuple(
@@ -1559,22 +1612,13 @@ class Qwen38StageHost:
                 for s in range(self.cfg.hc_count)
             )
 
-        cos, sin = self.rope.prefill(0, t_pad)
-        for lid in self.layer_ids:
-            streams = self.layers[lid].prefill(streams, cos, sin, n, tokens)
-            if dump_layers and lid in dump_layers:
-                dumps[f"L{lid:02d}"] = torch.stack(
-                    [ttnn.to_torch(s).reshape(t_pad, self.cfg.dim)[:n].to(torch.bfloat16).contiguous() for s in streams],
-                    dim=0,
-                )
-        ttnn.deallocate(cos); ttnn.deallocate(sin)
+        streams = self._prefill_layers(streams, tokens[start:], start, t_pad, dump_layers, dumps)
 
         if self.has_head:
             mixed = self.hc_mixer.prefill(streams)
             for s in streams:
                 ttnn.deallocate(s)
-            row = ttnn.slice(mixed, [0, 0, n - 1, 0], [1, 1, n, self.cfg.dim])
-            ttnn.deallocate(mixed)
+            row = one_row(mixed, n - 1)
             from . import bh_tp4_ops as tp4
             logits = tp4.lm_head_linear(row, self.lm_head, self.chips, ops.fidelity_for(self.export.head_format))
             ttnn.deallocate(row)
