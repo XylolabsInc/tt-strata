@@ -74,8 +74,9 @@ def _tp4i_shape(cfg: dict) -> dict:
 
 
 def _tp4i_source(prefix: Path, shape: dict) -> str:
-    """Check expert manifests without reading the weight buffers."""
+    """Choose a compatible expert image from the current pack."""
     from tt_strata.kernels.strata_moe_tp4i import CODEC_S2K, CODEC_S3K, dn_layout_width
+    from tt_strata.packers.prepack_glm53_bh_ep4 import ep4_codec_tables, sidecar_matches_mckp
 
     H, I, E, I_loc, banks = (shape[k] for k in ("H", "I_full", "E", "I_loc", "banks"))
     codecs = (CODEC_S2K, CODEC_S3K)
@@ -100,6 +101,8 @@ def _tp4i_source(prefix: Path, shape: dict) -> str:
                 if m["bytes"] != nbytes:
                     raise ValueError("binary size differs from manifest")
             else:
+                if not sidecar_matches_mckp(prefix, m):
+                    raise ValueError("packed image is from different or unverified MCKP codes")
                 if m["chips"] != 4 or m["banks"] != banks:
                     raise ValueError("expected four chips and eight banks")
                 if kind == "bh_tp4i":
@@ -119,8 +122,6 @@ def _tp4i_source(prefix: Path, shape: dict) -> str:
                             or not 0 <= tensor["off"] <= nbytes - tensor["nbytes"]):
                         raise ValueError(f"invalid {name} in packed image")
                 if kind == "bh_ep4":
-                    from tt_strata.packers.prepack_glm53_bh_ep4 import ep4_codec_tables
-
                     ep4_codec_tables(bp, m)
             return kind
         except (KeyError, OSError, TypeError, ValueError) as exc:
@@ -207,9 +208,13 @@ def validate_expert_sharding(store: Glm53Store, chips: int, sharding: str, layer
         if (m["H"], m["I"], m["E"]) != (H, I, E):
             raise ValueError(f"{manifest}: store shape differs from config.json. Restore the matching EP store.")
         if not has_mckp:
+            from tt_strata.packers.prepack_glm53_bh_ep4 import sidecar_matches_mckp
+
             m = json.loads(ep_meta.read_text())
             if (m["H"], m["I"], m["E"], m.get("chips", chips)) != (H, I, E, chips):
                 raise ValueError(f"{ep_meta}: EP image differs from the requested shape. Restore the .mckp.bin file.")
+            if not sidecar_matches_mckp(prefix, m):
+                raise ValueError(f"{ep_meta}: EP image comes from different MCKP codes. Restore the matching pair.")
 
 
 class Glm53StrataMoELayer:
@@ -262,11 +267,18 @@ class Glm53StrataMoELayer:
             shape = _tp4i_shape(c)
             self.P = upload_packed_layer(dev, st.pack_tp4i(layer_id, shape), dn_cpb_override=shape["dn_cpb"])
         else:
+            from tt_strata.packers.prepack_glm53_bh_ep4 import sidecar_matches_mckp
+
+            prefix = st.expert_prefix(layer_id)
+            ep_meta = Path(f"{prefix}.bh_ep{self.chips}.json")
+            options = {}
+            if ep_meta.is_file() and not sidecar_matches_mckp(prefix, json.loads(ep_meta.read_text())):
+                options["use_ep_sidecar"] = False
             self.P = sm.pack_layer_from_mixed_store(
-                dev, st.expert_prefix(layer_id),
+                dev, prefix,
                 H=self.dim, I=I_exp, E=E_base,
                 chips=self.chips, dn_cpb=10,
-                extra_bfp4_experts=extra_exps,
+                extra_bfp4_experts=extra_exps, **options,
             )
 
     def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None):

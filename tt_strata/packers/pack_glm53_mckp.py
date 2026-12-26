@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -218,6 +219,7 @@ def save_layer_calib_pack(out_dir: Path, layer_id: int, calib: dict, pool: Threa
 
 def _write_layer(out_dir: Path, layer_id: int, packed, s3_count: int, **extra) -> int:
     records = []
+    digest = hashlib.sha256()
     bin_path = out_dir / f"layer_{layer_id:02d}.mckp.bin"
     meta_path = out_dir / f"layer_{layer_id:02d}.mckp.json"
     cur = 0
@@ -232,11 +234,14 @@ def _write_layer(out_dir: Path, layer_id: int, packed, s3_count: int, **extra) -
     with open(tmp, "wb") as fb:
         for e, c_id, (qgu, sgu, qdn, sdn) in packed:
             rec = {"e": e, "codec": c_id, "off": cur, "lens": [len(qgu), len(sgu), len(qdn), len(sdn)]}
-            fb.write(qgu); fb.write(sgu); fb.write(qdn); fb.write(sdn)
+            for data in (qgu, sgu, qdn, sdn):
+                fb.write(data)
+                digest.update(data)
             cur += sum(rec["lens"])
             records.append(rec)
     os.replace(tmp, bin_path)
-    meta_path.write_text(json.dumps({"layer": layer_id, "H": H, "I": I_MOE, "E": E_MOE, "s3_count": s3_count, "bytes": cur, "records": records, **extra}))
+    meta_path.write_text(json.dumps({"layer": layer_id, "H": H, "I": I_MOE, "E": E_MOE, "s3_count": s3_count,
+                                     "bytes": cur, "records": records, "codes_sha256": digest.hexdigest(), **extra}))
     return cur
 
 

@@ -28,6 +28,13 @@ GU_R = 256
 DN_R = 256
 
 
+def sidecar_matches_mckp(prefix, sidecar) -> bool:
+    """Whether a packed image comes from the codes beside it. Packs from before v0.1.4 carry no checksum and are taken as they are."""
+    manifest = Path(f"{prefix}.json")
+    want = json.loads(manifest.read_text()).get("codes_sha256") if manifest.is_file() else None
+    return want is None or sidecar.get("mckp_sha256") == want
+
+
 def _align64(n: int) -> int:
     return (n + 63) & ~63
 
@@ -99,7 +106,7 @@ def prepack_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool = True
     stem = str(mckp_json)[:-5]
     out_json = Path(f"{stem}.bh_ep4.json")
     out_bin = Path(f"{stem}.bh_ep4.bin")
-    if resume and out_json.exists() and out_bin.exists():
+    if resume and out_json.exists() and out_bin.exists() and sidecar_matches_mckp(stem, json.loads(out_json.read_text())):
         return False
 
     t0 = time.perf_counter()
@@ -222,10 +229,12 @@ def prepack_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool = True
             f.write(b)
             offsets[name] = {"off": pos, "nbytes": len(b), "shape": list(arr.shape)}
             pos += len(b)
+    out_json.unlink(missing_ok=True)
     os.replace(tmp_bin, out_bin)
     meta = {
         "H": H, "I": I, "E": E, "banks": BANKS, "chips": CHIPS,
         "gu_r": GU_R, "dn_r": DN_R, "gu_wrow": gu_wrow, "dn_wrow": dn_wrow,
+        "mckp_sha256": manifest.get("codes_sha256"),
         "tensors": offsets,
     }
     tmp_json = Path(f"{stem}.bh_ep4.json.tmp")
@@ -325,6 +334,7 @@ def prepack_tp4i_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool =
 
     prefix = mckp_json.with_suffix("")
     meta = json.loads(mckp_json.read_text())
+    dn_cpb = int(os.environ.get("STRATA_DN_CPB", "10"))
     out_json, out_bin = Path(f"{prefix}.bh_tp4i.json"), Path(f"{prefix}.bh_tp4i.bin")
     if resume and out_json.is_file() and out_bin.is_file():
         existing = json.loads(out_json.read_text())
@@ -333,15 +343,16 @@ def prepack_tp4i_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool =
             meta["H"], meta["I"], meta["E"], codecs,
         ):
             raise ValueError(f"{out_json}: TP4_I image uses another shape or codec plan. Use --no-resume to rebuild.")
-        return False
+        if existing.get("dn_cpb") == dn_cpb and sidecar_matches_mckp(prefix, existing):
+            return False
 
     t0 = time.perf_counter()
     packed = pack_tp4i_from_mckp_file(
         prefix, H=int(meta["H"]), I_full=int(meta["I"]), E=int(meta["E"]), chips=CHIPS,
-        banks=BANKS, gu_ps=None, dn_cpb=10, act_mode="swiglu", workers=workers,
+        banks=BANKS, gu_ps=None, dn_cpb=dn_cpb, act_mode="swiglu", workers=workers,
     )
     out_json.unlink(missing_ok=True)
-    bin_path, _ = write_tp4i_sidecar(prefix, packed)
+    bin_path, _ = write_tp4i_sidecar(prefix, packed, extra_meta={"mckp_sha256": meta.get("codes_sha256")})
     print(f"[PREPACK TP4_I] {mckp_json.name} -> {bin_path.name} "
           f"({bin_path.stat().st_size / 1e9:.2f} GB) in {time.perf_counter() - t0:.1f}s", flush=True)
     return True

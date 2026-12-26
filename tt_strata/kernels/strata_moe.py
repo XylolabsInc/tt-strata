@@ -1835,6 +1835,7 @@ def pack_layer_from_mixed_store(
     extra_bfp4_experts=None,
     act_mode: Optional[str] = None,
     alloc_inv_sxd: bool = True,
+    use_ep_sidecar: bool = True,
 ) -> dict:
     """Zero-FWHT loader from pre-quantized .mckp.bin/.json (mixed S2_K + S3_K) into 1 chip (EP1) or 2/4-chip Mesh.
 
@@ -1859,7 +1860,7 @@ def pack_layer_from_mixed_store(
     banks = _dram_banks(device, max_banks)
     bank_cols = _dn_bank_cols(H, banks)
     dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
-    if chips in (1, 2, 4) and bh_ep_json.exists() and bh_ep_bin.exists():
+    if use_ep_sidecar and chips in (1, 2, 4) and bh_ep_json.exists() and bh_ep_bin.exists():
         epm = _json.loads(bh_ep_json.read_text())
         stored_cpb = int(epm.get("dn_cpb", dn_cpb))
         if (
