@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Full 52-block 4-chip Blackhole TP4+EP4 Strata runner for Mistral Large 5 (NemoChonk-Flash-422B).
+"""Full 52-block 4-chip Blackhole TP4+EP4 / TP4_I Strata runner for Mistral Large 5 (NemoChonk-Flash-422B).
 
 100% on-NPU compute across 4x Tenstorrent Blackhole p300c (`1x4 FABRIC_1D_RING`):
   - Embedding lookup (row-parallel/sharded dim=-1 + all_gather)
@@ -9,7 +9,7 @@
   - 40x Gated DeltaProduct (GDP: 40H -> 10H/chip, U=3 Householder, Dk=128, Dv=64, k=4 conv1d+silu)
   - 12x NoPE Sparse MQA (DSA: 32H -> 8H/chip, 1 KV head, hd=256) + Lightning Indexer (topk=2048)
   - 4x Dense ClampedReLU^2 FFN + 36x Shortcut Latent MoE (512 experts, top-10, logit-bias router,
-    4 x I_sub=1792 Strata S2_K/S3_K EP4 slices, act_mode="clamped_relu2", limit=16.0)
+    1 x I_loc=1792 Strata S2_K/S3_K TP4_I width-sharded slice per chip or 4 x I_sub=1792 EP4 slices, act_mode="clamped_relu2", limit=16.0)
   - WideResidualReadout + final RMSNorm + sharded LM head (262,144 vocab) + argmax
 """
 
@@ -40,6 +40,7 @@ from .nemochonk_memory import (
     check_ep1_context,
     ep1_layout_paths,
     validate_decode_position,
+    validate_expert_sharding,
     validate_max_seq,
     validate_prompt_length,
     validate_strata_profile,
@@ -182,6 +183,13 @@ class NemoChonkStore:
     def expert_slice_prefix(self, sublayer: int, slice_idx: int) -> Path:
         return self.root / f"experts/layer_{sublayer:02d}_s{slice_idx}.mckp"
 
+    def expert_tp4i_prefix(self, sublayer: int) -> Path:
+        return self.root / f"experts/layer_{sublayer:02d}.mckp"
+
+    def has_tp4i(self, sublayer: int) -> bool:
+        pref = self.expert_tp4i_prefix(sublayer)
+        return Path(f"{pref}.bh_tp4i.json").is_file() and Path(f"{pref}.bh_tp4i.bin").is_file()
+
     def has_nano_ep4(self, sublayer: int) -> bool:
         return (self.root / f"experts/layer_{sublayer:02d}_bfp8_ep4.json").is_file()
 
@@ -191,6 +199,12 @@ def _resolve_moe_mode(store: NemoChonkStore, moe_mode: str) -> str:
         return moe_mode
     first_moe = next((b["mixer_idx"] for b in store.blocks if b["ffn_type"] == "moe"), None)
     return "nano_bfp8" if first_moe is not None and store.has_nano_ep4(first_moe) else "strata"
+
+
+def _resolve_expert_sharding(expert_sharding: str | None, *, moe_mode: str = "", chips: int = 0) -> str:
+    """The caller's choice, else STRATA_MOE_SHARDING, else tp4_i on four chips with Strata experts and ep everywhere else."""
+    default = "tp4_i" if moe_mode == "strata" and chips == 4 else "ep"
+    return expert_sharding or os.environ.get("STRATA_MOE_SHARDING", "").strip().lower() or default
 
 
 class NemoChonkDecoderBlock:
@@ -354,20 +368,36 @@ class NemoChonkDecoderBlock:
                 E_tot = int(moe_cfg["num_experts"])
                 n_slices = 4
                 I_sub = I_full // n_slices
-                p_slices = [
-                    sm.pack_layer_from_mixed_store(
-                        dev,
-                        st.expert_slice_prefix(mi, s),
-                        H=H_lat,
-                        I=I_sub,
-                        E=E_tot,
-                        chips=self.chips,
-                        dn_cpb=6,
-                        act_mode="clamped_relu2",
-                        alloc_inv_sxd=False,
-                    )
-                    for s in range(n_slices)
-                ]
+                if host.expert_sharding == "tp4_i":
+                    p_slices = [
+                        sm.pack_layer_tp4i_from_mixed_store(
+                            dev,
+                            st.expert_tp4i_prefix(mi),
+                            ep4_slice_prefixes=[st.expert_slice_prefix(mi, s) for s in range(n_slices)],
+                            H=H_lat,
+                            I_full=I_full,
+                            E=E_tot,
+                            chips=self.chips,
+                            dn_cpb=6,
+                            act_mode="clamped_relu2",
+                            alloc_inv_sxd=False,
+                        )
+                    ]
+                else:
+                    p_slices = [
+                        sm.pack_layer_from_mixed_store(
+                            dev,
+                            st.expert_slice_prefix(mi, s),
+                            H=H_lat,
+                            I=I_sub,
+                            E=E_tot,
+                            chips=self.chips,
+                            dn_cpb=6,
+                            act_mode="clamped_relu2",
+                            alloc_inv_sxd=False,
+                        )
+                        for s in range(n_slices)
+                    ]
                 self.ffn = BlackholeFlashStrataMoE(
                     dev,
                     self.chips,
@@ -388,6 +418,7 @@ class NemoChonkDecoderBlock:
                     latent_fmt=latent_fmt,
                     shared_fmt=shared_fmt,
                     gu_exp_cpb=5,
+                    sharding=host.expert_sharding,
                 )
 
     def reset_state(self):
@@ -467,6 +498,7 @@ class NemoChonkHost:
         use_trace: bool = True,
         trunk_profile: str | None = None,
         moe_mode: str = "auto",
+        expert_sharding: str | None = None,
         lm_head_fmt: str = "bfp8",
         bfp8_gdp_blocks: set[int] | None = None,
         bfp8_shared_blocks: set[int] | None = None,
@@ -488,8 +520,10 @@ class NemoChonkHost:
         validate_max_seq(store, self.max_seq, force_sparse=self.force_sparse_dsa)
 
         self.moe_mode = _resolve_moe_mode(store, moe_mode)
+        self.expert_sharding = _resolve_expert_sharding(expert_sharding, moe_mode=self.moe_mode, chips=self.chips)
         if self.moe_mode == "strata":
             validate_strata_profile(store, self.chips, self.max_seq, trunk_profile)
+        validate_expert_sharding(store, self.chips, self.expert_sharding, self.moe_mode)
 
         if trunk_profile is None:
             # EP1 Nano fits BFP8 shared experts. The BFP4 shared projections
@@ -1217,6 +1251,11 @@ def main() -> None:
         help="Defaults to bfp8 on single-chip Strata and balanced otherwise.",
     )
     ap.add_argument("--moe-mode", type=str, default="auto", choices=("auto", "strata", "nano_bfp8"))
+    ap.add_argument(
+        "--expert-sharding", type=str, default=None, choices=("ep", "tp4_i"),
+        help="tp4_i spreads every expert over the four chips (default for Strata experts on four chips), ep puts whole experts "
+             "on one chip each. STRATA_MOE_SHARDING sets it too.",
+    )
     ap.add_argument("--lm-head-fmt", type=str, default="bfp8", choices=("bfp8", "bf16"))
     ap.add_argument("--bfp8-gdp-blocks", type=str, default="", help="Comma-separated block indices to keep GDP in BFP8")
     ap.add_argument("--bfp8-shared-blocks", type=str, default="", help="Comma-separated block indices to keep Shared in BFP8")
@@ -1256,6 +1295,8 @@ def main() -> None:
             validate_strata_profile(store, args.chips, args.max_seq, args.trunk_profile)
             if args.chips == 1:
                 ep1_layout_paths(store)
+        expert_sharding = _resolve_expert_sharding(args.expert_sharding, moe_mode=moe_mode, chips=args.chips)
+        validate_expert_sharding(store, args.chips, expert_sharding, moe_mode)
         if args.mode == "bench":
             _validate_benchmark_context(store, args.max_seq)
         elif args.mode == "bar-kl":
@@ -1291,6 +1332,7 @@ def main() -> None:
             use_trace=not args.no_trace,
             trunk_profile=args.trunk_profile,
             moe_mode=moe_mode,
+            expert_sharding=expert_sharding,
             lm_head_fmt=args.lm_head_fmt,
             bfp8_gdp_blocks=bfp8_gdp,
             bfp8_shared_blocks=bfp8_sh,

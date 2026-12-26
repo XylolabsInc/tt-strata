@@ -11,6 +11,7 @@ from pathlib import Path
 from safetensors import safe_open
 
 from tt_strata.kernels.bh_dsa_topk_mask import MAX_DSA_SEQ
+from tt_strata.kernels.strata_moe_tp4i import validate_tp4i_shape
 from . import bh_tp4_ops as tp4
 
 TILE = tp4.TILE
@@ -222,3 +223,45 @@ def check_ep1_context(host, head_fmt: str) -> None:
             f"{free / 2**20:.2f} MiB available with the configured trace reserve. "
             + (f"Use --max-seq {limit} or lower." if limit else "The model requires a smaller weight profile or store.")
         )
+
+
+def validate_expert_sharding(store, chips: int, expert_sharding: str, moe_mode: str) -> None:
+    """Validate opt-in `tp4_i` expert sharding; `ep` (default) is a no-op."""
+    if expert_sharding == "ep":
+        return
+    if expert_sharding != "tp4_i":
+        raise ContextLimitError(f"Unknown --expert-sharding {expert_sharding!r}; expected 'ep' or 'tp4_i'")
+    if moe_mode != "strata":
+        raise ContextLimitError("--expert-sharding tp4_i is only supported with --moe-mode strata")
+    if chips != 4:
+        raise ContextLimitError(f"--expert-sharding tp4_i requires --chips 4, got {chips}")
+
+    moe = store.params.get("moe")
+    if not moe:
+        return
+    H_lat = int(moe.get("expert_latent_dim", moe.get("latent_dim")))
+    I_full = int(moe["expert_hidden_dim"])
+    E_tot = int(moe["num_experts"])
+    dn_cpb = int(os.environ.get("STRATA_DN_CPB", "6"))
+    try:
+        validate_tp4i_shape(H_lat, I_full, E_tot, chips, act_mode="clamped_relu2", dn_cpb=dn_cpb)
+    except ValueError as exc:
+        raise ContextLimitError(f"Store shape incompatible with TP4_I: {exc}") from exc
+
+    for block in store.blocks:
+        if block["ffn_type"] != "moe":
+            continue
+        sub = block["mixer_idx"]
+        if store.has_tp4i(sub):
+            continue
+        has_ep4 = all(
+            Path(f"{store.expert_slice_prefix(sub, s)}.bh_ep4.json").is_file()
+            and Path(f"{store.expert_slice_prefix(sub, s)}.bh_ep4.bin").is_file()
+            for s in range(chips)
+        )
+        if not has_ep4:
+            tp_pref = store.expert_tp4i_prefix(sub)
+            raise ContextLimitError(
+                f"MoE sublayer {sub:02d} has neither {tp_pref}.bh_tp4i.{{json,bin}} "
+                f"nor all {chips} EP4 slice sidecars for zero-requantization TP4_I loading."
+            )

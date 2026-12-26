@@ -535,7 +535,15 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
         ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, y_mc
     )
     work = sm._place_cores(dev, banks, cpb)
+    out_pages = max(2 * max_nc, 4)
     key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt, str(y_mc))
+    if P.get("sharding") == "tp4_i":
+        # Each worker advances its ring by ncols, the number of columns it writes.
+        stride = math.lcm(*(ncols for _, _, ncols, _ in core_slices if ncols))
+        aligned_pages = ((out_pages + stride - 1) // stride) * stride
+        if aligned_pages != out_pages:
+            out_pages = aligned_pages
+            key += (out_pages,)
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -550,7 +558,7 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
             _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
             _cb(cores, 11, ttnn.uint32, 4096, 4),
             _cb(cores, 12, ttnn.uint32, 4096, 1),
-            _cb(cores, 16, ttnn.bfloat16, BF_TILE, max(2 * max_nc, 4)),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, out_pages),
         ]
         ct_r = [it, max_nc, banks, gt]
         for t in (h_rot_bkt, P["dn_meta"], hdr, desc):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Streaming 4-chip Blackhole EP4 Strata packer for mistralai/NemoChonk-Flash-422B-A24B-Preview.
+"""Streaming 4-chip Blackhole EP4 / TP4_I Strata packer for mistralai/NemoChonk-Flash-422B-A24B-Preview.
 
 Reads consolidated safetensors either from a local `--src-dir` OR directly over an HTTP Range
 endpoint (`--http-url`, e.g. another machine on the LAN) with ZERO full-checkpoint disk copy on QuietBox!
@@ -10,10 +10,14 @@ Outputs a self-contained QuietBox 2 Strata store under `--out-dir`:
   - `params.json`, `tekken.json`, `LICENSE.md`, `pack_meta.json`
   - `dense/global.safetensors`             (BF16 embed, wide_residual_readout, final norm, lm_head)
   - `dense/block_{00..51}.safetensors`     (BF16 non-routed block weights)
-  - `experts/layer_{sub:02d}_s{0..3}.mckp.{json,bh_ep4.json,bh_ep4.bin}`
+  - Default (`--sharding ep`): `experts/layer_{sub:02d}_s{0..3}.mckp.{json,bh_ep4.json,bh_ep4.bin}`
       Direct 4-chip Blackhole EP4 DMA layout (H=1536, I_sub=1792, E=512, act_mode="clamped_relu2",
       gu_ps=2, dn_cpb=6, banks=8), with balanced per-rank (`e % 4`) S3_K promotion driven by
       CLEAN `imatrix_stats.pt` (when provided) or depth-weighted Frobenius importance.
+  - Opt-in (`--sharding tp4_i`): `experts/layer_{sub:02d}.mckp.{json,bh_tp4i.json,bh_tp4i.bin}`
+      Direct 4-chip Blackhole TP4_I width-sharded DMA layout where chip `r` owns slice `r`
+      (`I_loc=1792`) for all `E=512` experts (zero `CODEC_SKIP`, 1 launch/layer instead of 4).
+      Can also be produced without re-quantization from an existing EP4 store via `--transcode-from-ep4`.
 
 Experts are packed from calibrated code stores (`--calib-codes DIR`) or, with `--rtn`, rounded to nearest from the
 upstream weights. One of the two has to be given; the packed size is the same.
@@ -54,6 +58,11 @@ from tt_strata.format.tensix_format import (
     pack_strata_bank_codes,
     quantize_to_strata_codes,
     unpack_mxfp4_fast_f32,
+)
+from tt_strata.kernels.strata_moe_tp4i import (
+    align_wrow,
+    transcode_ep4_layer_files,
+    validate_tp4i_shape,
 )
 
 
@@ -752,13 +761,388 @@ def pack_moe_sublayer_ep4(
     return {"sublayer": sub, "s3_count": s3_cnt, "per_chip_bytes": per_chip_total, "seconds": round(dt_tot, 1)}
 
 
+def pack_moe_sublayer_tp4i(
+    src: ShardSource,
+    sub: int,
+    codecs: list[int],
+    out_dir: Path,
+    *,
+    H: int = 1536,
+    I_full: int = 7168,
+    E: int = 512,
+    chips: int = 4,
+    banks: int = 8,
+    dn_cpb: int = 6,
+    workers: int = 12,
+    resume: bool = True,
+    prefetched: dict[str, torch.Tensor] | None = None,
+    calib_store: dict[str, Any] | None = None,
+    codecs_dn: list[int] | None = None,
+) -> dict[str, Any]:
+    """Stream one MoE sublayer -> 1 direct Blackhole TP4_I DMA image (chip r owns slice r of all E experts)."""
+    if codecs_dn is None:
+        codecs_dn = codecs
+    exp_dir = out_dir / "experts"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    shape = validate_tp4i_shape(H, I_full, E, chips, act_mode="clamped_relu2", banks=banks, dn_cpb=dn_cpb)
+    I_loc = shape["I_loc"]
+    pairs = shape["pairs"]
+    gu_ps = shape["gu_ps"]
+    q_p, r_p = divmod(pairs, banks)
+    bank_cols = shape["bank_cols"]
+    assert min(nc for _, nc in bank_cols) >= dn_cpb, (
+        f"dn_cpb={dn_cpb} leaves empty down-projection cores: H={H} gives {[nc for _, nc in bank_cols]} tiles per bank"
+    )
+    gu_r = 256
+    dn_r = 256
+
+    tp_bin = exp_dir / f"layer_{sub:02d}.mckp.bh_tp4i.bin"
+    tp_json = exp_dir / f"layer_{sub:02d}.mckp.bh_tp4i.json"
+    mckp_json = exp_dir / f"layer_{sub:02d}.mckp.json"
+    if resume and tp_bin.exists() and tp_json.exists() and mckp_json.exists():
+        tot_b = tp_bin.stat().st_size
+        print(
+            f"[moe L{sub:02d} tp4_i] already packed ({tot_b / (1024**3):.3f} GiB total / "
+            f"{tot_b / chips / (1024**3):.3f} GiB/chip), skipping",
+            flush=True,
+        )
+        return {"sublayer": sub, "skipped": True, "per_chip_bytes": tot_b // chips}
+
+    mckp_json.unlink(missing_ok=True)
+    t0 = time.time()
+    if calib_store is not None:
+        raw_tensors = {}
+        t_fetch = 0.0
+    elif prefetched is not None:
+        raw_tensors = prefetched
+        t_fetch = 0.0
+    else:
+        keys = []
+        for e in range(E):
+            p = f"layers.{sub}.experts.{e}."
+            keys.extend([p + "w1.weight", p + "w1.weight_scale", p + "w2.weight", p + "w2.weight_scale"])
+        raw_tensors = src.get_tensors_batch(keys)
+        t_fetch = time.time() - t0
+
+    gu_chunks: list[list[list[torch.Tensor]]] = [[[] for _ in range(banks)] for _ in range(chips)]
+    dn_chunks: list[list[list[torch.Tensor]]] = [[[] for _ in range(banks)] for _ in range(chips)]
+    gu_off = [[0] * banks for _ in range(chips)]
+    dn_off = [[0] * banks for _ in range(chips)]
+    gu_meta = np.zeros((chips, E * banks, 16), dtype=np.uint32)
+    dn_meta = np.zeros((chips, E * banks, 16), dtype=np.uint32)
+
+    def _encode_expert(e: int):
+        p = f"layers.{sub}.experts.{e}."
+        if calib_store is None:
+            w1_u8 = raw_tensors[p + "w1.weight"]
+            s1_u8 = raw_tensors[p + "w1.weight_scale"]
+            w2_u8 = raw_tensors[p + "w2.weight"]
+            s2_u8 = raw_tensors[p + "w2.weight_scale"]
+        cd = int(codecs[e])
+        cd2 = int(codecs_dn[e])
+        if calib_store is not None:
+            q1_full, sc1_full = calib_expert_codes(calib_store, "w1", cd, e)
+            q2_full, sc2_full = calib_expert_codes(calib_store, "w2", cd2, e)
+            assert q1_full.shape == (I_full, H) and q2_full.shape == (H, I_full), (q1_full.shape, q2_full.shape)
+        per_rank = []
+        for r in range(chips):
+            r0, r1 = r * I_loc, (r + 1) * I_loc
+            if calib_store is not None:
+                q1, sc1 = q1_full[r0:r1], sc1_full[r0:r1]
+                q2, sc2 = q2_full[:, r0:r1], sc2_full[:, r0 // 64 : r1 // 64]
+            else:
+                res1 = mxfp4_fwht128_and_quantize_strata(w1_u8[r0:r1], s1_u8[r0:r1], cd)
+                res2 = mxfp4_fwht128_and_quantize_strata(
+                    w2_u8[:, r0 // 2 : r1 // 2], s2_u8[:, r0 // 32 : r1 // 32], cd2
+                )
+                if res1 is not None and res2 is not None:
+                    q1, sc1 = res1
+                    q2, sc2 = res2
+                else:
+                    w1s = unpack_mxfp4(w1_u8[r0:r1], s1_u8[r0:r1])
+                    w2s = unpack_mxfp4(w2_u8[:, r0 // 2 : r1 // 2], s2_u8[:, r0 // 32 : r1 // 32])
+                    q1, sc1 = fwht128_and_quantize_strata(w1s, cd)
+                    q2, sc2 = fwht128_and_quantize_strata(w2s, cd2)
+            q1_kn = q1.T.contiguous()
+            q2_kn = q2.T.contiguous()
+
+            gu_pb = []
+            for b in range(banks):
+                rk = (b + banks - (e % banks)) % banks
+                b_pairs = q_p + (1 if rk < r_p else 0)
+                b_p0 = rk * q_p + min(rk, r_p)
+                c0, c1 = 2 * b_p0, 2 * (b_p0 + b_pairs)
+                sb = pack_scales_compact_bank(sc1[c0 * TILE : c1 * TILE])
+                wb, hb = pack_strata_bank_codes(q1_kn[:, c0 * TILE : c1 * TILE], cd)
+                gu_pb.append((cd, wb, sb, hb))
+
+            dn_pb = []
+            for b, (gc0, bnc) in enumerate(bank_cols):
+                sb = pack_scales_compact_bank(sc2[gc0 * TILE : (gc0 + bnc) * TILE])
+                wb, hb = pack_strata_bank_codes(q2_kn[:, gc0 * TILE : (gc0 + bnc) * TILE], cd2)
+                dn_pb.append((cd2, wb, sb, hb))
+            per_rank.append((gu_pb, dn_pb))
+        return e, per_rank
+
+    torch.set_num_threads(1)
+    for e0 in range(0, E, 64):
+        e1 = min(E, e0 + 64)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_encode_expert, range(e0, e1)))
+        for e, per_rank in results:
+            for r, (gu_pb, dn_pb) in enumerate(per_rank):
+                for b, (cd, wb, sb, hb) in enumerate(gu_pb):
+                    woff = gu_off[r][b]
+                    wpad = _align64(wb.numel())
+                    if wpad > wb.numel():
+                        wb = torch.cat([wb, torch.zeros(wpad - wb.numel(), dtype=torch.uint8)])
+                    gu_chunks[r][b].append(wb)
+                    gu_off[r][b] += wpad
+
+                    soff = gu_off[r][b]
+                    spad = _align64(sb.numel())
+                    if spad > sb.numel():
+                        sb = torch.cat([sb, torch.zeros(spad - sb.numel(), dtype=torch.uint8)])
+                    gu_chunks[r][b].append(sb)
+                    gu_off[r][b] += spad
+
+                    hoff = 0
+                    if hb is not None:
+                        hoff = gu_off[r][b]
+                        hpad = _align64(hb.numel())
+                        if hpad > hb.numel():
+                            hb = torch.cat([hb, torch.zeros(hpad - hb.numel(), dtype=torch.uint8)])
+                        gu_chunks[r][b].append(hb)
+                        gu_off[r][b] += hpad
+
+                    row = e * banks + b
+                    gu_meta[r, row, 0] = cd
+                    gu_meta[r, row, 1] = woff
+                    gu_meta[r, row, 2] = soff
+                    gu_meta[r, row, 3] = hoff
+
+                for b, (cd, wb, sb, hb) in enumerate(dn_pb):
+                    woff = dn_off[r][b]
+                    wpad = _align64(wb.numel())
+                    if wpad > wb.numel():
+                        wb = torch.cat([wb, torch.zeros(wpad - wb.numel(), dtype=torch.uint8)])
+                    dn_chunks[r][b].append(wb)
+                    dn_off[r][b] += wpad
+
+                    soff = dn_off[r][b]
+                    spad = _align64(sb.numel())
+                    if spad > sb.numel():
+                        sb = torch.cat([sb, torch.zeros(spad - sb.numel(), dtype=torch.uint8)])
+                    dn_chunks[r][b].append(sb)
+                    dn_off[r][b] += spad
+
+                    hoff = 0
+                    if hb is not None:
+                        hoff = dn_off[r][b]
+                        hpad = _align64(hb.numel())
+                        if hpad > hb.numel():
+                            hb = torch.cat([hb, torch.zeros(hpad - hb.numel(), dtype=torch.uint8)])
+                        dn_chunks[r][b].append(hb)
+                        dn_off[r][b] += hpad
+
+                    row = e * banks + b
+                    dn_meta[r, row, 0] = cd
+                    dn_meta[r, row, 1] = woff
+                    dn_meta[r, row, 2] = soff
+                    dn_meta[r, row, 3] = hoff
+            p = f"layers.{sub}.experts.{e}."
+            for suf in ("w1.weight", "w1.weight_scale", "w2.weight", "w2.weight_scale"):
+                raw_tensors.pop(p + suf, None)
+
+    del raw_tensors
+    gu_max_all = max(max(gu_off[r]) for r in range(chips))
+    dn_max_all = max(max(dn_off[r]) for r in range(chips))
+    gu_wrow = align_wrow(-(-gu_max_all // gu_r))
+    dn_wrow = align_wrow(-(-dn_max_all // dn_r))
+    gu_bsize = gu_r * gu_wrow
+    dn_bsize = dn_r * dn_wrow
+
+    gu_ranks = []
+    dn_ranks = []
+    for r in range(chips):
+        gflats, dflats = [], []
+        for b in range(banks):
+            gc = torch.cat(gu_chunks[r][b])
+            if gc.numel() < gu_bsize:
+                gc = torch.cat([gc, torch.zeros(gu_bsize - gc.numel(), dtype=torch.uint8)])
+            gflats.append(gc.reshape(gu_r, gu_wrow))
+            dc = torch.cat(dn_chunks[r][b])
+            if dc.numel() < dn_bsize:
+                dc = torch.cat([dc, torch.zeros(dn_bsize - dc.numel(), dtype=torch.uint8)])
+            dflats.append(dc.reshape(dn_r, dn_wrow))
+        gu_ranks.append(torch.stack(gflats, dim=1).reshape(gu_r, banks * gu_wrow).contiguous().numpy())
+        dn_ranks.append(torch.stack(dflats, dim=1).reshape(dn_r, banks * dn_wrow).contiguous().numpy())
+
+    gu_stack = np.ascontiguousarray(np.stack(gu_ranks, axis=0))
+    gum_stack = np.ascontiguousarray(gu_meta.view(np.uint8).reshape(chips, E * banks, 64))
+    dn_stack = np.ascontiguousarray(np.stack(dn_ranks, axis=0))
+    dnm_stack = np.ascontiguousarray(dn_meta.view(np.uint8).reshape(chips, E * banks, 64))
+
+    tensors_meta = {}
+    off_b = 0
+    with open(str(tp_bin) + ".tmp", "wb") as fb:
+        for name, arr in (("gu", gu_stack), ("gu_meta", gum_stack), ("dn", dn_stack), ("dn_meta", dnm_stack)):
+            mv = memoryview(arr).cast("B")
+            tensors_meta[name] = {"off": off_b, "nbytes": mv.nbytes, "shape": list(arr.shape), "dtype": "uint8"}
+            fb.write(mv)
+            off_b += mv.nbytes
+    os.replace(str(tp_bin) + ".tmp", tp_bin)
+    del gu_chunks, dn_chunks, gu_ranks, dn_ranks, gu_stack, gum_stack, dn_stack, dnm_stack
+
+    tp_meta = {
+        "sharding": "tp4_i",
+        "H": H,
+        "I": I_loc,
+        "I_full": I_full,
+        "E": E,
+        "E_loc": E,
+        "chips": chips,
+        "banks": banks,
+        "gu_ps": gu_ps,
+        "dn_cpb": dn_cpb,
+        "act_mode": "clamped_relu2",
+        "group_size": 64,
+        "gu_r": gu_r,
+        "dn_r": dn_r,
+        "gu_wrow": gu_wrow,
+        "dn_wrow": dn_wrow,
+        "tensors": tensors_meta,
+        "codecs": codecs,
+        "codecs_dn": codecs_dn,
+        "calibrated": calib_store is not None,
+        "calib_sha256": calib_store.get("sha256") if calib_store is not None else None,
+    }
+    tp_json.write_text(json.dumps(tp_meta, indent=2) + "\n")
+    mckp_json.write_text(
+        json.dumps(
+            {
+                "sharding": "tp4_i",
+                "H": H,
+                "I": I_loc,
+                "I_full": I_full,
+                "E": E,
+                "chips": chips,
+                "act_mode": "clamped_relu2",
+                "sublayer": sub,
+                "s3_count": sum(1 for c in codecs if c == CODEC_S3K),
+                "codecs": codecs,
+                "codecs_dn": codecs_dn,
+                "s3_count_dn": sum(1 for c in codecs_dn if c == CODEC_S3K),
+                "calibrated": calib_store is not None,
+                "calib_sha256": calib_store.get("sha256") if calib_store is not None else None,
+            }
+        )
+        + "\n"
+    )
+    per_chip_total = banks * (gu_bsize + dn_bsize) + E * banks * 128
+    s3_cnt = sum(1 for c in codecs if c == CODEC_S3K)
+    dt_tot = time.time() - t0
+    print(
+        f"[moe L{sub:02d} tp4_i] DONE in {dt_tot:.1f}s (fetch={t_fetch:.1f}s) | S3={s3_cnt}/{E} "
+        f"| per_chip={per_chip_total / (1024**3):.4f} GiB",
+        flush=True,
+    )
+    return {"sublayer": sub, "s3_count": s3_cnt, "per_chip_bytes": per_chip_total, "seconds": round(dt_tot, 1)}
+
+
+def transcode_ep4_store_to_tp4i(
+    ep4_dir: Path,
+    out_dir: Path,
+    *,
+    chips: int = 4,
+    layers: list[int] | None = None,
+    resume: bool = True,
+    min_free_gib: float = 10.0,
+) -> dict[str, Any]:
+    """Transcode an existing 4-slice EP4 NemoChonk-Flash store to TP4_I with zero re-quantization."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for fn in ("params.json", "tekken.json", "LICENSE.md"):
+        src_p = ep4_dir / fn
+        dst_p = out_dir / fn
+        if src_p.is_file() and not dst_p.exists():
+            dst_p.write_bytes(src_p.read_bytes())
+    if out_dir.resolve() != ep4_dir.resolve():
+        src_dense = ep4_dir / "dense"
+        dst_dense = out_dir / "dense"
+        if src_dense.is_dir() and not dst_dense.exists():
+            os.symlink(src_dense.resolve(), dst_dense)
+
+    params = json.loads((out_dir / "params.json").read_text())
+    blocks = parse_blocks(params)
+    moe_sublayers = [b["mixer_idx"] for b in blocks if b["ffn_type"] == "moe"]
+    target_subs = layers if layers else moe_sublayers
+    exp_out = out_dir / "experts"
+    exp_out.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.time()
+    stats = []
+    for idx, sub in enumerate(target_subs):
+        out_pref = exp_out / f"layer_{sub:02d}.mckp"
+        tp_bin = Path(f"{out_pref}.bh_tp4i.bin")
+        tp_json = Path(f"{out_pref}.bh_tp4i.json")
+        mckp_json = Path(f"{out_pref}.json")
+        if resume and tp_bin.is_file() and tp_json.is_file() and mckp_json.is_file():
+            tot_b = tp_bin.stat().st_size
+            stats.append({"sublayer": sub, "skipped": True, "per_chip_bytes": tot_b // chips})
+            continue
+        if min_free_gib > 0.0:
+            free_gib = shutil.disk_usage(out_dir).free / (1024**3)
+            if free_gib < min_free_gib:
+                raise OSError(
+                    f"Disk floor guard triggered: {free_gib:.1f} GiB free < {min_free_gib:.0f} GiB "
+                    f"before transcode L{sub:02d}"
+                )
+        mckp_json.unlink(missing_ok=True)
+        t_l = time.time()
+        slice_prefixes = [ep4_dir / f"experts/layer_{sub:02d}_s{s}.mckp" for s in range(chips)]
+        res = transcode_ep4_layer_files(slice_prefixes, out_pref, chips=chips, sublayer=sub)
+        dt = time.time() - t_l
+        stats.append({"sublayer": sub, "per_chip_bytes": int(res["per_chip_bytes"]), "seconds": round(dt, 1)})
+        print(
+            f"[transcode L{sub:02d}] {idx + 1}/{len(target_subs)} in {dt:.1f}s "
+            f"| per_chip={res['per_chip_bytes'] / (1024**3):.4f} GiB",
+            flush=True,
+        )
+
+    tot_exp_chip = sum(int(r["per_chip_bytes"]) for r in stats)
+    meta_out = {
+        "sharding": "tp4_i",
+        "transcoded_from": str(ep4_dir),
+        "chips": chips,
+        "experts_per_chip_bytes": tot_exp_chip,
+        "experts_per_chip_gib": round(tot_exp_chip / (1024**3), 4),
+        "layers": stats,
+    }
+    meta_name = "pack_meta_tp4i.json" if out_dir.resolve() == ep4_dir.resolve() else "pack_meta.json"
+    (out_dir / meta_name).write_text(json.dumps(meta_out, indent=2) + "\n")
+    print(
+        f"[TRANSCODE TP4_I DONE] {len(stats)} MoE layers | "
+        f"experts={tot_exp_chip / (1024**3):.4f} GiB/chip | {time.time() - t0:.1f}s",
+        flush=True,
+    )
+    return meta_out
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Stream-pack NemoChonk-Flash-422B into 4-chip Blackhole EP4 Strata.")
+    ap = argparse.ArgumentParser(description="Stream-pack NemoChonk-Flash-422B into 4-chip Blackhole EP4/TP4_I Strata.")
     ap.add_argument("--src-dir", type=Path, default=None, help="Local consolidated safetensors directory")
     ap.add_argument("--repo", type=str, default=None, help="Optional HF repo ID to snapshot_download into local cache")
     ap.add_argument("--revision", type=str, default="main", help="HF revision when --repo is used")
     ap.add_argument("--http-url", type=str, default=None, help="Read-only HTTP Range base URL")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output Strata store directory")
+    ap.add_argument(
+        "--sharding", type=str, default="ep", choices=("ep", "tp4_i"),
+        help="Expert sharding layout: 'ep' (default 4-slice EP4) or 'tp4_i' (opt-in 1-slice width-sharded TP4_I)",
+    )
+    ap.add_argument(
+        "--transcode-from-ep4", type=Path, default=None,
+        help="Transcode an existing 4-slice EP4 store into TP4_I sidecars without re-quantizing",
+    )
     ap.add_argument("--s3-frac", type=float, default=0.0, help="Fraction of routed experts promoted to S3_K (balanced per rank)")
     ap.add_argument("--imatrix-stats", type=Path, default=None, help="Optional CLEAN imatrix_stats.pt for MCKP S3_K promotion")
     ap.add_argument(
@@ -783,6 +1167,23 @@ def main() -> None:
     ap.add_argument("--no-resume", action="store_true")
     ap.add_argument("--min-free-gib", type=float, default=10.0, help="Stop before a layer when less disk space is free")
     args = ap.parse_args()
+
+    if args.transcode_from_ep4 is not None:
+        if args.chips != 4:
+            ap.error("--transcode-from-ep4 requires --chips 4")
+        target_layers = [int(x) for x in args.layers.split(",") if x.strip()] if args.layers else None
+        transcode_ep4_store_to_tp4i(
+            args.transcode_from_ep4,
+            args.out_dir,
+            chips=args.chips,
+            layers=target_layers,
+            resume=not args.no_resume,
+            min_free_gib=args.min_free_gib,
+        )
+        return
+
+    if args.sharding == "tp4_i" and args.chips != args.n_slices:
+        ap.error(f"--sharding tp4_i requires --chips ({args.chips}) == --n-slices ({args.n_slices})")
     if not args.only_dense and args.rtn == (args.calib_codes is not None):
         ap.error("pass either --calib-codes DIR (calibrated experts) or --rtn (round to nearest; the same size, higher KL)")
     if not args.only_dense and args.calib_codes is not None and not args.calib_codes.is_dir():
@@ -864,6 +1265,16 @@ def main() -> None:
         if not _layer_files(sub_id):
             return False
         want = (plan[sub_id], plan_dn.get(sub_id, plan[sub_id]), _calib_sha(sub_id))
+        if args.sharding == "tp4_i":
+            stem = args.out_dir / "experts" / f"layer_{sub_id:02d}.mckp"
+            m = json.loads(Path(f"{stem}.bh_tp4i.json").read_text())
+            have_sha = m.get("calib_sha256") or ("unknown" if m.get("calibrated") else None)
+            if "codecs" in m and (m["codecs"], m.get("codecs_dn", m["codecs"]), have_sha) != want:
+                raise ValueError(
+                    f"{args.out_dir}: L{sub_id:02d} tp4_i was packed from other codes or another codec plan; "
+                    "use a new --out-dir, or --no-resume to repack"
+                )
+            return True
         for s in range(n_slices):
             stem = args.out_dir / "experts" / f"layer_{sub_id:02d}_s{s}.mckp"
             m = json.loads(Path(f"{stem}.bh_ep{chips}.json").read_text())
@@ -881,6 +1292,12 @@ def main() -> None:
 
     def _layer_files(sub_id: int) -> bool:
         exp_dir = args.out_dir / "experts"
+        if args.sharding == "tp4_i":
+            return (
+                (exp_dir / f"layer_{sub_id:02d}.mckp.bh_tp4i.bin").exists()
+                and (exp_dir / f"layer_{sub_id:02d}.mckp.bh_tp4i.json").exists()
+                and (exp_dir / f"layer_{sub_id:02d}.mckp.json").exists()
+            )
         return all(
             (exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep{chips}.bin").exists()
             and (exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep{chips}.json").exists()
@@ -891,6 +1308,10 @@ def main() -> None:
     def _done_stats(sub_id: int) -> dict[str, Any]:
         # A resumed run must still count the layers packed earlier, or pack_meta.json undercounts the store.
         exp_dir = args.out_dir / "experts"
+        if args.sharding == "tp4_i":
+            tot_b = (exp_dir / f"layer_{sub_id:02d}.mckp.bh_tp4i.bin").stat().st_size
+            s3 = json.loads((exp_dir / f"layer_{sub_id:02d}.mckp.json").read_text()).get("s3_count")
+            return {"sublayer": sub_id, "skipped": True, "s3_count": s3, "per_chip_bytes": tot_b // chips}
         tot_b = sum((exp_dir / f"layer_{sub_id:02d}_s{s}.mckp.bh_ep{chips}.bin").stat().st_size for s in range(n_slices))
         s3 = json.loads((exp_dir / f"layer_{sub_id:02d}_s0.mckp.json").read_text()).get("s3_count")
         return {"sublayer": sub_id, "skipped": True, "s3_count": s3, "per_chip_bytes": tot_b // chips}
@@ -927,24 +1348,43 @@ def main() -> None:
                     next_fut = pf_pool.submit(src.get_tensors_batch, _layer_keys(pending_subs[idx + 1]))
                 else:
                     next_fut = None
-            res = pack_moe_sublayer_ep4(
-                src,
-                sub,
-                plan[sub],
-                args.out_dir,
-                H=H,
-                I_full=I_full,
-                n_slices=n_slices,
-                E=E,
-                chips=chips,
-                banks=8,
-                dn_cpb=args.dn_cpb,
-                workers=args.workers,
-                resume=False,
-                prefetched=raw_cur,
-                calib_store=_need_store(sub),
-                codecs_dn=plan_dn.get(sub),
-            )
+            if args.sharding == "tp4_i":
+                res = pack_moe_sublayer_tp4i(
+                    src,
+                    sub,
+                    plan[sub],
+                    args.out_dir,
+                    H=H,
+                    I_full=I_full,
+                    E=E,
+                    chips=chips,
+                    banks=8,
+                    dn_cpb=args.dn_cpb,
+                    workers=args.workers,
+                    resume=False,
+                    prefetched=raw_cur,
+                    calib_store=_need_store(sub),
+                    codecs_dn=plan_dn.get(sub),
+                )
+            else:
+                res = pack_moe_sublayer_ep4(
+                    src,
+                    sub,
+                    plan[sub],
+                    args.out_dir,
+                    H=H,
+                    I_full=I_full,
+                    n_slices=n_slices,
+                    E=E,
+                    chips=chips,
+                    banks=8,
+                    dn_cpb=args.dn_cpb,
+                    workers=args.workers,
+                    resume=False,
+                    prefetched=raw_cur,
+                    calib_store=_need_store(sub),
+                    codecs_dn=plan_dn.get(sub),
+                )
             if args.calib_codes is not None and res.get("skipped") is None:
                 res["calibrated"] = True
             res["fetch_wait_s"] = round(t_wait, 1)
@@ -962,6 +1402,7 @@ def main() -> None:
     tot_exp_chip = sum(int(r["per_chip_bytes"]) for r in stats)
     meta_out = {
         "source_model": args.source_model,
+        **({"sharding": "tp4_i"} if args.sharding == "tp4_i" else {}),
         "chips": chips,
         "n_slices": n_slices,
         "dn_cpb": args.dn_cpb,

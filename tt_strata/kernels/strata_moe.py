@@ -829,10 +829,12 @@ def gate_up(
     max_exp_cpb = max(1, (int(g_sz.x) * int(g_sz.y)) // (banks * gu_ps))
     # On Flash a rank often routes to at most three experts. Let a bank's
     # twelve workers cover four column pairs each for three local experts.
+    # Skip under TP4_I where every chip executes all k experts uniformly.
     balance = (
         os.environ.get("STRATA_BALANCE_MCKP_GU") == "1" and act_mode_id == 1
         and (H, I, banks, gu_ps) == (1536, 1792, 8, 2)
         and exp_cpb == 5 and max_exp_cpb >= 6
+        and P.get("sharding", "ep") != "tp4_i"
     )
     exp_cpb = 6 if balance else min(exp_cpb, max_exp_cpb)
     lim_bits = 0 if (swiglu_limit is None or float(swiglu_limit) <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
@@ -1193,7 +1195,6 @@ def moe_layer(
     y = down(h_rot, P, ids, k, ids32=ids32, memory_config=memory_config or ttnn.L1_MEMORY_CONFIG)
     ttnn.deallocate(h_rot)
     return y
-
 
 
 def _append_extra_bfp4_experts(
@@ -1797,7 +1798,7 @@ def moe_layer_ep(
     reduce: bool = True,
     memory_config=None,
 ):
-    """100% on-NPU EP1/EP2/EP4 Strata MoE: takes replicated ids/w directly from on-NPU router!
+    """100% on-NPU EP1/EP2/EP4 or TP4_I Strata MoE: takes replicated ids/w directly from on-NPU router!
     Set reduce=False to return local chip partial sum (so caller can add local shared MLP before 1 single CCL).
     """
     chips = int(P.get("chips", 1))
@@ -2209,3 +2210,39 @@ def pack_layer_from_mixed_store(
         "per_chip_bytes": per_chip_bytes,
         "total_bytes": per_chip_bytes * chips,
     }
+
+
+def pack_layer_tp4i_from_mixed_store(
+    device,
+    tp4i_prefix=None,
+    *,
+    ep4_slice_prefixes=None,
+    mckp_prefix=None,
+    H: int = 1536,
+    I_full: int = 7168,
+    E: int = 512,
+    chips: int = 4,
+    gu_ps: Optional[int] = None,
+    dn_cpb: int = 6,
+    max_banks: Optional[int] = None,
+    act_mode: str = "clamped_relu2",
+    alloc_inv_sxd: bool = False,
+) -> dict:
+    """Delegate TP4_I width-sharded layer loading to `tt_strata.kernels.strata_moe_tp4i`."""
+    from tt_strata.kernels.strata_moe_tp4i import pack_layer_tp4i_from_mixed_store as _pack_tp4i
+
+    return _pack_tp4i(
+        device,
+        tp4i_prefix,
+        ep4_slice_prefixes=ep4_slice_prefixes,
+        mckp_prefix=mckp_prefix,
+        H=H,
+        I_full=I_full,
+        E=E,
+        chips=chips,
+        gu_ps=gu_ps,
+        dn_cpb=dn_cpb,
+        max_banks=max_banks,
+        act_mode=act_mode,
+        alloc_inv_sxd=alloc_inv_sxd,
+    )

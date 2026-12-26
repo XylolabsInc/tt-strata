@@ -11,7 +11,7 @@ with trace-safe in-place state updates:
                   L2-norm Q/K, bounded log-decay >= -20, fp32 sigmoid beta, gated RMSNorm)
   - BlackholeDSAMQA + BlackholeLightningIndexer (NoPE Sparse MQA, n_kv_heads=1, hd=256, topk=2048)
   - BlackholeLatentRouter (100% on-NPU sigmoid+bias top-10 router supporting "logit" and "score" bias spaces)
-  - BlackholeFlashStrataMoE (4-slice Strata S2_K/S3_K EP4 Shortcut Latent MoE, act_mode="clamped_relu2")
+  - BlackholeFlashStrataMoE (Strata S2_K/S3_K EP4 or TP4_I Shortcut Latent MoE, act_mode="clamped_relu2")
   - BlackholeNanoLosslessMoE (100% lossless bfloat8_b EP4 Shortcut Latent MoE via tensix-kernels moe_relu2)
 """
 
@@ -1340,7 +1340,7 @@ class BlackholeLatentRouter:
 
 
 class BlackholeFlashStrataMoE:
-    """Shortcut Latent MoE for NemoChonk-Flash-422B (4 x I_sub=1792 Strata S2_K/S3_K EP4 slices)."""
+    """Shortcut Latent MoE for NemoChonk-Flash-422B (4-slice EP4 or 1-slice TP4_I Strata S2_K/S3_K)."""
 
     def __init__(
         self,
@@ -1364,14 +1364,19 @@ class BlackholeFlashStrataMoE:
         latent_fmt: str = "bfp8",
         shared_fmt: str = "bfp8",
         gu_exp_cpb: int = 5,
+        sharding: str = "ep",
     ):
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
+        assert sharding in ("ep", "tp4_i"), f"Unsupported sharding={sharding!r}"
         self.dev = dev
         self.chips = int(chips)
         self.h128 = h128
         self.p_slices = list(p_slices)
+        self.sharding = sharding
+        if self.sharding == "tp4_i":
+            assert len(self.p_slices) == 1, f"TP4_I expects 1 per-chip slice, got {len(self.p_slices)}"
         self.k = int(top_k)
         self.clamp_scale = float(clamp_scale)
         self.eps = float(eps)
