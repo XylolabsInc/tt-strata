@@ -29,7 +29,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
-from .prompt_pieces import PROMPT_LENGTHS, attend_paged, one_row, paged_prefill_tables, prefill_rope, prompt_pieces, warm_up_steps
+from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
 from .trace_stats import trace_stats
 
 _paths.ensure_kernels_on_path()
@@ -497,6 +497,7 @@ class GlimmerStrataHost:
         self.prefill_mode = prefill_mode
         self.use_trace = use_trace
         self._trace = self._trace_out = None
+        self._trace_ready = False
         self._trace_in = ()
         self._trace_failed = False
         self._trace_replays = 0
@@ -646,58 +647,68 @@ class GlimmerStrataHost:
             ttnn.deallocate(out)
 
     def warm_up_steps(self):
-        if self._trace is not None:
-            yield "releasing the previous decode trace", self.release_trace
+        self._trace_ready = False  # the steps below build the kernels of the step without a trace
         yield from warm_up_steps(
             reset=self.reset_states, prefill=lambda ids: self.prefill(ids)[0],
             decode=lambda tok, pos: self.decode_step(tok, pos)[0], limit=self.max_seq - 1, vocab=self.vocab,
         )
         if self.use_trace and not self._trace_failed:
-            yield "recording the decode trace", self._capture_decode
+            yield "recording the decode trace", self._try_trace
 
-    def _capture_decode(self) -> None:
+    def _try_trace(self) -> None:
+        """Decode twice without and twice with a trace. From here on every answer records its own."""
+        token, _ = self.prefill([1])
+        first, _ = self._decode_eager(token, 1)
+        second, _ = self._decode_eager(first, 2)
+        self._decode_eager(second, 3, return_logits=True)  # The padded-vocabulary fallback uses the full head.
+        self._trace_ready = True
+        token, _ = self.prefill([1])
+        try:
+            got = self.decode_step(token, 1)[0]
+            if not self._trace_failed and (got, self.decode_step(got, 2)[0]) != (first, second):
+                raise RuntimeError("decode trace disagrees with eager warm-up")
+        except _DecodeTraceError:
+            raise
+        except Exception as exc:
+            self._give_up_trace(exc)
+        self._trace_replays = 0
+        self.reset_states()
+
+    def _record_step(self, tok_id: int, pos_int: int) -> tuple[int, None]:
+        """One decode step on the trace's own inputs, then its recording, which computes nothing."""
         import ttnn
 
+        self._trace_in = self._decode_inputs(tok_id, pos_int, device=True)
+        h, out, picked = self._decode_body(*self._trace_in)
         try:
-            # Later prefill pieces retain these tables. Allocate them before recording decode scratch addresses.
-            piece = PROMPT_LENGTHS[-1]
-            for start in range(piece, self.max_seq, piece):
-                for lay in self.layers:
-                    paged_prefill_tables(lay["attn"].kv, start)
-
-            token, _ = self.prefill([1])
-            self._trace_in = self._decode_inputs(token, 1, device=True)
-            h, out, picked = self._decode_body(*self._trace_in)
-            try:
-                expected, _ = self._read_lm_head(h, out, picked)
-                if picked:
-                    self._lm_head_next(h, return_logits=True)  # The padded-vocabulary fallback uses the full head.
-            finally:
-                ttnn.deallocate(out)
-                ttnn.deallocate(h)
+            token, _ = self._read_lm_head(h, out, picked)
+        finally:
+            ttnn.deallocate(out)
+            ttnn.deallocate(h)
+        try:
             ttnn.synchronize_device(self.dev, cq_id=0)
-
             self._trace = ttnn.begin_trace_capture(self.dev, cq_id=0)
             try:
                 self._trace_out = self._decode_body(*self._trace_in)
             finally:
                 ttnn.end_trace_capture(self.dev, self._trace, cq_id=0)
-
-            token, _ = self.prefill([1])
-            if self._replay_decode(token, 1)[0] != expected:
-                raise RuntimeError("decode trace disagrees with eager warm-up")
         except Exception as exc:
-            self._trace_failed = True
-            message = str(exc).split("\n", 1)[0] or type(exc).__name__
-            print(f"[glimmer_strata] TRACE FALLBACK -> EAGER: {message}", flush=True)
-            # Recording can fail before Metal leaves capture mode. Such a queue needs to be reopened.
-            if ttnn.is_trace_capture_active(self.dev):
-                raise _DecodeTraceError from exc
-            try:
-                self.release_trace()
-            except Exception as cleanup_error:
-                raise _DecodeTraceError from cleanup_error
-        self.reset_states()
+            self._give_up_trace(exc)
+        return token, None
+
+    def _give_up_trace(self, exc: Exception) -> None:
+        import ttnn
+
+        self._trace_failed = True
+        message = str(exc).split("\n", 1)[0] or type(exc).__name__
+        print(f"[glimmer_strata] TRACE FALLBACK -> EAGER: {message}", flush=True)
+        # Recording can fail before Metal leaves capture mode. Such a queue needs to be reopened.
+        if ttnn.is_trace_capture_active(self.dev):
+            raise _DecodeTraceError from exc
+        try:
+            self.release_trace()
+        except Exception as cleanup_error:
+            raise _DecodeTraceError from cleanup_error
 
     def release_trace(self) -> None:
         import ttnn
@@ -763,6 +774,7 @@ class GlimmerStrataHost:
     def prefill(self, ids: list[int], *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
         import ttnn
 
+        self.release_trace()  # A replay writes to addresses that the prompt may use.
         self.reset_states()
         *earlier, (start, n, t_pad) = prompt_pieces(len(ids), self.max_seq)
         for first, count, rows in earlier:
@@ -848,12 +860,16 @@ class GlimmerStrataHost:
         return self._read_lm_head(*self._trace_out)
 
     def decode_step(self, tok_id: int, pos_int: int, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
-        import ttnn
-
-        if self._trace is not None and not return_logits:
+        if self._trace_ready and not self._trace_failed and not return_logits:
+            if self._trace is None:
+                return self._record_step(tok_id, pos_int)
             result = self._replay_decode(tok_id, pos_int)
             self._trace_replays += 1
             return result
+        return self._decode_eager(tok_id, pos_int, return_logits=return_logits)
+
+    def _decode_eager(self, tok_id: int, pos_int: int, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+        import ttnn
 
         h = self._embed_normed([tok_id], pad_to_tile=False)
         cur_pos_i32, pos_u32 = self._decode_positions(pos_int, device=True)

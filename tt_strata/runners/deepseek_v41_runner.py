@@ -1442,6 +1442,7 @@ class DeepSeekV41StrataHost:
             )
 
     def _prefill(self, token_ids: list[int]) -> int:
+        self._decode_trace.begin_prompt()
         *earlier, (start, _, rows) = prompt_pieces(len(token_ids), self.max_seq, PIECES)
         for first, count, piece_rows in earlier:
             self._prefill_step(token_ids[first:first + count], first, piece_rows, last=False)
@@ -1566,9 +1567,7 @@ class DeepSeekV41StrataHost:
         return self._head_output(self._decode_layers(h0, 0, decode=inputs))
 
     def _decode_step(self, tok_id: int, pos: int) -> int:
-        if self._decode_trace.traces:
-            return self._decode_trace.replay(tok_id, pos)
-        return self._decode_eager(tok_id, pos)
+        return self._decode_trace.step(tok_id, pos, self._decode_eager)
 
     def generate(self, prompt_ids: list[int], *, max_new: int = 128, stop_ids: set[int] | None = None) -> tuple[list[int], dict]:
         import ttnn

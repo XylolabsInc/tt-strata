@@ -1065,6 +1065,7 @@ class Intellect4StrataHost:
     def prefill(self, ids: list[int]) -> int:
         import ttnn
 
+        self._decode_trace.begin_prompt()
         self.reset_states()
         *earlier, (start, real_n, t_pad) = prompt_pieces(len(ids), self.max_seq)
         for first, count, rows in earlier:
@@ -1139,9 +1140,7 @@ class Intellect4StrataHost:
         return head_output(self, self._decode_layers(inputs.ids, e, 0, decode=inputs))
 
     def decode_step(self, tok_id: int, pos_int: int) -> int:
-        if self._decode_trace.traces:
-            return self._decode_trace.replay(tok_id, pos_int)
-        return self._decode_eager(tok_id, pos_int)
+        return self._decode_trace.step(tok_id, pos_int, self._decode_eager)
 
     def generate(self, prompt_ids: list[int], max_new_tokens: int = 128, eos_ids: set[int] | None = None) -> tuple[list[int], dict]:
         eos = eos_ids or set()

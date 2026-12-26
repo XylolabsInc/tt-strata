@@ -133,25 +133,34 @@ def test_trace_inputs_capture_replay_and_reset(tt):
     trace = host._decode_trace
     for _, step in host.warm_up_steps():
         step()
-    assert len(trace.traces) == 2
     begin = tt.events.index("begin")
     assert tt.events[begin:begin + 3] == ["begin", "body", "end"]
     assert "allocate" not in tt.events[begin:]
+    assert trace._trace_replays == 0
+
+    def eager(tok, pos):
+        raise AssertionError("the fixed step has to be used")
+
+    trace.begin_prompt()
+    assert not trace.traces
+    tt.events.clear()
+    assert trace.step(70, 1, eager) == 70
+    assert [e for e in tt.events if e in ("begin", "end", "body", "read", "replay")] == ["body", "read", "begin", "body", "end"]
     tt.events.clear()
 
-    assert trace.replay(71, 2) == 71
+    assert trace.step(71, 2, eager) == 71
     inputs = trace.inputs[trace.key(2)]
     assert int(inputs.groups[4].row[0]) == 1024
     assert int(inputs.groups[4].tail_row[0]) == 2
     assert int(inputs.groups[4].previous.flatten()[0]) == 0
     assert float(inputs.groups[4].mask.flatten()[0]) < 0
-    assert trace.replay(72, 3) == 72
+    assert trace.step(72, 3, eager) == 72
     assert int(inputs.groups[4].row[0]) == 0
     assert float(inputs.groups[4].mask.flatten()[0]) == 0
-    assert trace.replay(73, 127) == 73
+    assert trace.step(73, 127, eager) == 73
     assert int(inputs.groups[128].row[0]) == 0
     assert int(inputs.first[2]) == 128
-    assert trace.replay(74, 159) == 74
+    assert trace.step(74, 159, eager) == 74
     assert int(inputs.first[2]) == 160
     assert int(inputs.end[2]) == 320
     assert int(inputs.kv_row[0]) == 287
@@ -159,16 +168,40 @@ def test_trace_inputs_capture_replay_and_reset(tt):
     assert tt.events.count("replay") == 4
     assert tt.events.count("read") == 4
 
-    ids = tuple(trace.traces.values())
-    host.reset()
+    # The next prompt finds no trace, and a larger cache replaces the trace of the smaller one.
+    trace.begin_prompt()
+    assert not trace.traces and tt.events[-1] == "release"
     host.prefill([18, 19, 20])
-    assert trace.replay(75, 3) == 75
-    assert tuple(trace.traces.values()) == ids
-    assert trace.stats(0)["trace_replays"] == 5
-    assert trace.replay(76, 2051) == 76
+    assert trace.step(75, 3, eager) == 75
+    before = trace._trace_replays
+    assert trace.step(76, 4, eager) == 76 and trace._trace_replays == before + 1
+    assert trace.step(77, 2051, eager) == 77
+    assert tuple(trace.traces) == (trace.key(2051),)
     assert trace.inputs[trace.key(2051)].groups[4].capacity == 1024
     trace.release()
-    assert tt.events.count("release") == 2
+    assert not trace.traces and not trace.inputs
+
+
+def test_failed_recording_keeps_the_fixed_step_until_the_answer_ends(tt, capsys):
+    host = Host(tt, 4096, {4: 1024})
+    trace = host._decode_trace
+    for _, step in host.warm_up_steps():
+        step()
+    calls = []
+
+    def eager(tok, pos):
+        calls.append(pos)
+        return tok
+
+    trace.begin_prompt()
+    tt.fail = "region"
+    tt.events.clear()
+    assert [trace.step(5, pos, eager) for pos in (3, 4, 5)] == [5, 5, 5]
+    assert calls == [] and tt.events.count("replay") == 0 and tt.events.count("read") == 3
+    assert "TRACE FALLBACK -> EAGER" in capsys.readouterr().out
+    trace.begin_prompt()
+    assert not trace.inputs
+    assert trace.step(5, 3, eager) == 5 and calls == [3]
 
 
 def test_compressed_capacity_borders(tt):
@@ -180,7 +213,7 @@ def test_compressed_capacity_borders(tt):
     capacity = ((512, 512), (1024, 512), (1024, 512), (2048, 512), (2048, 1024),
                 (2048, 1024), (4096, 1024), (4096, 2048))
     for pos, sizes in zip(positions, capacity):
-        assert trace.replay(7, pos) == 7
+        assert trace.step(7, pos, None) == 7
         groups = trace.inputs[trace.key(pos)].groups
         assert tuple(g.capacity for g in groups.values()) == sizes
         for rate, group in groups.items():

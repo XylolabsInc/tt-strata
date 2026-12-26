@@ -251,6 +251,7 @@ class CompressedDecode:
         self.window, self.width, self.rates, self.overlap = window, width, sorted(rates.items()), overlap
         self.inputs, self.outputs, self.traces = {}, {}, {}
         self._trace_failed = False
+        self._on_fixed_step = False
         self._trace_replays = 0
         self.warming_head = False
 
@@ -273,6 +274,67 @@ class CompressedDecode:
     def _write(self, tok, pos, inputs):
         inputs.write(pos)
         self.host._write_decode_token(inputs, tok, pos)
+
+    def begin_prompt(self):
+        """Drop the traces before a prompt allocates anything: a replay writes to addresses that are free again by now."""
+        self.forget()
+        self._on_fixed_step = False
+        if self._trace_failed and self.inputs:
+            self.release()
+
+    def step(self, tok, pos, eager):
+        """One decode step. Records a trace at the first step of an answer and at each larger cache, and replays it after."""
+        if not self.inputs:
+            return eager(tok, pos)
+        if self.key(pos) in self.traces:
+            return self.replay(tok, pos)
+        if self._trace_failed and not self._on_fixed_step:
+            return eager(tok, pos)
+        # From here to the end of the answer the fixed buffers hold the open groups, so `eager` can't take over any more.
+        self._on_fixed_step = True
+        self.forget()
+        token = self.run(tok, pos)
+        if not self._trace_failed:
+            try:
+                self._record(self.key(pos))
+            except Exception as exc:
+                self._trace_failed = True
+                _log_fallback(self.host, exc)
+                import ttnn
+
+                if ttnn.is_trace_capture_active(self.host.dev):
+                    raise DecodeTraceError from exc
+                self.forget()
+        return token
+
+    def _record(self, caps):
+        """Record the step whose kernels a run has just built. Recording computes nothing."""
+        import ttnn
+
+        dev = self.host.dev
+        ttnn.synchronize_device(dev, cq_id=0)
+        dev.set_program_cache_misses_allowed(False)
+        try:
+            tid = self.traces[caps] = ttnn.begin_trace_capture(dev, cq_id=0)
+            try:
+                self.outputs[caps] = self.host._decode_body(self.inputs[caps])
+            finally:
+                ttnn.end_trace_capture(dev, tid, cq_id=0)
+        finally:
+            dev.set_program_cache_misses_allowed(True)
+
+    def forget(self):
+        """Release the traces and their outputs. Inputs and tails keep their buffers."""
+        import ttnn
+
+        if self.traces:
+            ttnn.synchronize_device(self.host.dev, cq_id=0)
+        for tid in self.traces.values():
+            ttnn.release_trace(self.host.dev, tid)
+        self.traces.clear()
+        for out in self.outputs.values():
+            free_head(out)
+        self.outputs.clear()
 
     def replay(self, tok, pos):
         import ttnn
@@ -297,7 +359,7 @@ class CompressedDecode:
         import ttnn
 
         host, dev = self.host, self.host.dev
-        if host.max_seq <= 1:
+        if host.max_seq <= 2:
             return
         try:
             host._prepare_decode()
@@ -315,22 +377,16 @@ class CompressedDecode:
                     free_head(out)
                 ttnn.synchronize_device(dev, cq_id=0)
             if record:
-                prompt = [1] * min(3, host.max_seq - 1)
+                for caps in self.inputs:  # every width must fit into the trace region
+                    self._record(caps)
+                    self.forget()
+                prompt = [1] * min(3, host.max_seq - 2)
                 reset()
-                expected = eager(prefill(prompt), len(prompt))
+                first = eager(prefill(prompt), len(prompt))
+                expected = first, eager(first, len(prompt) + 1)
                 reset()
-                ttnn.synchronize_device(dev, cq_id=0)
-                dev.set_program_cache_misses_allowed(False)
-                try:
-                    for caps, inputs in self.inputs.items():
-                        tid = self.traces[caps] = ttnn.begin_trace_capture(dev, cq_id=0)
-                        try:
-                            self.outputs[caps] = host._decode_body(inputs)
-                        finally:
-                            ttnn.end_trace_capture(dev, tid, cq_id=0)
-                finally:
-                    dev.set_program_cache_misses_allowed(True)
-                if self.replay(prefill(prompt), len(prompt)) != expected:
+                first = self.step(prefill(prompt), len(prompt), eager)
+                if (first, self.step(first, len(prompt) + 1, eager)) != expected or not self._trace_replays:
                     raise RuntimeError("replay disagrees with eager decode at warm-up")
                 self._trace_replays = 0
         except Exception as exc:
@@ -347,16 +403,7 @@ class CompressedDecode:
         reset()
 
     def release(self):
-        import ttnn
-
-        if self.traces:
-            ttnn.synchronize_device(self.host.dev, cq_id=0)
-        for tid in self.traces.values():
-            ttnn.release_trace(self.host.dev, tid)
-        self.traces.clear()
-        for out in self.outputs.values():
-            free_head(out)
-        self.outputs.clear()
+        self.forget()
         for inputs in self.inputs.values():
             inputs.release()
         self.inputs.clear()

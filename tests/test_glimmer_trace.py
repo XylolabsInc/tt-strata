@@ -42,12 +42,13 @@ def glimmer(monkeypatch):
     host.dev, host.chips, host.vocab, host.max_seq, host.use_trace = dev, 4, 256, 768, True
     host._trace = host._trace_out = None
     host._trace_in = ()
-    host._trace_failed = False
+    host._trace_failed = host._trace_ready = False
     host._trace_replays = 0
     kv = SimpleNamespace(k=k, v=v)
     host.layers = [{"attn": SimpleNamespace(kv=kv, reset=lambda: events.reset(k, v))}]
 
     def prefill(ids):
+        host.release_trace()  # as the real prefill does first
         events.prefill(ids)
         host.reset_states()
         return 9, None
@@ -61,7 +62,6 @@ def glimmer(monkeypatch):
     host._read_lm_head.return_value = (9, None)
     host._embed_normed = events.embed_eager
     host._decode_layers = events.layers_eager
-    monkeypatch.setattr(runner, "paged_prefill_tables", events.pages)
     monkeypatch.setattr(runner, "warm_up_steps", lambda **_: [("existing shapes", events.warm_shapes)])
     return host, events
 
@@ -75,10 +75,10 @@ def test_capture_order_and_replay_inputs(glimmer):
     for _, run in host.warm_up_steps():
         run()
     calls = [c[0] for c in events.mock_calls]
-    assert calls[:5] == ["warm_shapes", "pages", "prefill", "reset", "body"]
+    assert calls[:3] == ["warm_shapes", "prefill", "reset"]
     begin = calls.index("begin")
-    assert calls[begin - 1:begin + 7] == ["sync", "begin", "body", "end", "prefill", "reset", "write", "write"]
-    assert calls[begin + 7:] == ["write", "replay", "read", "reset"]
+    assert calls[begin - 5:begin + 3] == ["body", "read", "free", "free", "sync", "begin", "body", "end"]
+    assert calls[begin + 3:] == ["write"] * 3 + ["replay", "read", "reset"]
     events.begin.assert_called_once_with(host.dev, cq_id=0)
     events.end.assert_called_once_with(host.dev, 0, cq_id=0)
     events.body.assert_has_calls([call(*host._trace_in), call(*host._trace_in)])
@@ -100,26 +100,32 @@ def test_capture_order_and_replay_inputs(glimmer):
     assert host._trace_replays == 2
 
 
-def test_reset_in_place_and_release_before_rewarming(glimmer):
+def test_every_answer_records_its_own_trace(glimmer):
     host, events = glimmer
     for _, run in host.warm_up_steps():
         run()
-    kv = host.layers[0]["attn"].kv
-    buffers = (kv.k, kv.v, *host._trace_in)
-    events.reset_mock()
-    _, stats = host.generate([1, 2, 3], max_new_tokens=3)
-    assert stats["trace"] and stats["trace_replays"] == 2
-    events.reset.assert_called_once_with(*buffers[:2])
-    events.release.assert_not_called()
-    assert all(a is b for a, b in zip(buffers, (kv.k, kv.v, *host._trace_in)))
+    for _ in range(2):
+        events.reset_mock()
+        _, stats = host.generate([1, 2, 3], max_new_tokens=4)
+        assert stats["trace"] and stats["trace_replays"] == 2
+        calls = [c[0] for c in events.mock_calls]
+        # The trace of the answer before is gone before the prompt allocates anything.
+        assert calls.index("release") < calls.index("prefill") < calls.index("begin") < calls.index("replay")
+        assert calls.count("release") == calls.count("begin") == 1
+        events.embed_eager.assert_not_called()
 
-    events.reset_mock()
+
+def test_recording_that_fails_in_an_answer_goes_on_without_a_trace(glimmer, capsys):
+    host, events = glimmer
     for _, run in host.warm_up_steps():
         run()
-    calls = [c[0] for c in events.mock_calls]
-    assert calls.index("release") < calls.index("warm_shapes") < calls.index("begin")
-    events.release.assert_called_once_with(host.dev, 0)
-    assert host._trace is not None
+    events.reset_mock()
+    events.end.side_effect = RuntimeError("region full")
+    ids, stats = host.generate([1, 2], max_new_tokens=4)
+    assert ids == [9, 9, 9, 9]
+    assert stats["trace_fallback"] and stats["trace_replays"] == 0
+    assert events.embed_eager.call_count == 2 and events.replay.call_count == 0
+    assert "TRACE FALLBACK -> EAGER: region full" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("failure", ["begin", "body", "end", "replay"])
@@ -140,6 +146,8 @@ def test_capture_failure_falls_back_once(glimmer, capsys, failure):
         assert calls.index("end") < calls.index("release")
     assert events.mock_calls[-1][0] == "reset"
 
+    events.embed_eager.reset_mock()
+    events.layers_eager.reset_mock()
     ids, stats = host.generate([1, 2], max_new_tokens=3)
     assert ids == [9, 9, 9]
     assert not stats["trace"] and stats["trace_requested"] and stats["trace_fallback"] and stats["trace_replays"] == 0
