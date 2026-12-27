@@ -63,35 +63,9 @@ ANS7 = [
 
 
 def _encode_chat(tok, msgs: list[dict[str, str]], *, enable_thinking: bool = False) -> list[int]:
-    if getattr(tok, "chat_template", None):
-        try:
-            try:
-                out = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=enable_thinking)
-            except TypeError:
-                out = tok.apply_chat_template(msgs, add_generation_prompt=True)
-            if isinstance(out, list):
-                return [int(x) for x in out]
-            if hasattr(out, "input_ids"):
-                ids = out.input_ids
-                return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
-            if isinstance(out, dict) and "input_ids" in out:
-                ids = out["input_ids"]
-                return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
-            return [int(x) for x in tok.encode(str(out), add_special_tokens=False)]
-        except Exception:
-            pass
-    parts = ["<｜begin▁of▁sentence｜>"]
-    for m in msgs:
-        role = m.get("role", "user")
-        content = m.get("content", "")
-        if role == "system":
-            parts.append(f"<｜system｜>{content}</｜system｜>")
-        elif role == "assistant":
-            parts.append(f"<｜Assistant｜>{content}<｜end▁of▁sentence｜>")
-        else:
-            parts.append(f"<｜User｜>{content}")
-    parts.append("<｜Assistant｜></think>\n")
-    return [int(x) for x in tok.encode("".join(parts), add_special_tokens=False)]
+    return tok.apply_chat_template(
+        msgs, tokenize=True, return_dict=False, add_generation_prompt=True, enable_thinking=enable_thinking,
+    )
 
 
 def _to_dev_rep(dev, t: torch.Tensor, chips: int, *, dtype=None, layout=None, mc=None):
@@ -1670,6 +1644,8 @@ class _PowerSampler:
 
 
 def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host: str, port: int) -> None:
+    from jinja2 import TemplateError
+
     lock = threading.Lock()
     stop_ids = {int(tok.eos_token_id)} if tok.eos_token_id is not None else set()
 
@@ -1699,7 +1675,10 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
             req = json.loads(self.rfile.read(n).decode("utf-8"))
             msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "Hello")}]
             max_new = int(req.get("max_tokens", 128))
-            pids = _encode_chat(tok, msgs)
+            try:
+                pids = _encode_chat(tok, msgs)
+            except (TypeError, ValueError, TemplateError) as exc:
+                return self._send(400, {"error": str(exc)})
             with self.server.trace_request(lock, DecodeTraceError, release=host_runner._decode_trace.forget) as ready:
                 if not ready:
                     return self._send(503, {"error": "decoder unavailable"})
@@ -1750,6 +1729,8 @@ def main() -> None:
     if not args.bf16_embedding:
         _ = store.packed_embedding
     tok = AutoTokenizer.from_pretrained(str(args.store), trust_remote_code=False)
+    if not tok.chat_template:
+        ap.error("The store must contain DeepSeek-V4.1's chat_template.jinja")
     stop_ids = {int(tok.eos_token_id)} if tok.eos_token_id is not None else set()
     engram_prov = HostMmapEngramProvider(store.cfg, tok, args.engram_dir, max_seq=args.max_seq) if args.engram_dir else None
 
