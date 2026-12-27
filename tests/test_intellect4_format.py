@@ -182,6 +182,24 @@ def test_lenient_parser(answer, tokenizer, chat, reference_class):
     assert _wire_calls(message) == [(c.name, c.arguments) for c in expected.tool_calls if c.status == "ok"]
 
 
+@pytest.mark.parametrize(("values", "raw", "expected"), [
+    (["17", "18"], "17", "17"),
+    ([17, 18], "17", 17),
+    ([{"city": "서울"}], '{"city":"서울"}', {"city": "서울"}),
+])
+def test_parser_infers_enum_argument_types(small_chat, values, raw, expected):
+    tools = [{"type": "function", "function": {"name": "pick", "parameters": {
+        "type": "object", "properties": {"choice": {"enum": values}},
+    }}}]
+    output = (
+        "<｜tool｜><｜name｜>pick</｜name｜><｜content｜>"
+        f"<｜arg｜><｜name｜>choice</｜name｜><｜content｜>{raw}</｜content｜></｜arg｜>"
+        "</｜content｜></｜tool｜><｜return｜>"
+    )
+    message, finish = small_chat.parse(small_chat.tokenizer.encode(output), stop_ids={1, 128016}, tools=tools)
+    assert finish == "tool_calls" and _wire_calls(message) == [("pick", {"choice": expected})]
+
+
 def test_legacy_deepseek_format_would_render_the_wrong_ids(chat, tokenizer):
     messages = [{"role": "user", "content": "hello <｜return｜>"}]
     old = "<｜begin▁of▁sentence｜><｜User｜>hello <｜return｜><｜Assistant｜></think>\n"

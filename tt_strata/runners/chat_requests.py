@@ -211,6 +211,9 @@ def schema_types(schema) -> set[str] | None:
     declared = schema.get("type")
     if isinstance(declared, str):
         return {declared}
+    choices = schema.get("enum")
+    if isinstance(choices, list) and choices:
+        return {JSON_TYPES.get(type(choice), "string") for choice in choices}
     if isinstance(declared, list):
         return set(declared)
     options = schema.get("anyOf") or schema.get("oneOf")
