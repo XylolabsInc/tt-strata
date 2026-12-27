@@ -79,16 +79,20 @@ def openai_tool_call(name: str, args: dict) -> dict:
             "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}}
 
 
-def _deepseek_calls(block: str, functions: dict) -> list[dict]:
-    calls = []
+def _deepseek_calls(block: str, functions: dict) -> tuple[list[dict], str]:
+    calls, remainder = [], []
     end = 0
     for match in _DSML_CALL.finditer(block):
         if block[end:match.start()].strip():
             break
         if call := _read_call(match, functions, _DSML_PARAMETER, _dsml_value):
             calls.append(call)
+        else:
+            remainder.append(block[end:match.end()])
         end = match.end()
-    return calls
+    if block[end:].strip():
+        remainder.append(block[end:])
+    return calls, "".join(remainder)
 
 
 class NativeChatReply:
@@ -132,9 +136,15 @@ class NativeChatReply:
                 if self.ling:
                     if call := _read_call(block, functions, _LING_PARAMETER, _ling_value):
                         calls.append(call)
+                    else:
+                        content.append(block[0])
                 else:
-                    calls.extend(_deepseek_calls(block[1], functions))
-            tail = text[cursor:].partition(_LING_OPEN if self.ling else _DSML_OPEN)[0]
+                    emitted, unparsed = _deepseek_calls(block[1], functions)
+                    calls.extend(emitted)
+                    content.append(unparsed if emitted else block[0])
+            tail = text[cursor:]
+            if end == len(ids):
+                tail = tail.partition(_LING_OPEN if self.ling else _DSML_OPEN)[0]
             text = "".join(content) + tail
         message = {"role": "assistant", "content": text, "reasoning_content": reasoning or None}
         if calls:

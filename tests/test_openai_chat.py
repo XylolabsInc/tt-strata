@@ -86,8 +86,27 @@ def test_native_incomplete_tool_call_is_held_and_unregistered_tools_are_ignored(
     reply, finish = parser.parse(tokenizer.encode("Visible." + tail), {STOP}, FUNCTIONS, thinking_open=False)
     assert finish == "length" and reply["content"] == "Visible."
     assert "tool_calls" not in reply
-    reply, _ = parser.parse([*tokenizer.encode(markup), STOP], {STOP}, {"other": {}}, thinking_open=False)
-    assert "tool_calls" not in reply
+    reply, finish = parser.parse([*tokenizer.encode(markup), STOP], {STOP}, {"other": {}}, thinking_open=False)
+    assert finish == "stop" and reply["content"] == markup and "tool_calls" not in reply
+
+
+@pytest.mark.parametrize(("ling", "opener"), [(False, "<｜DSML｜ calls>"), (True, "<tool_call>")])
+def test_native_completed_text_keeps_literal_tool_markers(ling, opener):
+    tok = SmallTokenizer()
+    text = f"Use {opener} tags in the example."
+    reply, finish = NativeChatReply(tok, ling=ling).parse(
+        [*tok.encode(text), STOP], {STOP}, FUNCTIONS, thinking_open=False,
+    )
+    assert finish == "stop" and reply["content"] == text and "tool_calls" not in reply
+
+
+def test_deepseek_keeps_unknown_invocations_next_to_a_valid_call():
+    tok = SmallTokenizer()
+    unregistered = '<｜DSML｜ invoke name="example"></｜DSML｜ invoke>'
+    markup = DSML.replace("</｜DSML｜ calls>", unregistered + "</｜DSML｜ calls>")
+    reply, finish = NativeChatReply(tok).parse([*tok.encode(markup), STOP], {STOP}, FUNCTIONS, thinking_open=False)
+    assert finish == "tool_calls" and unregistered in reply["content"]
+    _assert_calls(reply)
 
 
 def test_ling_generation_itself_reserves_a_context_position():
