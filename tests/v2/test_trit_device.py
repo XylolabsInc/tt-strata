@@ -10,10 +10,12 @@ import os
 import struct
 from collections import defaultdict
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from tt_strata.kernels.v2 import trit
 
@@ -137,9 +139,8 @@ def route_plan(arrays, ep, k, rank):
     pairs = [tuple(int(a[r, e]) for a in codec) for e, r in enumerate(owner)]
     local = [int(e) for e in np.flatnonzero(owner == rank)]
     remote = [int(e) for e in np.flatnonzero(owner != rank)]
-    trits = [e for e in local if pairs[e] == (4, 4)]
-    wings = [e for e in local if pairs[e] != (4, 4)]
-    choices = (trits + wings) if trits else local
+    codec = trit.CODEC_S15_5TRIT
+    choices = sorted(local, key=lambda e: pairs[e].count(codec), reverse=True)
     mixed = []
     covered_gu, covered_dn = set(), set()
     for _ in range(k):
@@ -194,6 +195,7 @@ def case_plan(k, picks, remote, mixed, stage, abbreviated=False):
         for n in ((2, k) if abbreviated else (0, 1, 2, 4, k)):
             ids = picks[:n] + remote[:k-n]
             yield f"d{n}", [ids], 0.11
+        yield "d-multi", [picks[:k]], 0.11
         yield "d-mixed", [mixed[::2] + mixed[1::2]], 10.0
         if not abbreviated:
             yield "d-mixed-reverse", [mixed[::-1]], 0.11
@@ -285,19 +287,15 @@ def watcher_config(program, role, cache):
     prefix = role.removesuffix("_READER")
     images = defaultdict(list)
     for case in cache.glob("tt-metal-cache*/kernels/Kernel_Source_Code/*"):
-        for name in ("kernel_includes.hpp", "chlkc_math.cpp"):
-            path = case / name
-            if not path.is_file():
-                continue
-            text = path.read_text()[:4096]
-            if "#define STRATA_TRIT_SFPU 1" not in text:
-                continue
-            if not any(f"#define {prefix}_{suffix} 1" in text for suffix in ("READER", "WRITER", "COMPUTE")):
-                continue
-            for risc in RISCS:
-                elf = case / risc / f"{risc}.elf.xip.elf"
-                if elf.is_file():
-                    images[risc].append(_load_bytes(elf))
+        sources = (case / name for name in ("kernel_includes.hpp", "chlkc_math.cpp"))
+        tags = tuple(f"#define {prefix}_{suffix} 1" for suffix in ("READER", "WRITER", "COMPUTE"))
+        if not any("#define STRATA_TRIT_SFPU 1" in text and any(tag in text for tag in tags)
+                   for text in (path.read_text()[:4096] for path in sources if path.is_file())):
+            continue
+        for risc in RISCS:
+            elf = case / risc / f"{risc}.elf.xip.elf"
+            if elf.is_file():
+                images[risc].append(_load_bytes(elf))
     if set(images) != set(RISCS) or any(len(values) != 1 for values in images.values()):
         raise RuntimeError(f"{role}: expected one Watcher link per RISC in a fresh per-model cache")
     cb_indices = [f.buffer_index for c in program.cbs for f in c.format_descriptors]
@@ -314,7 +312,7 @@ def watcher_config(program, role, cache):
 
 
 @contextmanager
-def observe_programs(dev, records, link_only, watcher_size=False):
+def observe_programs(dev, records, link_only, watcher_size=False, *, output_hook=None):
     import ttnn
     generic = ttnn.generic_op
     seen = set()
@@ -326,6 +324,16 @@ def observe_programs(dev, records, link_only, watcher_size=False):
             trits = "#define STRATA_TRIT_SFPU 1" in str(program.kernels[2].kernel_source)
             cbs = sum(cb.total_size for cb in program.cbs)
             ctas = [list(k.compile_time_args) for k in program.kernels]
+            if tag in ("STRATA_BMGU_READER", "STRATA_BMDN_READER"):
+                config = program.kernels[2].config
+                assert config.fp32_dest_acc_en and config.dst_full_sync_en
+                formats = {f.buffer_index: (f.page_size, cb.total_size)
+                           for cb in program.cbs for f in cb.format_descriptors}
+                assert formats[4] == (4096, 6 * 4096)
+                assert formats[13] == (1088, 16 * 1088)
+                assert not program.semaphores
+            if output_hook is not None:
+                output_hook(tag, tensors[-1])
             key = (tag, trits, cbs, tuple(map(tuple, ctas)))
             first = key not in seen
             if first:
@@ -350,12 +358,23 @@ def observe_programs(dev, records, link_only, watcher_size=False):
         ttnn.generic_op = generic
 
 
+def native_layer(dev, image):
+    from tt_strata.kernels import strata_moe as moe
+
+    options = {key: image.sidecar[key] for key in ("H", "I", "E", "dn_cpb")}
+    return moe.pack_layer_from_mixed_store(
+        dev, f"{image.prefix}.bin", chips=4, max_banks=8, alloc_inv_sxd=False, **options,
+    )
+
+
 def run_case(dev, P, h128, cfg, args, name, routes, limit, owner, *, link_only=False, clock=None):
     import ttnn
 
     from tt_strata.kernels import strata_moe as moe
     from tt_strata.kernels import strata_moe_prefill as pre
     k, dec_slots, pp_slots = cfg
+    if name == "d-multi":
+        dec_slots = 2
     H, intermediate = P["H"], P["I"]
     chips = args.chips
     ranks = list(range(4)) if chips == 4 else [args.rank]
@@ -428,17 +447,20 @@ def run_case(dev, P, h128, cfg, args, name, routes, limit, owner, *, link_only=F
     if is_decode:
         placements = [np.flatnonzero(owner[routes[0]] == rank).tolist() for rank in ranks]
         x_rot = run("fwht_in", lambda: moe.fwht128(dx, h128, memory_config=ttnn.L1_MEMORY_CONFIG))
-        h = run("gu", lambda: trit.gate_up(x_rot, P, di, dw, k, exp_cpb=dec_slots, swiglu_limit=limit,
+        h = run("gu", lambda: moe.gate_up(x_rot, P, di, dw, k, exp_cpb=dec_slots, swiglu_limit=limit,
                                          clamp_after_silu=args.late_clamp),
                 lambda t: tensor_words(t, chips, expert_slots=((k, intermediate), placements)))
         h_rot = run("fwht_out", lambda: moe.fwht128(h, h128, memory_config=ttnn.L1_MEMORY_CONFIG))
-        y = run("dn", lambda: trit.down(h_rot, P, di, k), lambda t: tensor_words(t, chips))
+        y = run("dn", lambda: moe.down(h_rot, P, di, k), lambda t: tensor_words(t, chips))
         for i, owned in enumerate(placements):
             if not owned and not link_only:
-                assert not np.any(arrays[f"dn-{i}"] & 0x7fff), (name, ranks[i], "nonowner output")
+                assert not np.any(arrays[f"dn-{i}"]), (name, ranks[i], "nonowner output")
         if chips == 4 and args.reduce:
             run("reduce", lambda: moe.reduce_sum_mesh(y, chips), lambda t: tensor_words(t, chips))
         details = {"local": [len(p) for p in placements]}
+        if name == "d-multi":
+            details["experts_per_gu_core"] = max((len(p) + dec_slots - 1) // dec_slots for p in placements)
+            assert details["experts_per_gu_core"] > 1
     else:
         cap = pre.mckp_bucket_capacity(P["E_loc"], k, pad)
         hdr, desc, bw = pre.bucket_local_experts(di, dw, P, T=T, k=k, max_buckets=cap)
@@ -447,18 +469,18 @@ def run_case(dev, P, h128, cfg, args, name, routes, limit, owner, *, link_only=F
         assert_buckets(hdr, desc, bw, expected, chips)
         rows = [32 * len(entries) for entries in expected]
         x_rot = run("fwht_in", lambda: pre._fwht128_batched_tile(dx, h128, rows_pad=pad, dim=H))
-        h = run("gub", lambda: trit.gate_up_batch(x_rot, P, hdr, desc, max_buckets=cap,
+        h = run("gub", lambda: pre._gate_up_mckp_batch(x_rot, P, hdr, desc, max_buckets=cap,
                                                        exp_cpb=pp_slots, swiglu_limit=limit),
                 lambda t: tensor_words(t, chips, rows=rows))
         h_rot = run("fwht_out", lambda: pre._fwht128_batched_tile(h, h128, rows_pad=cap * 32, dim=intermediate, tiled_output=True))
-        y = run("dnb", lambda: trit.down_batch(h_rot, P, hdr, desc, max_buckets=cap),
+        y = run("dnb", lambda: pre._down_mckp_batch(h_rot, P, hdr, desc, max_buckets=cap),
                 lambda t: tensor_words(t, chips, rows=rows))
         if not link_only:
             run("scatter", lambda: pre._scatter_add_buckets(y, hdr, desc, bw, T=T, t_pad=pad, H=H, max_buckets=cap),
                 lambda t: tensor_words(t, chips, rows=[T] * chips))
         if not link_only:
             for index, entries in enumerate(expected):
-                if not entries and np.any(arrays[f"scatter-{index}"] & 0x7fff):
+                if not entries and np.any(arrays[f"scatter-{index}"]):
                     raise RuntimeError(f"{name}: empty rank {ranks[index]} scattered a nonzero value")
         details = dict(capacity=cap, buckets=[[(eid, len(rows)) for eid, rows in b] for b in expected])
     for t in reversed(live):
@@ -498,7 +520,8 @@ def capture(args):
     dev.enable_program_cache()
     clock = None
     try:
-        P = trit.upload_image(dev, image, rank=args.rank if args.chips == 1 else None)
+        P = (trit.upload_image(dev, image, rank=args.rank) if args.chips == 1 else
+             native_layer(dev, image))
         layout = require_layout(P, args.model, args.layer, args.mode)
         h128 = moe.fwht128_matrix(dev)
         if args.clock_ticks:
@@ -581,6 +604,375 @@ def compare(args):
                 raise SystemExit(f"{name} missed {minimum:.3f}x gate")
 
 
+GUARD_WORD = 0x3F09
+
+
+def host_copy(dev, src, dst, chips):
+    import ttnn
+
+    mapper = {"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if chips > 1 else {}
+    host = ttnn.from_torch(src, dtype=dst.dtype, layout=dst.layout, **mapper)
+    ttnn.copy_host_to_device_tensor(host, dst, cq_id=0)
+
+
+class OutputGuards:
+    """Fill materialized expert outputs with a BF16 word before enqueue or replay."""
+
+    def __init__(self, dev, chips):
+        self.dev = dev
+        self.chips = chips
+        self.seed = True
+        self.host = {}
+
+    def observe(self, _role, output):
+        if self.seed:
+            self.fill(output)
+
+    def fill(self, output):
+        shape = tuple(output.shape)
+        if shape not in self.host:
+            self.host[shape] = torch.full(shape, GUARD_WORD, dtype=torch.int16).view(torch.bfloat16)
+        host_copy(self.dev, self.host[shape], output, self.chips)
+
+
+def release_loader(args):
+    if Path(os.environ.get("TT_METAL_SIMULATOR", "")).name != "libttsim_bh_x4.so":
+        raise RuntimeError("native loader checks require the four-rank simulator")
+    import ttnn
+
+    from tt_strata.kernels import strata_moe as moe
+    from tt_strata.kernels import strata_moe_prefill as pre
+
+    image = trit.read_image(args.store / "experts/layer_05.mckp")
+    os.environ["STRATA_TRIT_SFPU"] = "1"
+    bad_pack = {"trit_parts": ("gu", "dn"), "trit_layout": "unsupported"}
+    calls = (
+        lambda: moe.gate_up(None, bad_pack, None, None, 8),
+        lambda: moe.down(None, bad_pack, None, 8),
+        lambda: pre._gate_up_mckp_batch(None, bad_pack, None, None, max_buckets=1),
+        lambda: pre._down_mckp_batch(None, bad_pack, None, None, max_buckets=1),
+    )
+    with patch.object(ttnn, "generic_op", side_effect=AssertionError("enqueued an unsupported layout")) as enqueue:
+        for call in calls:
+            try:
+                call()
+            except ValueError as exc:
+                assert "supported reader descriptor" in str(exc)
+            else:
+                raise AssertionError("accepted an unsupported reader descriptor")
+        supported = dict(bad_pack, trit_layout=trit.S15_5TRIT_T_LAYOUT)
+        try:
+            moe.gate_up(None, supported, None, None, 8, act_mode="clamped_relu2")
+        except ValueError as exc:
+            assert "requires SwiGLU" in str(exc)
+        else:
+            raise AssertionError("accepted an activation override incompatible with the loaded format")
+        enqueue.assert_not_called()
+
+    dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=0)
+    dev.enable_program_cache()
+    banks = moe._dram_banks
+    reference = []
+
+    def check(pack, mode, *, fallback=None):
+        try:
+            if fallback is None:
+                require_layout(pack, "ling", 5, mode)
+            else:
+                assert not pack.get("trit_parts") and fallback in pack["trit_fallback"]
+            assert pack["gu_ps"] == 2 and pack["dn_cpb"] == 8 and pack["inv_sxd"] is None
+            if not mode or fallback:
+                actual = [x.numpy().copy() for name in ("gu_meta", "dn_meta") for x in shards(pack[name], 4)]
+                if reference:
+                    for expected, got in zip(reference, actual, strict=True):
+                        np.testing.assert_array_equal(got, expected)
+                else:
+                    reference.extend(actual)
+        finally:
+            for key in ("gu", "gu_meta", "dn", "dn_meta"):
+                ttnn.deallocate(pack[key])
+
+    try:
+        with patch.dict(os.environ, {"STRATA_TRIT_SFPU": "0"}):
+            check(native_layer(dev, image), 0)
+        # Use the same eight-bank cap in the stock loader and converted uploader.
+        with patch.object(moe, "_dram_banks",
+                          side_effect=lambda d, max_banks=None: 12 if max_banks is None else banks(d, max_banks)):
+            check(native_layer(dev, image), 1)
+        with patch.dict(os.environ, {"STRATA_DN_CPB": ""}), patch.object(
+            trit, "upload_image", side_effect=AssertionError("invalid split reached conversion")
+        ):
+            check(native_layer(dev, image), 1, fallback="invalid STRATA_DN_CPB")
+        with patch.object(np, "memmap", wraps=np.memmap) as mapping, patch.object(
+            trit, "check_device_pages", side_effect=OverflowError("injected bank-end rejection after upload")
+        ), patch.object(ttnn, "deallocate", wraps=ttnn.deallocate) as release:
+            pack = native_layer(dev, image)
+            assert release.call_count == 2, "release both staged GU tensors"
+            assert mapping.call_count == 1, "reuse the original mmap"
+            check(pack, 1, fallback="injected bank-end rejection")
+    finally:
+        ttnn.close_mesh_device(dev)
+    print("5 pre-enqueue rejections and 4 native loader paths passed", flush=True)
+
+
+def batch_contract_source(original, filename, role, *, poison):
+    source = original(filename, role)
+    if role.startswith(("STRATA_BMGU_", "STRATA_BMDN_")) and role.endswith(("_READER", "_COMPUTE")):
+        source += (
+            "\nstatic_assert(strata_trit::code_cb == cb_code && strata_trit::code_step == 3);"
+            "\nstatic_assert(cb_wu_s15 == 13);\n"
+        )
+    if poison and role == "STRATA_BMDN_COMPUTE":
+        reset = "    MATH((ckernel::addr_mod_t{}.set(ckernel::ADDR_MOD_7)));"
+        assert source.count(reset) == 1
+        poison_code = "    MATH((ckernel::addr_mod_t{.dest = {.incr = 8}}.set(ckernel::ADDR_MOD_7)));\n"
+        source = source.replace(reset, poison_code + reset)
+    return source
+
+
+def guarded_decode(dev, pack, args, owner, codecs, picks, remote):
+    import ttnn
+
+    from tt_strata.kernels import strata_moe as moe
+
+    k = MODELS[args.model][0]
+    ranks = range(args.chips) if args.chips == 4 else (args.rank,)
+    routes = (picks[:k], picks[:k-2] + remote[:2], remote[:k])
+    assert all(codecs[e][0] == trit.CODEC_S15_5TRIT for e in routes[0])
+    h128 = moe.fwht128_matrix(dev)
+    rng = torch.Generator().manual_seed(703)
+    x = upload(dev, torch.randn(1, 1, 1, pack["H"], generator=rng).bfloat16(), args.chips, tiled=True, l1=True)
+    w = upload(dev, torch.ones((1, 1, 1, 32), dtype=torch.bfloat16), args.chips, l1=True)
+    x_rot = moe.fwht128(x, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
+    guard = OutputGuards(dev, args.chips)
+    records, words = [], {}
+    try:
+        with observe_programs(dev, records, False, output_hook=guard.observe):
+            for step, route in enumerate(routes):
+                data = torch.full((1, 1, 1, 32), 65535, dtype=torch.int32)
+                data[0, 0, 0, :k] = torch.tensor(route)
+                ids = upload(dev, data, args.chips, l1=True, dtype=ttnn.uint16)
+                gu = moe.gate_up(x_rot, pack, ids, w, k, exp_cpb=2, swiglu_limit=0.11)
+                h_rot = moe.fwht128(gu, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
+                dn = moe.down(h_rot, pack, ids, k)
+                for r, g, y in zip(ranks, tensor_words(gu, args.chips), tensor_words(dn, args.chips), strict=True):
+                    local = owner[route] == r
+                    slots = g.reshape(k, pack["I"])
+                    assert np.all(slots[~local] == GUARD_WORD), (step, r, "GU wrote a remote slot")
+                    if not local.any():
+                        assert not np.any(y), (step, r, "zero-owner DN words must be +0")
+                    if step == 0 and r == args.rank:
+                        assert (int(local.sum()) + 1) // 2 == k // 2 > 1
+                        assert np.any(slots[local] != GUARD_WORD), "multi-unit GU made no writes"
+                    words[f"d{step}-gu-{r}"], words[f"d{step}-dn-{r}"] = g, y
+                for t in (dn, h_rot, gu, ids):
+                    ttnn.deallocate(t)
+    finally:
+        for t in (x_rot, x, w, h128):
+            ttnn.deallocate(t)
+    assert all(r["compile_args"][0][4] == 2 for r in records if r["role"] == "STRATA_GU_READER")
+    return records, words
+
+
+def host_bucket_tensors(dev, expected, cap):
+    """Provide the stock descriptor format past the device bucketer's 512-row limit."""
+    import ttnn
+
+    (buckets,) = expected
+    hdr = torch.zeros((1, 1, 1, 32), dtype=torch.int32)
+    desc = torch.zeros((1, 1, cap, 64), dtype=torch.int32)
+    weights = torch.zeros((1, 1, cap, 32), dtype=torch.int16)
+    desc[..., 32:] = 65535
+    hdr[..., 0] = len(buckets)
+    for i, (expert, rows) in enumerate(buckets):
+        at, values = zip(*rows)
+        desc[0, 0, i, :2] = torch.tensor((expert, len(rows)))
+        desc[0, 0, i, 32:32 + len(rows)] = torch.tensor(at)
+        weights[0, 0, i, :len(rows)] = torch.tensor(values, dtype=torch.int16)
+    return (upload(dev, hdr, 1, dtype=ttnn.uint32), upload(dev, desc, 1, dtype=ttnn.uint16),
+            upload(dev, weights.view(torch.bfloat16), 1))
+
+
+def guarded_prefill(dev, pack, args, owner, codecs, picks, remote, mixed):
+    import ttnn
+
+    from tt_strata.kernels import strata_moe as moe
+    from tt_strata.kernels import strata_moe_prefill as pre
+
+    chips, T = args.chips, args.rows
+    ranks = range(chips) if chips == 4 else (args.rank,)
+    k, _, slots = MODELS[args.model]
+    pad = (T + 31) // 32 * 32
+    cap = pre.mckp_bucket_capacity(pack["E_loc"], k, pad) if T == 2048 else 24
+    assert T != 2048 or (chips == 1 and args.eager_only)
+    remote = [e for e in remote if owner[e] == owner[remote[0]]]
+    base = [picks[:1] + remote[:k-1] if row < min(T, 32) or row == T-1 else remote[:k] for row in range(T)]
+    spread = [mixed[1:3] + remote[:k-2] if row in (0, 1, T-1) else remote[:k] for row in range(T)]
+    routes = (base,) if args.eager_only else (base, spread, [remote[:k]] * T)
+    assert any(codecs[e][0] == trit.CODEC_S15_5TRIT for e in routes[0][-1])
+    rng = torch.Generator().manual_seed(703)
+    x = upload(dev, torch.randn(1, 1, pad, pack["H"], generator=rng).bfloat16(), chips, tiled=True)
+    h128 = moe.fwht128_matrix(dev)
+    ids = torch.full((1, 1, pad, 32), 65535, dtype=torch.int32)
+    weights = torch.zeros((1, 1, pad, 32), dtype=torch.bfloat16)
+    di = upload(dev, ids, chips, dtype=ttnn.uint16)
+    dw = upload(dev, weights, chips)
+    x_rot = pre._fwht128_batched_tile(x, h128, rows_pad=pad, dim=pack["H"])
+    guard = OutputGuards(dev, chips)
+    records, words = [], []
+
+    def write(route, step):
+        ids[0, 0, :T, :k] = torch.tensor(route)
+        weights[0, 0, :T, :k] = (torch.arange(1, k + 1, dtype=torch.float32) / (k * (step + 2))).bfloat16()
+        host_copy(dev, ids, di, chips)
+        host_copy(dev, weights, dw, chips)
+        return host_buckets(route, weights.reshape(pad, 32).view(torch.uint16), owner, ranks)
+
+    def build(expected):
+        hdr, desc, bw = (host_bucket_tensors(dev, expected, cap) if T == 2048 else
+                         pre.bucket_local_experts(di, dw, pack, T=T, k=k, max_buckets=cap))
+        g = pre._gate_up_mckp_batch(x_rot, pack, hdr, desc, max_buckets=cap, exp_cpb=slots, swiglu_limit=0.11)
+        g_rot = pre._fwht128_batched_tile(g, h128, rows_pad=cap * 32, dim=pack["I"], tiled_output=True)
+        y = pre._down_mckp_batch(g_rot, pack, hdr, desc, max_buckets=cap)
+        # The stock scatter workspace supports up to 512 rows, like the bucketer.
+        scatter = (pre._scatter_add_buckets(y, hdr, desc, bw, T=T, t_pad=pad, H=pack["H"], max_buckets=cap)
+                   if T <= 512 else None)
+        return hdr, desc, bw, g, g_rot, y, scatter
+
+    def read(out, expected):
+        hdr, desc, bw, gu, _, dn, scatter = out
+        assert_buckets(hdr, desc, bw, expected, chips)
+        arrays = {}
+        for part, tensor in (("gu", gu), ("dn", dn), ("scatter", scatter)):
+            if tensor is None:
+                continue
+            for r, entries, data in zip(ranks, expected, tensor_words(tensor, chips), strict=True):
+                flat = data.reshape(-1, data.shape[-1])
+                if part == "scatter":
+                    hits = {row for _, rows in entries for row, _ in rows}
+                    untouched = np.ones(len(flat), dtype=bool)
+                    untouched[list(hits)] = False
+                    assert not np.any(flat[untouched]), (r, "scatter wrote outside routed rows or emitted -0")
+                else:
+                    cutoff = 32 * len(entries)
+                    assert np.all(flat[cutoff:] == GUARD_WORD), (part, r, "wrote past the last bucket")
+                    if entries:
+                        assert np.any(flat[:cutoff] != GUARD_WORD), (part, r, "no bucket writes")
+                    if T == 2048:
+                        (last,) = [b * 32 + i for b, (_, rows) in enumerate(entries)
+                                   for i, (routed_row, _) in enumerate(rows) if routed_row == 2047]
+                        assert np.any((flat[last] != 0) & (flat[last] != GUARD_WORD)), (part, "missing final row")
+                arrays[f"{part}-{r}"] = data
+        return arrays
+
+    def free(out):
+        for tensor in reversed(out):
+            if tensor is not None:
+                ttnn.deallocate(tensor)
+
+    trace = None
+    captured = None
+    summaries = []
+    try:
+        with observe_programs(dev, records, False, output_hook=guard.observe):
+            for step, route in enumerate(routes):
+                expected = write(route, step)
+                assert all(len(entries) <= cap for entries in expected)
+                guard.seed = True
+                eager = build(expected)
+                actual = read(eager, expected)
+                free(eager)
+                if not args.eager_only:
+                    if trace is None:
+                        ttnn.synchronize_device(dev)
+                        guard.seed = False
+                        trace = ttnn.begin_trace_capture(dev, cq_id=0)
+                        try:
+                            captured = build(expected)
+                        finally:
+                            ttnn.end_trace_capture(dev, trace, cq_id=0)
+                    guard.fill(captured[3])
+                    guard.fill(captured[5])
+                    ttnn.execute_trace(dev, trace, cq_id=0, blocking=True)
+                    replayed = read(captured, expected)
+                    for key, value in actual.items():
+                        np.testing.assert_array_equal(value, replayed[key], err_msg=f"replay {step} {key}")
+                    actual = replayed
+                words.append(actual)
+                summaries.append([[(e, len(rows)) for e, rows in entries] for entries in expected])
+        assert len({json.dumps(value) for value in summaries}) == len(routes)
+    finally:
+        if trace is not None:
+            ttnn.release_trace(dev, trace)
+        if captured is not None:
+            free(captured)
+        for tensor in (x_rot, h128, dw, di, x):
+            ttnn.deallocate(tensor)
+    return records, {f"p{i}-{key}": value for i, row in enumerate(words) for key, value in row.items()}, summaries
+
+
+def guarded(args):
+    simulator = Path(os.environ.get("TT_METAL_SIMULATOR", "")).name
+    if simulator != ("libttsim_bh.so" if args.chips == 1 else "libttsim_bh_x4.so"):
+        raise RuntimeError("guarded qualification requires the pinned simulator")
+    import ttnn
+
+    os.environ["STRATA_TRIT_SFPU"] = str(args.mode)
+    k = MODELS[args.model][0]
+    image = trit.read_image(args.store / "experts" / f"layer_{args.layer:02d}.mckp")
+    owner, codecs, picks, remote, mixed = route_plan(image.arrays, image.sidecar, k, args.rank)
+    args.out.mkdir(parents=True)
+    settings = dict(l1_small_size=24576, trace_region_size=(24 << 20) if not args.eager_only else 0)
+    if args.chips == 1:
+        dev = ttnn.open_device(device_id=0, **settings)
+    else:
+        dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), **settings)
+    dev.enable_program_cache()
+    source = partial(batch_contract_source, trit.kernel_source, poison=args.poison_dn_addrmod)
+    try:
+        pack = native_layer(dev, image) if args.chips == 4 else trit.upload_image(dev, image, rank=args.rank)
+        layout = require_layout(pack, args.model, args.layer, args.mode)
+        # The loaded descriptor still selects its kernel after the environment changes.
+        os.environ["STRATA_TRIT_SFPU"] = str(1 - args.mode)
+        with patch.object(trit, "kernel_source", source):
+            if args.rows == 1:
+                records, words = guarded_decode(dev, pack, args, owner, codecs, picks, remote)
+                summaries = None
+            else:
+                records, words, summaries = guarded_prefill(dev, pack, args, owner, codecs, picks, remote, mixed)
+        require_program_mode(records, parts=layout["parts"])
+        np.savez_compressed(args.out / "words.npz", **words)
+        info = dict(model=args.model, layer=args.layer, rows=args.rows, chips=args.chips, rank=args.rank,
+                    mode=args.mode, buckets=summaries, replay=not args.eager_only and args.rows > 1,
+                    poison_dn_addrmod=args.poison_dn_addrmod, programs=records, layout=layout,
+                    words=sum(value.size for value in words.values()))
+        (args.out / "guarded.json").write_text(json.dumps(info, indent=2) + "\n")
+        print(f"{len(words)} outputs, {info['words']:,} guarded words saved", flush=True)
+        for key in ("gu", "gu_meta", "dn", "dn_meta"):
+            ttnn.deallocate(pack[key])
+    finally:
+        if args.chips == 1:
+            ttnn.close_device(dev)
+        else:
+            ttnn.close_mesh_device(dev)
+
+
+def compare_guarded(args):
+    old, new = args.old, args.new
+    a, b = (json.loads((p / "guarded.json").read_text()) for p in (old, new))
+    assert (a["mode"], b["mode"]) == (0, 1)
+    for key in ("model", "layer", "rows", "chips", "rank", "buckets", "replay", "words"):
+        assert a[key] == b[key], key
+    for receipt in (a, b):
+        require_program_mode(receipt["programs"], parts=receipt["layout"]["parts"])
+    with np.load(old / "words.npz") as ref, np.load(new / "words.npz") as actual:
+        assert ref.files and set(ref.files) == set(actual.files)
+        assert sum(ref[key].size for key in ref.files) == a["words"]
+        for key in ref.files:
+            np.testing.assert_array_equal(ref[key], actual[key], err_msg=key)
+        print(f"{len(ref.files)} outputs, {a['words']:,} BF16 words identical, including inactive slots and rows")
+
+
 def replay_memory(device):
     import ttnn
 
@@ -613,7 +1005,7 @@ def capture_replay(args):
     base_read = cd.read_head
     engine = None
     try:
-        P = trit.upload_image(dev, image)
+        P = native_layer(dev, image)
         layout = require_layout(P, args.model, layer, args.mode)
         os.environ["STRATA_TRIT_SFPU"] = str(1 - args.mode)
         h128 = moe.fwht128_matrix(dev)
@@ -625,10 +1017,10 @@ def capture_replay(args):
 
         def work(inp):
             xrot = moe.fwht128(inp.x, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
-            hidden = trit.gate_up(xrot, P, inp.ids, inp.route_weights, k, exp_cpb=slots, swiglu_limit=0.11)
+            hidden = moe.gate_up(xrot, P, inp.ids, inp.route_weights, k, exp_cpb=slots, swiglu_limit=0.11)
             ttnn.deallocate(xrot)
             hrot = moe.fwht128(hidden, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
-            out = trit.down(hrot, P, inp.ids, k)
+            out = moe.down(hrot, P, inp.ids, k)
             ttnn.deallocate(hrot)
             return hidden, out
 
@@ -657,7 +1049,7 @@ def capture_replay(args):
             y_words = tensor_words(out, chips)
             for rank, (ids, g, y) in enumerate(zip(places, h_words, y_words)):
                 if not ids:
-                    assert not np.any(y & 0x7fff)
+                    assert not np.any(y)
                 words[f"step-{step}-rank-{rank}-gu"] = g
                 words[f"step-{step}-rank-{rank}-dn"] = y
             return 1
@@ -773,6 +1165,25 @@ def main():
     p.add_argument("old", type=Path)
     p.add_argument("new", type=Path)
     p.set_defaults(callback=compare_replay)
+    p = sub.add_parser("release-loader")
+    p.add_argument("store", type=Path)
+    p.set_defaults(callback=release_loader)
+    p = sub.add_parser("guarded")
+    p.add_argument("model", choices=MODELS)
+    p.add_argument("store", type=Path)
+    p.add_argument("layer", type=int)
+    p.add_argument("out", type=Path)
+    p.add_argument("--mode", type=int, required=True, choices=(0, 1))
+    p.add_argument("--rows", type=int, required=True, choices=(1, 8, 33, 2048))
+    p.add_argument("--chips", type=int, choices=(1, 4), default=1)
+    p.add_argument("--rank", type=int, choices=range(4), default=0)
+    p.add_argument("--eager-only", action="store_true")
+    p.add_argument("--poison-dn-addrmod", action="store_true")
+    p.set_defaults(callback=guarded)
+    p = sub.add_parser("compare-guarded")
+    p.add_argument("old", type=Path)
+    p.add_argument("new", type=Path)
+    p.set_defaults(callback=compare_guarded)
     args = parser.parse_args()
     args.callback(args)
 

@@ -6,6 +6,7 @@ import os
 import shlex
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -292,9 +293,111 @@ def test_codec_declarations_allow_zero_counts_lists_and_require_down(expert_imag
     with pytest.raises(ValueError, match="dn codec declaration"):
         trit._validate_declarations(image)
     del ep["codecs_dn"]
-    manifest["records"] = [dict(e=e, codec=2) for e in range(4)]
-    with pytest.raises(ValueError, match="dn codec declaration"):
+    del ep["codecs"]["dn"]
+    with pytest.raises(ValueError, match="missing dn codec declaration"):
         trit._validate_declarations(image)
+    manifest["records"] = [dict(e=e, codec=4) for e in range(4)]
+    trit._validate_declarations(image)
+    del ep["codecs"], manifest["records"]
+    with pytest.raises(ValueError, match="missing gu codec declaration"):
+        trit._validate_declarations(image)
+
+
+def test_projection_declarations_take_precedence_over_raw_records(expert_image, tmp_path):
+    manifest, ep, arrays, _ = expert_image
+    dnm = arrays[3].reshape(4, 4, 8, 64).view("<u4")
+    for rank in range(4):
+        dnm[rank, rank, :, 0] = trit.CODEC_S2K
+    manifest["records"] = [dict(e=e, codec=4) for e in range(4)]
+    ep["codecs"] = {"gu": {"4": 4}, "dn": {"2": 4, "4": 0}}
+    image = trit.LayerImage(tmp_path / "test", manifest, ep, arrays)
+    trit._validate_declarations(image)
+    del ep["codecs"]["dn"]
+    with pytest.raises(ValueError, match="dn codec declaration disagrees"):
+        trit._validate_declarations(image)
+
+
+@pytest.mark.parametrize("histogram", [
+    {"4": 4, "04": 0}, {"4": 4, "bad": 0}, {"4": 4, "17": 0},
+    {"4": 4, 4: 0}, {"4": 4, "2": False}, {"4": 4, "2": -1},
+])
+def test_reject_noncanonical_histograms(expert_image, tmp_path, histogram):
+    manifest, ep, arrays, _ = expert_image
+    ep["codecs"] = {"gu": histogram, "dn": [4] * 4}
+    with pytest.raises(ValueError, match="invalid gu codec histogram"):
+        trit._validate_declarations(trit.LayerImage(tmp_path / "test", manifest, ep, arrays))
+
+
+def test_plan_checks_end_of_last_blob(expert_image, monkeypatch):
+    _, ep, (gu, gum, _, _), _ = expert_image
+    reference = trit._plan("gu", gu, gum, ep, ())
+    last_start, last_size = reference.records[0, 0][-1].target[-1]
+    monkeypatch.setattr(trit, "_BANK_LIMIT", last_start + last_size)
+    trit._plan("gu", gu, gum, ep, ())
+    monkeypatch.setattr(trit, "_BANK_LIMIT", last_start + last_size - 64)
+    with pytest.raises(OverflowError, match="bank end"):
+        trit._plan("gu", gu, gum, ep, ())
+
+
+def test_device_checks_end_of_last_page():
+    address = trit._BANK_LIMIT - 8192
+    tensor = SimpleNamespace(
+        shape=(2, 8 * 4096), buffer_address=lambda: address,
+        memory_config=lambda: SimpleNamespace(shard_spec=SimpleNamespace(shape=(2, 4096))),
+    )
+    trit.check_device_pages(tensor, 2, 8)
+    address += 4096
+    with pytest.raises(OverflowError, match="bank address"):
+        trit.check_device_pages(tensor, 2, 8)
+
+
+@pytest.mark.parametrize("value", ["", "zero", "0", "-2"])
+def test_invalid_dn_workers_fall_back_to_loader_default(monkeypatch, value):
+    monkeypatch.delenv("STRATA_DN_CPB", raising=False)
+    assert trit.requested_dn_cpb(8) == 8
+    monkeypatch.setenv("STRATA_DN_CPB", "10")
+    assert trit.requested_dn_cpb(8) == 10
+    monkeypatch.setenv("STRATA_DN_CPB", value)
+    with pytest.raises(ValueError, match="using the loader default"):
+        trit.requested_dn_cpb(8)
+
+
+def test_real_route_priority_supports_gu_only(expert_image):
+    from test_trit_device import route_plan
+
+    _, ep, arrays, _ = expert_image
+    table = arrays[3].reshape(4, 4, 8, 64).view("<u4")
+    for rank in range(4):
+        table[rank, rank, :, 0] = trit.CODEC_S2K
+    owner, pairs, picks, remote, _ = route_plan(arrays, ep, 1, 0)
+    assert picks == [0] and list(owner[remote]) == [1, 2, 3]
+    assert pairs[picks[0]] == (trit.CODEC_S15_5TRIT, trit.CODEC_S2K)
+
+
+@pytest.mark.parametrize("failure", (IndexError, OverflowError))
+def test_upload_exception_returns_original_layout(monkeypatch, capsys, failure, tmp_path):
+    def refused(*args, **kwargs):
+        assert kwargs["require_conversion"]
+        assert kwargs["max_banks"] == 8
+        raise failure("synthetic upload failure")
+
+    monkeypatch.setattr(trit, "upload_image", refused)
+    image = trit.LayerImage(tmp_path / "sample", {}, {}, ())
+    packed, metadata = trit.try_upload_image(None, image, max_banks=8)
+    assert packed is None and metadata == {"trit_fallback": "synthetic upload failure"}
+    assert capsys.readouterr().out.splitlines() == ["[strata trit] sample: stock layout (synthetic upload failure)"]
+
+
+def test_model_summary_respects_switch(monkeypatch, capsys):
+    packs = ({"trit_parts": ("gu", "dn")}, {"trit_parts": ("gu",)}, {"trit_fallback": "no five-trit experts"})
+    monkeypatch.setenv("STRATA_TRIT_SFPU", "0")
+    trit.report_model("Ling", packs)
+    assert capsys.readouterr().out == ""
+    monkeypatch.setenv("STRATA_TRIT_SFPU", "1")
+    trit.report_model("Ling", packs)
+    assert capsys.readouterr().out.splitlines() == [
+        "[strata trit] Ling: converted 2/3 routed layers (1 GU, 1 GU+DN). Stock: no five-trit experts (1)."
+    ]
 
 
 def test_compose_all_four_v2_sources():
