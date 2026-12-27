@@ -39,10 +39,18 @@ Intellect's `renderers` at `61ce06f`, and `mistral-common` with Tekken v15 suppo
 ```sh
 INTELLECT4_ASSETS=/path/to/intellect4-tokenizer \
 DEEPSEEK_V41_ASSETS=/path/to/deepseek-tokenizer-and-template \
+LING32_FLASH_ASSETS=/path/to/ling-flash-tokenizer-and-template \
 NEMOCHONK_TOKENIZER=/path/to/tekken.json \
 GLIMMER_ASSETS=/path/to/glimmer-tokenizer-and-template \
+GLM53_ASSETS=/path/to/glm53-tokenizer-and-template \
+HYDRA_ASSETS=/path/to/hydra-tokenizer-and-template \
 PYTHONDONTWRITEBYTECODE=1 pytest -q -m chat_reference --require-chat-references
 ```
 
 `--require-chat-references` fails the release check if a reference test would
 skip. The default host run also exercises small tokenizer fixtures.
+
+`tests/plain_prompt_ids.json` records plain prompts from the v0.1.4 DeepSeek
+and Ling runners and the GLM-5.3 and hydra public wrappers that pin v0.1.4.
+Use the tokenizer and template at the listed revisions. The fixtures include
+the GLM-5.3 and hydra wrappers' low-effort shortcut for short completions.
