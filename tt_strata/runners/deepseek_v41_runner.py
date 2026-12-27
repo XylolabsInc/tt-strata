@@ -40,7 +40,8 @@ from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_
 from ..kernels.q8_embedding import unpack_q8_g32 as _unpack_q8_g32
 from . import paths as _paths, server_stop
 from .chat_requests import (
-    REQUEST_ERRORS, read_request, request_effort, request_max_tokens, request_messages, template_options, validate_tools,
+    REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
+    template_options, validate_tools,
 )
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
@@ -1575,6 +1576,7 @@ class DeepSeekV41StrataHost:
     def generate(self, prompt_ids: list[int], *, max_new: int = 128, stop_ids: set[int] | None = None) -> tuple[list[int], dict]:
         import ttnn
 
+        max_new = completion_budget(len(prompt_ids), self.max_seq, max_new)
         self.reset()
         t0 = time.perf_counter()
         nxt = self._prefill(prompt_ids)
@@ -1698,6 +1700,7 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
                 if not isinstance(thinking, bool):
                     raise ValueError("chat_template_kwargs.enable_thinking must be a boolean")
                 pids = _encode_chat(tok, msgs, enable_thinking=thinking, reasoning_effort=effort)
+                max_new = completion_budget(len(pids), host_runner.max_seq, max_new)
             except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
             with self.server.trace_request(lock, DecodeTraceError, release=host_runner._decode_trace.forget) as ready:
@@ -1705,11 +1708,12 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
                     return self._send(503, {"error": "decoder unavailable"})
                 out_ids, stats = host_runner.generate(pids, max_new=max_new, stop_ids=stop_ids)
             text = tok.decode(out_ids, skip_special_tokens=True)
+            finish = "stop" if out_ids and out_ids[-1] in stop_ids else "length"
             return self._send(200, {
                 "id": f"chatcmpl-{int(time.time())}",
                 "object": "chat.completion",
                 "model": model_name,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
                 "usage": {"prompt_tokens": stats["prompt_tokens"], "completion_tokens": stats["gen_tokens"], "total_tokens": stats["prompt_tokens"] + stats["gen_tokens"]},
                 "x_tt_stats": stats,
             })

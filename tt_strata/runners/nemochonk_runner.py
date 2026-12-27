@@ -36,7 +36,8 @@ from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
-    REQUEST_ERRORS, read_request, request_effort, request_max_tokens, request_messages, template_options, validate_tools,
+    REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
+    template_options, validate_tools,
 )
 from .decode_options import enable_measured
 from .nemochonk_memory import (
@@ -934,6 +935,7 @@ class NemoChonkHost:
 
     def generate(self, prompt_ids: list[int], *, max_new_tokens: int = 128, stop_ids: set[int] | None = None) -> tuple[list[int], dict[str, float]]:
         validate_prompt_length(self.store, self.max_seq, len(prompt_ids))
+        max_new_tokens = completion_budget(len(prompt_ids), self.max_seq, max_new_tokens)
         self.reset_states()
         t0 = time.perf_counter()
         nxt, _ = self.prefill(prompt_ids)
@@ -1141,16 +1143,18 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
                     if effort is not None:
                         raise ValueError("reasoning_effort requires /v1/chat/completions")
                     pids = tok.encode(body.get("prompt", ""), add_bos=True)
+                max_toks = completion_budget(len(pids), host.max_seq, max_toks)
             except REQUEST_ERRORS as exc:
                 return self._send(400, {"error": str(exc)})
             try:
                 with lock:
-                    gids, stats = host.generate(pids, max_new_tokens=max_toks)
+                    gids, stats = host.generate(pids, max_new_tokens=max_toks, stop_ids={tok.eos_id})
             except ContextLimitError as exc:
                 self._send(400, {"error": str(exc)})
                 return
             text = tok.decode(gids, skip_special=True)
-            choice = {"index": 0, "finish_reason": "stop"}
+            finish = "stop" if gids and gids[-1] == tok.eos_id else "length"
+            choice = {"index": 0, "finish_reason": finish}
             choice.update({"message": {"role": "assistant", "content": text}} if is_chat else {"text": text})
             self._send(
                 200,

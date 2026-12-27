@@ -25,7 +25,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths, server_stop
-from .chat_requests import REQUEST_ERRORS, read_request, request_max_tokens, request_messages
+from .chat_requests import REQUEST_ERRORS, completion_budget, read_request, request_max_tokens, request_messages
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
@@ -1133,6 +1133,7 @@ class Intellect4StrataHost:
         return self._decode_trace.step(tok_id, pos_int, self._decode_eager)
 
     def generate(self, prompt_ids: list[int], max_new_tokens: int = 128, eos_ids: set[int] | None = None) -> tuple[list[int], dict]:
+        max_new_tokens = completion_budget(len(prompt_ids), self.max_seq, max_new_tokens)
         eos = eos_ids or set()
         t0 = time.perf_counter()
         nxt = self.prefill(prompt_ids)
@@ -1191,10 +1192,9 @@ def run_server(host: Intellect4StrataHost, chat: Intellect4Format, eos: set[int]
                 max_tok = request_max_tokens(req, args.max_new_tokens)
                 tools = req.get("tools")
                 ids = chat.render(msgs, tools=tools, depth=request_depth(req))
+                max_tok = completion_budget(len(ids), host.max_seq, max_tok)
             except REQUEST_ERRORS as exc:
                 return self._json(400, {"error": str(exc)})
-            if len(ids) > host.max_seq:
-                return self._json(400, {"error": f"Prompt has {len(ids)} tokens, limit is {host.max_seq}"})
             with self.server.trace_request(lock, DecodeTraceError, release=host._decode_trace.forget) as ready:
                 if not ready:
                     return self._json(503, {"error": "decoder unavailable"})

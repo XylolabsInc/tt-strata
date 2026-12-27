@@ -30,7 +30,8 @@ from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
-    REQUEST_ERRORS, read_request, request_effort, request_max_tokens, request_messages, template_options, validate_tools,
+    REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
+    template_options, validate_tools,
 )
 from .generation_config import load_stop_ids
 from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
@@ -900,6 +901,7 @@ class GlimmerStrataHost:
         return nxt, logits
 
     def generate(self, prompt_ids: list[int], max_new_tokens: int = 128, eos_ids: set[int] | None = None) -> tuple[list[int], dict]:
+        max_new_tokens = completion_budget(len(prompt_ids), self.max_seq, max_new_tokens)
         eos = eos_ids or set()
         t0 = time.perf_counter()
         nxt, _ = self.prefill(prompt_ids)
@@ -969,6 +971,7 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
                 effort = request_effort(body, template_options(body), ("low", "medium", "high", "xhigh"))
                 options = {} if effort is None else {"reasoning_effort": effort}
                 pids = _chat_ids(tok, msgs, **options)
+                max_toks = completion_budget(len(pids), host.max_seq, max_toks)
             except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
             with self.server.trace_request(lock, _DecodeTraceError, release=host.release_trace) as ready:
@@ -976,13 +979,14 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
                     return self._send(503, {"error": "decoder unavailable"})
                 gids, stats = host.generate(pids, max_new_tokens=max_toks, eos_ids=eos)
             text = tok.decode(gids, skip_special_tokens=True)
+            finish = "stop" if gids and gids[-1] in eos else "length"
             self._send(
                 200,
                 {
                     "id": f"chatcmpl-{int(time.time())}",
                     "object": "chat.completion",
                     "model": model_name,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
                     "usage": {"prompt_tokens": stats["prompt_tokens"], "completion_tokens": stats["gen_tokens"], "total_tokens": stats["prompt_tokens"] + stats["gen_tokens"]},
                     "timings": stats,
                 },

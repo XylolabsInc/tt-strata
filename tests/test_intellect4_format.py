@@ -228,13 +228,27 @@ def test_server_parses_a_cut_off_answer(server, chat, tokenizer, context_cap):
     model.emissions = [*ids, chat.return_id]
     messages = [{"role": "user", "content": "a prompt"}]
     if context_cap:
-        model.max_seq = len(chat.render(messages, depth=None)) + len(ids) - 1
+        model.max_seq = len(chat.render(messages, depth=None)) + len(ids)
     status, data = request({"messages": messages, "max_completion_tokens": 64 if context_cap else len(ids),
                             "chat_template_kwargs": {"depth": None}})
     assert status == 200
     assert model.prompts == [chat.render(messages, depth=None)]
     assert data["choices"][0]["finish_reason"] == "length"
     assert data["choices"][0]["message"]["content"] == "Half a"
+    if context_cap:
+        assert data["usage"]["total_tokens"] == model.max_seq
+
+
+def test_generation_itself_reserves_a_context_position(server):
+    model, _ = server
+    model.max_seq = 5
+    model.emissions = [42, 1]
+    ids, stats = model.generate([11] * 4, max_new_tokens=8, eos_ids={1})
+    assert ids == [42]
+    assert stats["prompt_tokens"] + stats["gen_tokens"] == model.max_seq
+    with pytest.raises(ValueError, match="leaves no room"):
+        model.generate([11] * 5, max_new_tokens=8, eos_ids={1})
+    assert model.prompts == [[11] * 4]
 
 
 def test_server_returns_openai_tool_calls(server, tokenizer):

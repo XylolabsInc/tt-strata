@@ -30,8 +30,15 @@ def chat_http(request, monkeypatch):
     monkeypatch.setattr(nemochonk_runner, "ThreadingHTTPServer", make_server)
     monkeypatch.setattr(server_stop, "serve", serve)
     host = SimpleNamespace(max_seq=32, generate=Mock(), release_trace=Mock(), _decode_trace=SimpleNamespace(forget=Mock()))
-    tok = Mock(eos_token_id=1)
-    chat = Mock(render=Mock(return_value=[42]))
+    host.prompt_tokens = 1
+
+    def prompt_ids(*args, **kwargs):
+        return [42] * host.prompt_tokens
+
+    tok = Mock(eos_token_id=1, eos_id=2, decode=Mock(return_value="answer"))
+    tok.apply_chat_template.side_effect = tok.encode_messages.side_effect = prompt_ids
+    chat = Mock(render=Mock(side_effect=prompt_ids), parse=Mock(return_value=({"content": "answer"}, "length")))
+    host.generate.side_effect = lambda ids, **kwargs: ([42], {"prompt_tokens": len(ids), "gen_tokens": 1})
     if request.param == "intellect4":
         args = SimpleNamespace(host="localhost", port=0, max_new_tokens=128, model_id="model")
         intellect4_runner.run_server(host, chat, {1}, args)
@@ -85,6 +92,23 @@ def test_bad_request_gets_a_clear_400_before_generation(chat_http, payload, fiel
     code, locked, data = send(body)
     assert code == 400 and not locked
     assert field in data["error"]
+    host.generate.assert_not_called()
+
+
+def test_server_caps_generation_to_remaining_positions(chat_http):
+    send, host, _ = chat_http
+    host.prompt_tokens = host.max_seq - 1
+    request = {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8}
+    code, _, data = send(request)
+    assert code == 200
+    assert host.generate.call_args.kwargs.get("max_new_tokens", host.generate.call_args.kwargs.get("max_new")) == 1
+    assert data["usage"]["total_tokens"] == host.max_seq
+    assert data["choices"][0]["finish_reason"] == "length"
+
+    host.generate.reset_mock()
+    host.prompt_tokens = host.max_seq
+    code, _, data = send(request)
+    assert code == 400 and "leaves no room" in data["error"]
     host.generate.assert_not_called()
 
 

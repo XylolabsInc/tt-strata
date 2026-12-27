@@ -56,6 +56,16 @@ def request_max_tokens(request: dict, default: int) -> int:
     return request.get("max_tokens", request.get("max_completion_tokens", default))
 
 
+def completion_budget(prompt_tokens: int, context_limit: int, max_tokens: int) -> int:
+    if prompt_tokens < 1:
+        raise ValueError("Prompt must contain at least one token")
+    if prompt_tokens >= context_limit:
+        raise ValueError(f"Prompt has {prompt_tokens} tokens and leaves no room for a completion (limit {context_limit})")
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be a positive integer")
+    return min(max_tokens, context_limit - prompt_tokens)
+
+
 def template_options(request: dict, *, supports_depth: bool = False) -> dict:
     options = request.get("chat_template_kwargs", {})
     if not isinstance(options, dict):
