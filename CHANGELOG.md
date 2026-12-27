@@ -18,6 +18,7 @@
   disagrees with the packed bank codecs.
 - Load Wave 2 expert images with BFP4_R anchors and MCKP experts. Check codec
   support on the expert view used for the batched dispatch.
+- Require an actual replay to verify decode parity after a capture downgrade.
 
 ## v0.1.5
 

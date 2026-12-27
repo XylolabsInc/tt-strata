@@ -16,6 +16,9 @@ from .prompt_pieces import PROMPT_LENGTHS, TILE, groups_capacity, groups_mask, p
 from .trace_stats import out_of_dram, trace_stats
 
 
+_MCKP_CAPTURE_ATTEMPTS = 3  # Coalesced, fast unpack, and stock programs.
+
+
 def window_pages(max_seq, window, trace):
     _, span, lead = window_span(0, 1, window)
     pages = math.ceil(max_seq / TILE) + lead // TILE + 1
@@ -397,29 +400,38 @@ class CompressedDecode:
                 inputs = self.inputs[caps] = DecodeInputs(dev, host.chips, self.window, self.width, caps, self.overlap)
                 self._write(1, pos, inputs)
             for caps, inputs in self.inputs.items():
-                out = host._decode_body(inputs)
-                try:
-                    if out[0] is not None:
-                        ttnn.deallocate(full_argmax(host, out[0]))
-                finally:
-                    free_head(out)
-                if record:
+                for _ in range(_MCKP_CAPTURE_ATTEMPTS):
+                    out = host._decode_body(inputs)
+                    try:
+                        if out[0] is not None:
+                            ttnn.deallocate(full_argmax(host, out[0]))
+                    finally:
+                        free_head(out)
+                    if not record:
+                        ttnn.synchronize_device(dev, cq_id=0)
+                        break
                     if self._record_or_retry(caps):
                         self.forget()
+                        break
                 else:
-                    ttnn.synchronize_device(dev, cq_id=0)
+                    raise RuntimeError("could not record a fitting decode trace at warm-up")
             if record:
                 prompt = [1] * min(3, host.max_seq - 2)
                 reset()
                 first = eager(prefill(prompt), len(prompt))
                 expected = first, eager(first, len(prompt) + 1)
-                reset()
                 before = self._trace_replays
-                retries = self._mckp_trace_retries
-                first = self.step(prefill(prompt), len(prompt), eager)
-                if (first, self.step(first, len(prompt) + 1, eager)) != expected:
-                    raise RuntimeError("replay disagrees with eager decode at warm-up")
-                if self._trace_replays != before + 1 and self._mckp_trace_retries == retries:
+                for _ in range(_MCKP_CAPTURE_ATTEMPTS):
+                    # Recreate both the prefill and its cache after a capture downgrade.
+                    self.begin_prompt()
+                    reset()
+                    retries = self._mckp_trace_retries
+                    first = self.step(prefill(prompt), len(prompt), eager)
+                    if (first, self.step(first, len(prompt) + 1, eager)) != expected:
+                        raise RuntimeError("replay disagrees with eager decode at warm-up")
+                    if self._trace_replays > before or self._mckp_trace_retries == retries:
+                        break
+                if self._trace_replays == before:
                     raise RuntimeError("decode did not replay its trace at warm-up")
                 self._trace_replays = 0
         except DecodeTraceError:

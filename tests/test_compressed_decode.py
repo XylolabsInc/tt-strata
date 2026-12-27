@@ -235,6 +235,63 @@ def test_failed_recording_keeps_the_fixed_step_until_the_answer_ends(tt, capsys)
     assert trace.step(5, 3, eager) == 5 and calls == [3]
 
 
+@pytest.mark.parametrize("parity", [False, True], ids=["dry-run", "parity"])
+@pytest.mark.parametrize("downgrades", [1, 2])
+def test_warm_replays_after_codec_downgrade(tt, monkeypatch, parity, downgrades):
+    host = Host(tt, 64, {})
+    trace = host._decode_trace
+    decode = host._decode_body
+
+    def dry_and_capture(inputs):
+        out = decode(inputs)
+        in_parity = "prefill" in tt.events
+        if tt.recording is not None and in_parity == parity and trace._mckp_trace_retries < downgrades:
+            raise cd.RetryMckpTrace("smaller expert program needs warming")
+        return out
+
+    monkeypatch.setattr(host, "_decode_body", dry_and_capture)
+    trace.warm(prefill=host.prefill, reset=host.reset, eager=lambda tok, pos: tok)
+    dry_run = tt.events[:tt.events.index("prefill")]
+    assert dry_run.count("begin") == (1 if parity else 1 + downgrades)
+    if parity:
+        assert tt.events.count("prefill") == 3
+    starts = [i for i, event in enumerate(tt.events) if event == "begin"]
+    stops = [i for i, event in enumerate(tt.events) if event == "end"]
+    assert all("body" in tt.events[stop:start] for stop, start in zip(stops[:-1], starts[1:], strict=True))
+    assert tt.events.count("replay") == 1
+    assert trace._mckp_trace_retries == downgrades
+    assert not trace._trace_failed and not tt.records and tt.recording is None
+
+
+@pytest.mark.parametrize("bad_replay", [False, True])
+def test_warm_rejects_missing_or_wrong_replay_after_downgrade(tt, monkeypatch, capsys, bad_replay):
+    host = Host(tt, 64, {})
+    trace = host._decode_trace
+    decode = host._decode_body
+    replay = tt.execute_trace
+
+    def dry_and_capture(inputs):
+        out = decode(inputs)
+        if tt.recording is not None and "prefill" in tt.events and (not bad_replay or not trace._mckp_trace_retries):
+            raise cd.RetryMckpTrace("smaller expert program needs warming")
+        return out
+
+    def replay_wrong_token(dev, tid, **kw):
+        replay(dev, tid, **kw)
+        tt.records[tid][1].fill_(7)
+
+    monkeypatch.setattr(host, "_decode_body", dry_and_capture)
+    if bad_replay:
+        monkeypatch.setattr(tt, "execute_trace", replay_wrong_token)
+    trace.warm(prefill=host.prefill, reset=host.reset, eager=lambda tok, pos: tok)
+    assert trace._trace_failed and not trace.inputs and not tt.records and tt.recording is None
+    assert tt.events.count("replay") == int(bad_replay)
+    if not bad_replay:
+        assert tt.events.count("begin") <= 7
+    message = "replay disagrees with eager" if bad_replay else "decode did not replay its trace"
+    assert message in capsys.readouterr().out
+
+
 def test_compressed_capacity_borders(tt):
     host = Host(tt, 4096, {1: 4096, 2: 2048})
     trace = host._decode_trace
