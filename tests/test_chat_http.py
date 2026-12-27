@@ -200,6 +200,37 @@ def test_native_developer_instructions_match_maker_roles(published_chat_tokenize
     assert host.generate.call_args.args[0] == expected
 
 
+@pytest.mark.chat_reference
+def test_native_list_content_accepts_text_aliases(published_chat_tokenizer, monkeypatch):
+    model, tokenizer = published_chat_tokenizer
+    send, host, _ = _chat_http(model, monkeypatch, tokenizer)
+    turn, results = _weather_turn([("Seoul", 22)])
+    messages = [
+        {"role": "system", "content": "Use metric units."},
+        turn[0],
+        {**turn[1], "content": "Checking now."},
+        *results,
+    ]
+    for message in messages:
+        message["content"] = [
+            {"type": "text", "text": message["content"]},
+            {"type": "text", "text": " Temperature only."},
+        ]
+    code, _, body = send({"messages": messages, "tools": WEATHER_TOOLS})
+    assert code == 200, body
+    expected = host.generate.call_args.args[0]
+    rendered = tokenizer.decode(expected)
+    for message in messages:
+        assert all(part["text"].strip() in rendered for part in message["content"])
+
+    aliases = [{**message, "content": [
+        {**part, "type": alias} for part, alias in zip(message["content"], ("input_text", "output_text"), strict=True)
+    ]} for message in messages]
+    code, _, body = send({"messages": aliases, "tools": WEATHER_TOOLS})
+    assert code == 200, body
+    assert host.generate.call_args.args[0] == expected
+
+
 @pytest.mark.parametrize(("payload", "field"), [
     (b"{bad", "property name"),
     (b"[]", "request object"),

@@ -172,6 +172,21 @@ def developer_as_system(messages: list[dict]) -> list[dict]:
     ]
 
 
+def _template_text_parts(messages: list[dict]) -> list[dict]:
+    converted = []
+    for message in messages:
+        parts = message.get("content")
+        if isinstance(parts, list):
+            parts = [
+                {**part, "type": "text"}
+                if isinstance(part, dict) and part.get("type") in ("input_text", "output_text") else part
+                for part in parts
+            ]
+            message = {**message, "content": parts}
+        converted.append(message)
+    return converted
+
+
 def template_ids(
     tokenizer, messages: list[dict], *, tools: list[dict] | None = None, omit_mixed_result_ids: bool = False, **options,
 ) -> list[int]:
@@ -179,6 +194,7 @@ def template_ids(
         options["tools"] = tools
     # The DeepSeek and Ling templates have no developer instructions role.
     messages = order_tool_results(developer_as_system(messages), omit_mixed_result_ids=omit_mixed_result_ids)
+    messages = _template_text_parts(messages)
     return tokenizer.apply_chat_template(
         normalize_tool_history(messages), tokenize=True, return_dict=False, add_generation_prompt=True, **options,
     )
