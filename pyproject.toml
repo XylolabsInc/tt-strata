@@ -55,7 +55,7 @@ tt-strata-wave2-run = "tt_strata.wave2.runner_common:main"
 packages = ["tt_strata"]
 
 [tool.hatch.build.targets.sdist]
-include = ["tt_strata", "tests", "README.md", "DEVELOPMENT.md", "LICENSE", "NOTICE"]
+include = ["tt_strata", "tests", "chat_template.jinja", "cases.json", "README.md", "DEVELOPMENT.md", "LICENSE", "NOTICE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

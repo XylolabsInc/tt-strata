@@ -1,0 +1,166 @@
+{#- SPDX-License-Identifier: Apache-2.0
+    Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+    INTELLECT-4 has no assistant prefix. Use HF-style tojson (Unicode and input key order).
+    Pass tool call arguments as objects if the host does not decode their JSON strings.
+    A plain rendered string cannot distinguish a literal reserved token from a control token.
+    Such inputs need a host that tracks field boundaries and tokenizes field text separately.
+-#}
+{%- macro field(tag, value) -%}
+    {{- '<｜' ~ tag ~ '｜>' ~ value ~ '</｜' ~ tag ~ '｜>' -}}
+{%- endmacro -%}
+{%- macro body(message) -%}
+    {%- set value = message.get('content') -%}
+    {%- if value is string -%}
+        {{- value -}}
+    {%- elif value is not none -%}
+        {%- for part in value -%}
+            {%- if part.type not in ['text', 'input_text', 'output_text'] -%}
+                {{- raise_exception('INTELLECT-4 supports only text content parts') -}}
+            {%- endif -%}
+            {{- part.text -}}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro raw_or_json(value) -%}
+    {{- value if value is string else value | tojson -}}
+{%- endmacro -%}
+
+{%- set budgets = {'low': 16, 'high': 32, 'max': 128} -%}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+    {%- set effort = 'high' if reasoning_effort == 'medium' else reasoning_effort -%}
+    {%- if effort is not string or effort not in budgets -%}
+        {{- raise_exception('reasoning_effort must be low, medium, high or max') -}}
+    {%- endif -%}
+    {%- set budget = budgets[effort] -%}
+{%- else -%}
+    {%- if depth is not defined -%}
+        {%- set depth = chat_template_kwargs.get('depth', 'max') if chat_template_kwargs is mapping else 'max' -%}
+    {%- endif -%}
+    {%- if depth is none -%}
+        {%- set budget = none -%}
+    {%- elif depth is string and depth in budgets -%}
+        {%- set budget = budgets[depth] -%}
+    {%- elif depth is number and depth is not boolean and depth > 0 -%}
+        {%- set budget = depth | int if depth == depth | int else depth -%}
+    {%- else -%}
+        {{- raise_exception('depth must be low, high, max, a positive number or null') -}}
+    {%- endif -%}
+{%- endif -%}
+
+{%- macro system_item(message, tools, budget) -%}
+    {{- '<｜system｜>' -}}
+    {%- set metadata = message.get('metadata') if message is not none else none -%}
+    {%- if metadata is not none and metadata is not mapping -%}
+        {{- raise_exception("The first system or developer message's metadata must be an object") -}}
+    {%- endif -%}
+    {%- if metadata or budget is not none -%}
+        {{- '<｜metadata｜>{' -}}
+        {%- for key, value in (metadata or {}).items() -%}
+            {{- ', ' if not loop.first else '' -}}
+            {{- key | tojson ~ ': ' ~ ((budget if key == 'depth' and budget is not none else value) | tojson) -}}
+        {%- endfor -%}
+        {%- if budget is not none and 'depth' not in (metadata or {}) -%}
+            {{- ', ' if metadata else '' -}}
+            {{- '"depth": ' ~ budget | tojson -}}
+        {%- endif -%}
+        {{- '}</｜metadata｜>' -}}
+    {%- endif -%}
+    {%- for tool in tools -%}
+        {%- set function = tool.function if tool.function is mapping else tool -%}
+        {{- '<｜tool｜>' ~ field('name', function.name) ~ '<｜content｜>{' -}}
+        {%- for key, value in function.items() if key not in ['type', 'name'] -%}
+            {{- ', ' if not loop.first else '' -}}
+            {{- key | tojson ~ ': ' ~ value | tojson -}}
+        {%- endfor -%}
+        {{- '}</｜content｜></｜tool｜>' -}}
+    {%- endfor -%}
+    {%- if message is not none -%}
+        {{- field('content', body(message)) -}}
+    {%- endif -%}
+    {{- '</｜system｜>' -}}
+{%- endmacro -%}
+
+{%- if not messages -%}
+    {{- raise_exception('Expected a nonempty messages array') -}}
+{%- endif -%}
+{%- set tools = tools or [] -%}
+{%- set state = namespace(environment=false, calls=[], output_index=0) -%}
+{{- '<｜begin▁of▁sentence｜>' -}}
+{%- if messages[0].role not in ['system', 'developer'] and (tools or budget is not none) -%}
+    {{- '<｜environment｜>' ~ system_item(none, tools, budget) -}}
+    {%- set state.environment = true -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set role = message.role -%}
+    {%- if role == 'assistant' -%}
+        {%- if state.environment -%}
+            {{- '</｜environment｜>' -}}
+            {%- set state.environment = false -%}
+        {%- endif -%}
+        {%- set thought = message.get('reasoning_content') -%}
+        {%- if thought is none -%}{%- set thought = message.get('thinking') -%}{%- endif -%}
+        {{- thought or message.get('reasoning') or '' -}}
+        {%- set answer = body(message) -%}
+        {%- if answer -%}
+            {{- '<｜user｜>' ~ field('content', answer) ~ '</｜user｜>' -}}
+        {%- endif -%}
+        {%- set state.calls = message.get('tool_calls') or [] -%}
+        {%- set state.output_index = 0 -%}
+        {%- for call in state.calls -%}
+            {%- set function = call.function if call.function is mapping else call -%}
+            {%- set args = function.get('arguments') -%}
+            {%- if args is none or args == '' -%}{%- set args = {} -%}{%- endif -%}
+            {%- if args is not mapping -%}
+                {{- raise_exception('INTELLECT-4 template requires tool call arguments as JSON objects') -}}
+            {%- endif -%}
+            {{- '<｜tool｜>' ~ field('name', function.name) ~ '<｜content｜>' -}}
+            {%- for key, value in args.items() -%}
+                {{- '<｜arg｜>' ~ field('name', key) ~ field('content', raw_or_json(value)) ~ '</｜arg｜>' -}}
+            {%- endfor -%}
+            {{- '</｜content｜></｜tool｜>' -}}
+        {%- endfor -%}
+        {{- '<｜return｜>' -}}
+    {%- else -%}
+        {%- if not state.environment -%}
+            {{- '<｜environment｜>' -}}
+            {%- set state.environment = true -%}
+        {%- endif -%}
+        {%- if loop.first and role in ['system', 'developer'] -%}
+            {{- system_item(message, tools, budget) -}}
+        {%- else -%}
+            {%- set tag = 'system' if role == 'developer' else role -%}
+            {%- if tag not in ['system', 'user', 'tool'] -%}
+                {{- raise_exception('Unsupported INTELLECT-4 message role ' ~ role) -}}
+            {%- endif -%}
+            {%- set name = message.get('name') -%}
+            {%- if role == 'tool' -%}
+                {%- if not name -%}
+                    {%- set match = namespace(call=none) -%}
+                    {%- for call in state.calls -%}
+                        {%- if match.call is none and call.get('id') and call.get('id') == message.get('tool_call_id') -%}
+                            {%- set match.call = call -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {%- if match.call is none and state.output_index < state.calls | length -%}
+                        {%- set match.call = state.calls[state.output_index] -%}
+                    {%- endif -%}
+                    {%- if match.call is not none -%}
+                        {%- set name = match.call.function.name if match.call.function is mapping else match.call.name -%}
+                    {%- endif -%}
+                {%- endif -%}
+                {%- if not name -%}
+                    {{- raise_exception('Tool output requires a name or a matching tool call') -}}
+                {%- endif -%}
+                {%- set state.output_index = state.output_index + 1 -%}
+            {%- endif -%}
+            {{- '<｜' ~ tag ~ '｜>' -}}
+            {%- if name -%}{{- field('name', name) -}}{%- endif -%}
+            {%- if message.get('metadata') is not none -%}
+                {{- field('metadata', raw_or_json(message.metadata)) -}}
+            {%- endif -%}
+            {{- field('content', body(message)) ~ '</｜' ~ tag ~ '｜>' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if state.environment -%}{{- '</｜environment｜>' -}}{%- endif -%}

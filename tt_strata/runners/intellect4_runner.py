@@ -14,7 +14,7 @@ RMSNorm, and TP4 `lm_head_fast_top1` argmax ALL run on Blackhole silicon (~26.6 
 from __future__ import annotations
 
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -30,6 +30,7 @@ from .compressed_decode import (
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
 )
 from .expert_sharding import mckp_tp4i_shape, pack_tp4i, resolve_expert_sharding, tp4i_source
+from .intellect4_format import Intellect4Format, request_depth
 from .prompt_pieces import PROMPT_LENGTHS, groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
@@ -44,33 +45,6 @@ ANS7 = [
     ("python_sq", "Write a one-line Python expression for the sum of squares from 1 to 10 (no explanation).", ("sum(", "range(", "385")),
     ("bool_logic", "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Answer Yes or No.", ("yes",)),
 ]
-
-
-def _chat_ids(tok, msgs: list[dict]) -> list[int]:
-    if getattr(tok, "chat_template", None):
-        out = tok.apply_chat_template(msgs, add_generation_prompt=True)
-        if isinstance(out, list):
-            return [int(x) for x in out]
-        if hasattr(out, "input_ids"):
-            ids = out.input_ids
-            return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
-        if isinstance(out, dict) and "input_ids" in out:
-            ids = out["input_ids"]
-            return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
-        return [int(x) for x in tok.encode(str(out))]
-    # Native DeepSeek-V4 / INTELLECT-4 tokens when no Jinja chat_template is set
-    parts = ["<｜begin▁of▁sentence｜>"]
-    for m in msgs:
-        role = m.get("role", "user")
-        content = m.get("content", "")
-        if role == "system":
-            parts.append(f"<｜system｜>{content}</｜system｜>")
-        elif role == "assistant":
-            parts.append(f"<｜Assistant｜>{content}<｜end▁of▁sentence｜>")
-        else:
-            parts.append(f"<｜User｜>{content}")
-    parts.append("<｜Assistant｜></think>\n")
-    return [int(x) for x in tok.encode("".join(parts), add_special_tokens=False)]
 
 
 def _to_dev_rep(dev, t: torch.Tensor, chips: int, *, dtype=None, layout=None, mc=None):
@@ -1184,6 +1158,74 @@ class Intellect4StrataHost:
         }
 
 
+def run_server(host: Intellect4StrataHost, chat: Intellect4Format, eos: set[int], args) -> None:
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _json(self, code: int, obj: dict) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._json(200, {"status": "ok", "model": args.model_id})
+            elif self.path == "/v1/models":
+                self._json(200, {"object": "list", "data": [{"id": args.model_id, "object": "model"}]})
+            else:
+                self._json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/v1/chat/completions":
+                return self._json(404, {"error": "not found"})
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(size))
+                if not isinstance(req, dict):
+                    raise ValueError("Expected a JSON request object")
+                msgs = req.get("messages")
+                if msgs is None:
+                    msgs = [{"role": "user", "content": req.get("prompt", "")}]
+                max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or args.max_new_tokens)
+                if max_tok < 1:
+                    raise ValueError("max_tokens must be positive")
+                tools = req.get("tools")
+                ids = chat.render(msgs, tools=tools, depth=request_depth(req))
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+                return self._json(400, {"error": str(exc)})
+            if len(ids) > host.max_seq:
+                return self._json(400, {"error": f"Prompt has {len(ids)} tokens, limit is {host.max_seq}"})
+            with self.server.trace_request(lock, DecodeTraceError, release=host._decode_trace.forget) as ready:
+                if not ready:
+                    return self._json(503, {"error": "decoder unavailable"})
+                gids, st = host.generate(ids, max_new_tokens=max_tok, eos_ids=eos)
+            message, finish = chat.parse(gids, stop_ids=eos, tools=tools)
+            now = int(time.time())
+            return self._json(200, {
+                "id": f"chatcmpl-{now}",
+                "object": "chat.completion",
+                "created": now,
+                "model": req.get("model") or args.model_id,
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                "usage": {
+                    "prompt_tokens": st["prompt_tokens"],
+                    "completion_tokens": st["gen_tokens"],
+                    "total_tokens": st["prompt_tokens"] + st["gen_tokens"],
+                },
+                "x_tt_stats": st,
+            })
+
+    srv = server_stop.TraceHTTPServer((args.host, args.port), Handler)
+    print(f"[intellect4-strata] Listening on http://{args.host}:{args.port} ({args.model_id})", flush=True)
+    server_stop.serve(srv, lock)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--store", type=Path, required=True)
@@ -1225,8 +1267,8 @@ def main() -> None:
             validate_expert_sharding(store, args.chips, args.expert_sharding, min(n_layers, args.max_layers or n_layers))
         except ValueError as exc:
             ap.error(str(exc))
-    tok = AutoTokenizer.from_pretrained(str(args.store))
-    eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
+    chat = Intellect4Format(AutoTokenizer.from_pretrained(str(args.store)))
+    eos = chat.stop_ids(args.store)
     server_stop.exit_on_sigterm()
 
     def load(dev, trace):
@@ -1242,67 +1284,13 @@ def main() -> None:
         load, open_device, chips=args.chips, trace_region=192 << 20, requested=not args.no_trace, warm=args.mode == "serve",
     ) as host:
         if args.mode == "generate":
-            ids = _chat_ids(tok, [{"role": "user", "content": args.prompt}])
+            ids = chat.render([{"role": "user", "content": args.prompt}])
             gids, st = host.generate(ids, max_new_tokens=args.max_new_tokens, eos_ids=eos)
-            print("=== OUTPUT ===\n" + tok.decode(gids, skip_special_tokens=True))
+            message, _ = chat.parse(gids, stop_ids=eos)
+            print("=== OUTPUT ===\n" + message["content"])
             print("=== STATS ===\n" + json.dumps(st, indent=2))
         elif args.mode == "serve":
-            import threading
-            from http.server import BaseHTTPRequestHandler
-
-            _lock = threading.Lock()
-
-            class _Handler(BaseHTTPRequestHandler):
-                def log_message(self, fmt, *a):
-                    pass
-
-                def _json(self, code: int, obj: dict) -> None:
-                    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-                    self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_GET(self):
-                    if self.path == "/health":
-                        self._json(200, {"status": "ok", "model": args.model_id})
-                    elif self.path == "/v1/models":
-                        self._json(200, {"object": "list", "data": [{"id": args.model_id, "object": "model"}]})
-                    else:
-                        self._json(404, {"error": "not found"})
-
-                def do_POST(self):
-                    if self.path != "/v1/chat/completions":
-                        self._json(404, {"error": "not found"})
-                        return
-                    n = int(self.headers.get("Content-Length", "0"))
-                    req = json.loads(self.rfile.read(n).decode("utf-8"))
-                    msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "")}]
-                    max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or args.max_new_tokens)
-                    with self.server.trace_request(_lock, DecodeTraceError, release=host._decode_trace.forget) as ready:
-                        if not ready:
-                            return self._json(503, {"error": "decoder unavailable"})
-                        ids = _chat_ids(tok, msgs)
-                        gids, st = host.generate(ids, max_new_tokens=max_tok, eos_ids=eos)
-                        txt = tok.decode(gids, skip_special_tokens=True)
-                    self._json(200, {
-                        "id": f"chatcmpl-{int(time.time())}",
-                        "object": "chat.completion",
-                        "created": int(time.time()),
-                        "model": req.get("model") or args.model_id,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": txt}, "finish_reason": "stop"}],
-                        "usage": {
-                            "prompt_tokens": st["prompt_tokens"],
-                            "completion_tokens": st["gen_tokens"],
-                            "total_tokens": st["prompt_tokens"] + st["gen_tokens"],
-                        },
-                        "x_tt_stats": st,
-                    })
-
-            srv = server_stop.TraceHTTPServer((args.host, args.port), _Handler)
-            print(f"[intellect4-strata] Listening on http://{args.host}:{args.port} ({args.model_id})", flush=True)
-            server_stop.serve(srv, _lock)
+            run_server(host, chat, eos, args)
         else:
             pp_ids = ([1] + list(range(100, 611)))[:512]
             t_w0 = time.perf_counter()
@@ -1322,9 +1310,10 @@ def main() -> None:
             checks = []
             passed = 0
             for name, q, needles in ANS7:
-                ids = _chat_ids(tok, [{"role": "user", "content": q}])
+                ids = chat.render([{"role": "user", "content": q}])
                 gids, _ = host.generate(ids, max_new_tokens=64, eos_ids=eos)
-                txt = tok.decode(gids, skip_special_tokens=True)
+                message, _ = chat.parse(gids, stop_ids=eos)
+                txt = message["content"]
                 ok = any(n in txt.lower() for n in needles)
                 passed += int(ok)
                 checks.append({"name": name, "pass": ok, "reply": txt[:160]})

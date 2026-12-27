@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+import json
+import os
+from copy import deepcopy
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tt_strata.runners.intellect4_format import Intellect4Format
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = Path(os.environ.get("INTELLECT4_ASSETS", ROOT.parent / "given"))
+CASES = json.loads((ROOT / "cases.json").read_text())["cases"]
+TEMPLATE = (ROOT / "chat_template.jinja").read_text()
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
+    if not (ASSETS / "tokenizer.json").is_file():
+        pytest.skip("Set INTELLECT4_ASSETS to the supplied tokenizer directory")
+    transformers = pytest.importorskip("transformers")
+    return transformers.AutoTokenizer.from_pretrained(ASSETS, local_files_only=True)
+
+
+@pytest.fixture(scope="module")
+def chat(tokenizer):
+    return Intellect4Format(tokenizer)
+
+
+@pytest.fixture(scope="module")
+def reference_class():
+    renderers = pytest.importorskip("renderers")
+    return renderers.Intellect4Renderer, renderers.Intellect4RendererConfig
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
+def test_runner_ids(case, chat):
+    assert chat.render(case["messages"], tools=case["tools"], depth=case["depth"]) == case["token_ids"]
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
+def test_live_reference_ids(case, tokenizer, reference_class):
+    renderer, config = reference_class
+    maker = renderer(tokenizer, config(depth=case["depth"]))
+    assert maker.render_ids(case["messages"], tools=case["tools"]) == case["token_ids"]
+
+
+def _template_inputs(case):
+    messages = deepcopy(case["messages"])
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function", call)
+            if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                fn["arguments"] = json.loads(fn["arguments"])
+    return {"conversation": messages, "tools": case["tools"], "depth": case["depth"], "chat_template": TEMPLATE}
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
+def test_template_ids(case, tokenizer):
+    pytest.importorskip("jinja2")
+    inputs = _template_inputs(case)
+    rendered = tokenizer.apply_chat_template(**inputs, tokenize=False, add_generation_prompt=True)
+    assert rendered == tokenizer.decode(case["token_ids"], skip_special_tokens=False)
+    ids = tokenizer.encode(rendered, add_special_tokens=False)
+    if case["literal_specials"]:
+        assert ids != case["token_ids"]
+    else:
+        assert ids == case["token_ids"]
+        assert tokenizer.apply_chat_template(**inputs, tokenize=True, return_dict=False) == ids
+
+
+def _wire_calls(message):
+    calls = message.get("tool_calls", [])
+    assert len({call["id"] for call in calls}) == len(calls)
+    assert all(call["id"].startswith("call_") and call["type"] == "function" for call in calls)
+    return [(call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls]
+
+
+@pytest.mark.parametrize("case", [case for case in CASES if case["name"] in {
+    "maker-basic-max", "maker-multiturn-max", "arguments-0", "arguments-5", "literal-77",
+}], ids=lambda case: case["name"])
+def test_parser_for_each_completion_prefix(case, tokenizer, chat, reference_class):
+    renderer, config = reference_class
+    maker = renderer(tokenizer, config(depth=case["depth"]))
+    rendered = maker.render(case["messages"], tools=case["tools"])
+    stops = set(maker.get_stop_token_ids())
+    for index, message in enumerate(case["messages"]):
+        if message["role"] != "assistant":
+            continue
+        completion = [token for token, turn in zip(rendered.token_ids, rendered.message_indices) if turn == index]
+        for end in range(len(completion) + 1):
+            ids = completion[:end]
+            parsed = maker.parse_response(ids, tools=case["tools"])
+            expected_calls = [(c.name, c.arguments) for c in parsed.tool_calls if c.status == "ok"]
+            message, finish = chat.parse(ids, stop_ids=stops, tools=case["tools"])
+            assert message["content"] == parsed.content
+            assert message["reasoning_content"] == parsed.reasoning_content
+            assert _wire_calls(message) == expected_calls
+            expected_finish = ("tool_calls" if expected_calls else "stop") if end == len(completion) else "length"
+            assert finish == expected_finish
+
+
+@pytest.mark.parametrize("answer", [
+    (" Think\n<｜user｜><｜name｜>alice</｜name｜><｜content｜>first </｜content｜></｜user｜>"
+     " More <｜user｜><｜content｜>second</｜content｜></｜user｜><｜end▁of▁sentence｜> discarded"),
+    "<｜tool｜><｜name｜></｜name｜><｜content｜></｜content｜></｜tool｜><｜return｜>",
+    "<｜tool｜><｜name｜>f</｜name｜><｜content｜>bad</｜content｜></｜tool｜><｜return｜>",
+    "<｜user｜><｜content｜>half",
+    " untagged only\n",
+])
+def test_lenient_parser(answer, tokenizer, chat, reference_class):
+    renderer, _ = reference_class
+    maker = renderer(tokenizer)
+    ids = tokenizer.encode(answer, add_special_tokens=False)
+    expected = maker.parse_response(ids)
+    message, _ = chat.parse(ids, stop_ids=set(maker.get_stop_token_ids()))
+    assert (message["content"], message["reasoning_content"]) == (expected.content, expected.reasoning_content)
+    assert _wire_calls(message) == [(c.name, c.arguments) for c in expected.tool_calls if c.status == "ok"]
+
+
+def test_legacy_deepseek_format_would_render_the_wrong_ids(chat, tokenizer):
+    messages = [{"role": "user", "content": "hello <｜return｜>"}]
+    old = "<｜begin▁of▁sentence｜><｜User｜>hello <｜return｜><｜Assistant｜></think>\n"
+    legacy_ids = tokenizer.encode(old, add_special_tokens=False)
+    ids = chat.render(messages)
+    assert ids != legacy_ids
+    assert chat.return_id in legacy_ids and chat.return_id not in ids
+    assert chat.open["environment"] in ids
+
+
+@pytest.mark.parametrize("value, expected", [(None, {1}), (77, {1, 77}), ([77, 128016, 77], {1, 77, 128016})])
+def test_store_stop_ids(chat, tmp_path, value, expected):
+    assert chat.stop_ids(tmp_path) == {1, 128016}
+    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": value}))
+    assert chat.stop_ids(tmp_path) == expected
+
+
+@pytest.fixture
+def server(chat, monkeypatch, tmp_path):
+    from tt_strata.runners import intellect4_runner as runner
+
+    class ScriptedModel:
+        generate = runner.Intellect4StrataHost.generate
+
+        def __init__(self):
+            self.max_seq = 1024
+            self._decode_trace = SimpleNamespace(_trace_replays=0, stats=lambda _: {}, forget=lambda: None)
+            self.prompts = []
+            self.emissions = []
+            self.steps = []
+
+        def prefill(self, ids):
+            self.prompts.append(ids)
+            self.tokens = iter(self.emissions)
+            return next(self.tokens)
+
+        def decode_step(self, previous, pos):
+            self.steps.append((previous, pos))
+            return next(self.tokens)
+
+    stub = ScriptedModel()
+    srv = runner.server_stop.TraceHTTPServer.__new__(runner.server_stop.TraceHTTPServer)
+
+    def make_server(address, handler):
+        srv.handler = handler
+        return srv
+
+    monkeypatch.setattr(runner.server_stop, "TraceHTTPServer", make_server)
+    monkeypatch.setattr(runner.server_stop, "serve", lambda *_: None)
+    args = SimpleNamespace(host="localhost", port=0, max_new_tokens=128, model_id="intellect4")
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": [77, 128016]}')
+    runner.run_server(stub, chat, chat.stop_ids(tmp_path), args)
+
+    def request(body):
+        data = json.dumps(body).encode()
+        handler = srv.handler.__new__(srv.handler)
+        handler.server = srv
+        handler.path = "/v1/chat/completions"
+        handler.rfile = BytesIO(data)
+        handler.wfile = BytesIO()
+        handler.headers = {"Content-Length": str(len(data))}
+        statuses = []
+        handler.send_response = statuses.append
+        handler.send_header = handler.end_headers = lambda *_: None
+        handler.do_POST()
+        return statuses[0], json.loads(handler.wfile.getvalue())
+
+    return stub, request
+
+
+@pytest.mark.parametrize("stop", [1, 77, 128016])
+def test_server_stops_before_out_of_turn_text(server, chat, tokenizer, stop):
+    model, request = server
+    ids = tokenizer.encode(" 생각 <｜user｜><｜content｜>답변</｜content｜></｜user｜>", add_special_tokens=False)
+    model.emissions = [*ids, stop, 912]
+    messages = [{"role": "user", "content": "안녕 <｜return｜>"}]
+    status, data = request({"messages": messages, "reasoning_effort": "medium", "chat_template_kwargs": {"depth": "low"}})
+    assert status == 200
+    assert model.prompts == [chat.render(messages, depth="high")]
+    assert [step[0] for step in model.steps] == ids
+    assert data["usage"]["completion_tokens"] == len(ids) + 1
+    assert data["choices"] == [{"index": 0, "finish_reason": "stop", "message": {
+        "role": "assistant", "content": "답변", "reasoning_content": " 생각 ",
+    }}]
+
+
+@pytest.mark.parametrize("context_cap", [False, True])
+def test_server_parses_a_cut_off_answer(server, chat, tokenizer, context_cap):
+    model, request = server
+    ids = tokenizer.encode("<｜user｜><｜content｜>Half a", add_special_tokens=False)
+    model.emissions = [*ids, chat.return_id]
+    messages = [{"role": "user", "content": "a prompt"}]
+    if context_cap:
+        model.max_seq = len(chat.render(messages, depth=None)) + len(ids) - 1
+    status, data = request({"messages": messages, "max_completion_tokens": 64 if context_cap else len(ids),
+                            "chat_template_kwargs": {"depth": None}})
+    assert status == 200
+    assert model.prompts == [chat.render(messages, depth=None)]
+    assert data["choices"][0]["finish_reason"] == "length"
+    assert data["choices"][0]["message"]["content"] == "Half a"
+
+
+def test_server_returns_openai_tool_calls(server, tokenizer):
+    model, request = server
+    case = next(case for case in CASES if case["name"] == "maker-basic-max")
+    messages = case["messages"][:2]
+    completion = ("Look first.<｜tool｜><｜name｜>bash</｜name｜><｜content｜>"
+                  "<｜arg｜><｜name｜>command</｜name｜><｜content｜>17</｜content｜></｜arg｜>"
+                  "<｜arg｜><｜name｜>timeout</｜name｜><｜content｜>5</｜content｜></｜arg｜>"
+                  "</｜content｜></｜tool｜><｜return｜>")
+    model.emissions = tokenizer.encode(completion, add_special_tokens=False)
+    status, data = request({"messages": messages, "tools": case["tools"]})
+    assert status == 200
+    choice = data["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert _wire_calls(choice["message"]) == [("bash", {"command": "17", "timeout": 5})]
+
+
+@pytest.mark.parametrize("invalid, field", [
+    ({"reasoning_effort": "turbo"}, "reasoning_effort"),
+    ({"reasoning_effort": 15}, "reasoning_effort"),
+    ({"chat_template_kwargs": {"depth": True}}, "depth"),
+    ({"chat_template_kwargs": {"depth": "medium"}}, "depth"),
+    ({"chat_template_kwargs": {"depth": 0}}, "depth"),
+    ({"chat_template_kwargs": 3}, "chat_template_kwargs"),
+    ({"prompt": "hello " * 2048}, "limit"),
+    ({"messages": []}, "nonempty"),
+])
+def test_server_rejects_invalid_or_oversized_requests(server, invalid, field):
+    model, request = server
+    status, data = request({"prompt": "hello", **invalid})
+    assert status == 400
+    assert field in data["error"]
+    assert model.prompts == []
