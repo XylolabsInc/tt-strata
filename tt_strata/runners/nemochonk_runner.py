@@ -320,41 +320,47 @@ class TekkenV15Tokenizer:
             raise ValueError("NemoChonk tool calls must be followed by their results")
         return ids
 
-    def _decode_tool_calls(self, ids: list[int], functions: dict[str, dict]) -> list[dict]:
+    def _decode_tool_calls(self, ids: list[int], functions: dict[str, dict]) -> tuple[list[dict], str]:
         offsets = [i for i, token in enumerate(ids) if token == self.tool_calls_start] + [len(ids)]
-        calls = []
+        calls, unregistered = [], []
         for start, stop in zip(offsets, offsets[1:]):
             block = ids[start + 1:stop]
             if self.tool_args_start not in block:
+                if not functions:
+                    unregistered.extend(ids[start:stop])
                 continue
             separator = block.index(self.tool_args_start)
             name = self.decode(block[:separator])
+            if name not in functions:
+                unregistered.extend(ids[start:stop])
+                continue
             raw = self.decode(block[separator + 1:])
-            if name not in functions or not raw.strip():
+            if not raw.strip():
                 continue
             try:
                 args = tool_arguments(raw, "NemoChonk tool arguments")
             except REQUEST_ERRORS:
                 continue
             calls.append(openai_tool_call(name, args))
-        return calls
+        return calls, self.decode(unregistered)
 
     def parse_chat(self, ids: list[int], *, functions: dict[str, dict] | None = None, thinking_open: bool = False) -> dict:
         reasoning, content = [], []
         target = reasoning if thinking_open else content
         calls = []
+        unregistered = ""
         end = ids.index(self.eos_id) if self.eos_id in ids else len(ids)
         for i, token in enumerate(ids[:end]):
             if token == self.think_start:
                 target = reasoning
             elif token == self.think_end:
                 target = content
-            elif token == self.tool_calls_start and target is content and functions:
-                calls = self._decode_tool_calls(ids[i:end], functions)
+            elif token == self.tool_calls_start and target is content:
+                calls, unregistered = self._decode_tool_calls(ids[i:end], functions or {})
                 break
             else:
                 target.append(token)
-        message = {"role": "assistant", "content": self.decode(content, skip_special=True),
+        message = {"role": "assistant", "content": self.decode(content, skip_special=True) + unregistered,
                    "reasoning_content": self.decode(reasoning, skip_special=True) or None}
         if calls:
             message["tool_calls"] = calls

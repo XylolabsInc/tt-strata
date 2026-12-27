@@ -113,6 +113,7 @@ def _read_argument(value: str, schema):
         return value
     try:
         decoded = json.loads(value)
+        json.dumps(decoded, allow_nan=False)
     except (ValueError, RecursionError):
         return value
     if allowed is None or "string" not in allowed:
@@ -273,12 +274,10 @@ class Intellect4Format:
             return self._decode(ids[pos + 1:])
         return self._decode(ids)
 
-    def _read_call(self, ids: list[int], schemas: dict) -> dict | None:
-        name, pos = self._field(ids, 0, "name")
-        if not name or ids[pos:pos + 1] != [self.open["content"]] or ids[-1] != self.close["content"]:
+    def _read_call(self, ids: list[int], name: str, pos: int, schema) -> dict | None:
+        if ids[pos:pos + 1] != [self.open["content"]] or ids[-1] != self.close["content"]:
             return None
         args = {}
-        schema = schemas.get(name)
         properties = schema.get("properties") if isinstance(schema, Mapping) else None
         if not isinstance(properties, Mapping):
             properties = {}
@@ -293,7 +292,7 @@ class Intellect4Format:
             args[key] = _read_argument(value, properties.get(key))
             pos += 1
         return {"id": f"call_{uuid4().hex[:24]}", "type": "function",
-                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}}
 
     def parse(self, ids: list[int], *, stop_ids: set[int], tools: list[dict] | None = None) -> tuple[dict, str]:
         end = next((i for i, token in enumerate(ids) if token in stop_ids), len(ids))
@@ -311,8 +310,12 @@ class Intellect4Format:
             block = ids[pos + 1:close]
             if token == self.open["user"]:
                 content.append(self._answer_text(block, complete=close < end))
-            elif close < end and (call := self._read_call(block, schemas)) is not None:
-                calls.append(call)
+            else:
+                name, fields = self._field(block, 0, "name")
+                if name and name not in schemas:
+                    content.append(self._decode(ids[pos:min(close + 1, end)]))
+                elif name and close < end and (call := self._read_call(block, name, fields, schemas[name])) is not None:
+                    calls.append(call)
             pos = close + 1
         message = {"role": "assistant", "content": "".join(content), "reasoning_content": self._decode(reasoning) or None}
         if calls:

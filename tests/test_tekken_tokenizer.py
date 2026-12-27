@@ -232,6 +232,17 @@ def test_nemochonk_tool_round_trip_uses_wire_ids_but_encodes_results_in_call_ord
     assert choice["finish_reason"] == "length" and len(choice["message"]["tool_calls"]) == 1
 
 
+@pytest.mark.parametrize("functions", [{}, {"hours": {}}])
+def test_nemochonk_keeps_an_unregistered_tool_as_content(tekken, functions):
+    tok = TekkenV15Tokenizer(tekken)
+    markers = tok.special_str_to_id
+    output = [*tok.encode("Visible."), markers["[TOOL_CALLS]"], *tok.encode("example"),
+              markers["[ARGS]"], *tok.encode("{}"), tok.eos_id]
+    message = tok.parse_chat(output, functions=functions)
+    assert message["content"] == "Visible.[TOOL_CALLS]example[ARGS]{}"
+    assert "tool_calls" not in message
+
+
 @pytest.mark.parametrize("results", [
     [],
     [{"role": "tool", "tool_call_id": "call_a", "content": "only one"}],

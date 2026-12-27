@@ -108,6 +108,15 @@ def test_muse_self_then_user_turn_exposes_only_the_user_text():
     assert reply == {"role": "assistant", "content": "The answer is 7.", "reasoning_content": "Check first."}
 
 
+@pytest.mark.parametrize("recipient", ["example", "schedule"])
+def test_muse_keeps_an_unregistered_tool_as_content(recipient):
+    tok = MiniGlimmerTokenizer()
+    body = '<atem:invoke name="example"></atem:invoke>'
+    output = f" to={recipient}<|message|>{body}<|eot|>"
+    reply, finish = GlimmerReply(tok).parse(tok.encode(output), STOPS, validate_tools(TOOLS, namespaces=True))
+    assert finish == "stop" and reply["content"] == body and "tool_calls" not in reply
+
+
 def test_muse_recipient_aliases_cannot_choose_a_different_function():
     tok = MiniGlimmerTokenizer()
     parser = GlimmerReply(tok)

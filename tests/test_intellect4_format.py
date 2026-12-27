@@ -164,15 +164,19 @@ def test_parser_for_each_completion_prefix(case, tokenizer, chat, reference_clas
     maker = renderer(tokenizer, config(depth=case["depth"]))
     rendered = maker.render(case["messages"], tools=case["tools"])
     stops = set(maker.get_stop_token_ids())
+    tools = case["tools"]
+    if case["name"].startswith("arguments-"):
+        # Compare argument parsing with both fixture calls registered.
+        tools = [*tools, {"type": "function", "function": {"name": "other"}}]
     for index, message in enumerate(case["messages"]):
         if message["role"] != "assistant":
             continue
         completion = [token for token, turn in zip(rendered.token_ids, rendered.message_indices) if turn == index]
         for end in range(len(completion) + 1):
             ids = completion[:end]
-            parsed = maker.parse_response(ids, tools=case["tools"])
+            parsed = maker.parse_response(ids, tools=tools)
             expected_calls = [(c.name, c.arguments) for c in parsed.tool_calls if c.status == "ok"]
-            message, finish = chat.parse(ids, stop_ids=stops, tools=case["tools"])
+            message, finish = chat.parse(ids, stop_ids=stops, tools=tools)
             assert message["content"] == parsed.content
             assert message["reasoning_content"] == parsed.reasoning_content
             assert _wire_calls(message) == expected_calls
@@ -193,8 +197,9 @@ def test_lenient_parser(answer, tokenizer, chat, reference_class):
     renderer, _ = reference_class
     maker = renderer(tokenizer)
     ids = tokenizer.encode(answer, add_special_tokens=False)
-    expected = maker.parse_response(ids)
-    message, _ = chat.parse(ids, stop_ids=set(maker.get_stop_token_ids()))
+    tools = [{"type": "function", "function": {"name": "f"}}]
+    expected = maker.parse_response(ids, tools=tools)
+    message, _ = chat.parse(ids, stop_ids=set(maker.get_stop_token_ids()), tools=tools)
     assert (message["content"], message["reasoning_content"]) == (expected.content, expected.reasoning_content)
     assert _wire_calls(message) == [(c.name, c.arguments) for c in expected.tool_calls if c.status == "ok"]
 
@@ -215,6 +220,29 @@ def test_parser_infers_enum_argument_types(small_chat, values, raw, expected):
     )
     message, finish = small_chat.parse(small_chat.tokenizer.encode(output), stop_ids={1, 128016}, tools=tools)
     assert finish == "tool_calls" and _wire_calls(message) == [("pick", {"choice": expected})]
+
+
+@pytest.mark.parametrize("tools", [None, [{"type": "function", "function": {"name": "weather"}}]])
+def test_parser_keeps_an_unregistered_tool_as_content(server_chat, tools):
+    block = "<｜tool｜><｜name｜>example</｜name｜><｜content｜></｜content｜></｜tool｜>"
+    output = server_chat.tokenizer.encode("Think." + block + RETURN, add_special_tokens=False)
+    message, finish = server_chat.parse(output, stop_ids={1, 128016}, tools=tools)
+    assert finish == "stop"
+    assert message == {"role": "assistant", "content": block, "reasoning_content": "Think."}
+
+
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", '[{"value":1e999}]'])
+def test_intellect4_tool_arguments_serialize_as_finite_json(small_chat, raw):
+    tools = [{"type": "function", "function": {"name": "pick", "parameters": {
+        "type": "object", "properties": {"choice": {}},
+    }}}]
+    reply = (
+        "<｜tool｜><｜name｜>pick</｜name｜><｜content｜>"
+        f"<｜arg｜><｜name｜>choice</｜name｜><｜content｜>{raw}</｜content｜></｜arg｜>"
+        "</｜content｜></｜tool｜><｜return｜>"
+    )
+    message, finish = small_chat.parse(small_chat.tokenizer.encode(reply), stop_ids={1, 128016}, tools=tools)
+    assert finish == "tool_calls" and _wire_calls(message) == [("pick", {"choice": raw})]
 
 
 @pytest.mark.parametrize(("tail", "content"), [

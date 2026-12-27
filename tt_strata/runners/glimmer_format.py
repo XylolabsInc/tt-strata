@@ -49,13 +49,16 @@ def _tool_name(name: str, functions: dict) -> str | None:
     return None
 
 
-def _parse_calls(name: str, text: str, functions: dict) -> list[dict]:
+def _parse_calls(name: str, text: str, functions: dict) -> tuple[list[dict], str]:
     function = functions[name]
     schema = function.get("parameters") or {}
     properties = schema.get("properties", {})
-    calls = []
+    calls, unregistered = [], []
     for invoke in _INVOKE.finditer(text):
-        if _tool_name(html.unescape(invoke[1]), functions) != name:
+        tool = _tool_name(html.unescape(invoke[1]), functions)
+        if tool is None:
+            unregistered.append(invoke[0])
+        if tool != name:
             continue
         body = invoke[2]
         args = {}
@@ -69,8 +72,8 @@ def _parse_calls(name: str, text: str, functions: dict) -> list[dict]:
         else:
             if not body[end:].strip():
                 calls.append({"id": f"call_{uuid4().hex[:24]}", "type": "function",
-                              "function": {"name": name, "arguments": json.dumps(args)}})
-    return calls
+                              "function": {"name": name, "arguments": json.dumps(args, allow_nan=False)}})
+    return calls, "".join(unregistered)
 
 
 class GlimmerReply:
@@ -109,7 +112,11 @@ class GlimmerReply:
                 elif recipient in (None, "self", "commentary"):
                     reasoning.append(body)
                 elif name := _tool_name(recipient, functions):
-                    calls.extend(_parse_calls(name, body, functions))
+                    emitted, unregistered = _parse_calls(name, body, functions)
+                    calls.extend(emitted)
+                    content.append(unregistered)
+                elif recipient != "developer":
+                    content.append(body)
         else:
             raw = self._decode(reply)
             if end < len(ids) or not _PARTIAL_HEADER.fullmatch(raw):
