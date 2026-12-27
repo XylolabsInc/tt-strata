@@ -76,15 +76,18 @@ def test_checks_ep_and_tp4i_codec_ownership():
         validate_banked_codecs(tp, tp, **fields)
 
 
-def test_uneven_ep_image_requires_decode_only_loading():
-    owners = np.repeat(np.arange(4), [100, 64, 64, 60])
+def test_uneven_ep_image_checks_only_the_configured_prefill():
+    owners = np.repeat(np.arange(4), [300, 92, 92, 92])
     records = np.arange(owners.size) % 5
     gu = np.concatenate([metadata(np.where(owners == rank, records, 255)) for rank in range(4)])
     dn = np.concatenate([metadata(np.where(owners == rank, (records + 1) % 5, 255)) for rank in range(4)])
-    fields = dict(label="fixture", experts=288, banks=2, chips=4)
-    with pytest.raises(ValueError, match="rank 0 owns 100 routed experts.*allotment of 72"):
-        validate_banked_codecs(gu, dn, **fields)
-    assert validate_banked_codecs(gu, dn, **fields, batched_prefill=False) == ({0, 1, 2, 3, 4}, 100)
+    fields = dict(label="fixture", experts=576, banks=2, chips=4)
+    expected = ({0, 1, 2, 3, 4}, 300)
+    assert validate_banked_codecs(gu, dn, **fields) == expected
+    assert validate_banked_codecs(gu, dn, **fields, prefill=(8, (32, 128, 512))) == expected
+    assert validate_banked_codecs(gu, dn, **fields, prefill=(32, (32, 128))) == expected
+    with pytest.raises(ValueError, match="rank 0 owns 300 routed experts.*512 rows and top-32.*802 buckets"):
+        validate_banked_codecs(gu, dn, **fields, prefill=(32, (32, 128, 512)))
 
 
 def test_ep_prefill_allotment_excludes_the_shared_expert():
@@ -93,7 +96,9 @@ def test_ep_prefill_allotment_excludes_the_shared_expert():
                                   decode_only=1) == ({2, 3}, 1)
 
 
-def test_ep_accepts_safe_uneven_placement():
-    owners = np.repeat(np.arange(4), [3, 2, 2, 1])
-    meta = np.concatenate([metadata(np.where(owners == rank, 2, 255)) for rank in range(4)])
-    assert validate_banked_codecs(meta, meta, label="fixture", experts=8, banks=2, chips=4) == ({2}, 3)
+@pytest.mark.parametrize("counts", [(266, 265), (76, 60, 60, 60), (84, 68, 68, 68)])
+def test_ep_accepts_fitting_placements(counts):
+    owners = np.repeat(np.arange(len(counts)), counts)
+    meta = np.concatenate([metadata(np.where(owners == rank, 2, 255)) for rank in range(len(counts))])
+    fields = dict(label="fixture", experts=sum(counts), banks=2, chips=len(counts))
+    assert validate_banked_codecs(meta, meta, **fields, prefill=(8, (32, 128, 512))) == ({2}, max(counts))

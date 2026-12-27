@@ -1637,6 +1637,7 @@ def upload_packed_layer(
     *,
     dn_cpb_override: int | None = None,
     alloc_inv_sxd: bool = False,
+    prefill: tuple[int, tuple[int, ...]] | None = None,
 ) -> dict[str, Any]:
     """Upload host-packed `TP4_I` or `EP` rank buffers to Blackhole DRAM (<= 32 KiB sharded pages)."""
     m = packed["meta"]
@@ -1674,7 +1675,7 @@ def upload_packed_layer(
         packed["gu_meta"], packed["dn_meta"], label=f"Strata {sharding} image",
         experts=E, banks=banks, chips=chips, decode_only=decode_only, sharding=sharding,
         gu_declared=gu_declared, dn_declared=m.get("codecs_dn", gu_declared),
-        batched_prefill=os.environ.get("STRATA_BATCHED_PREFILL", "1") != "0",
+        prefill=prefill,
     )
 
     import ttnn

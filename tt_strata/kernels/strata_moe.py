@@ -1202,19 +1202,27 @@ def moe_layer(
     own_xrot = x_rot is None
     if own_xrot:
         x_rot = fwht128(x, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
-    h = gate_up(
-        x_rot, P, ids, w, k,
-        exp_cpb=gu_exp_cpb, ids32=ids32, swiglu_limit=swiglu_limit, act_mode=act_mode,
-        clamp_after_silu=clamp_after_silu,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
-    )
-    if own_xrot:
-        ttnn.deallocate(x_rot)
-    h_rot = fwht128(h, h128, memory_config=ttnn.L1_MEMORY_CONFIG) if (P.get("is_bfp4_only") or P.get("inv_sxd_unit")) else fwht128_sxd(h, P["inv_sxd"], ids, k, P["I"], h128, ids32=ids32, memory_config=ttnn.L1_MEMORY_CONFIG)
-    ttnn.deallocate(h)
-    y = down(h_rot, P, ids, k, ids32=ids32, memory_config=memory_config or ttnn.L1_MEMORY_CONFIG)
-    ttnn.deallocate(h_rot)
-    return y
+    try:
+        h = gate_up(
+            x_rot, P, ids, w, k,
+            exp_cpb=gu_exp_cpb, ids32=ids32, swiglu_limit=swiglu_limit, act_mode=act_mode,
+            clamp_after_silu=clamp_after_silu,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+    finally:
+        if own_xrot:
+            ttnn.deallocate(x_rot)
+    try:
+        if P.get("is_bfp4_only") or P.get("inv_sxd_unit"):
+            h_rot = fwht128(h, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
+        else:
+            h_rot = fwht128_sxd(h, P["inv_sxd"], ids, k, P["I"], h128, ids32=ids32, memory_config=ttnn.L1_MEMORY_CONFIG)
+    finally:
+        ttnn.deallocate(h)
+    try:
+        return down(h_rot, P, ids, k, ids32=ids32, memory_config=memory_config or ttnn.L1_MEMORY_CONFIG)
+    finally:
+        ttnn.deallocate(h_rot)
 
 
 def _append_extra_bfp4_experts(
@@ -1443,7 +1451,6 @@ def pack_layer_from_bfp4_store(
 
             routed_codecs, local_experts = validate_banked_codecs(
                 gum_arr, dnm_arr, label=str(bfp4_ep_bin), experts=E, banks=banks, chips=chips,
-                batched_prefill=os.environ.get("STRATA_BATCHED_PREFILL", "1") != "0",
             )
             if routed_codecs != {CODEC_BFP4_R}:
                 raise ValueError(f"{bfp4_ep_bin}: expected a BFP4_R-only image")
@@ -1846,6 +1853,7 @@ def pack_layer_from_mixed_store(
     act_mode: Optional[str] = None,
     alloc_inv_sxd: bool = True,
     use_ep_sidecar: bool = True,
+    prefill: tuple[int, tuple[int, ...]] | None = None,
 ) -> dict:
     """Zero-FWHT loader from pre-quantized .mckp.bin/.json (mixed S2_K + S3_K) into 1 chip (EP1) or 2/4-chip Mesh.
 
@@ -1855,7 +1863,7 @@ def pack_layer_from_mixed_store(
     import json as _json
     import numpy as np
 
-    from tt_strata.format.mckp_metadata import record_codec_declaration, validate_banked_codecs
+    from tt_strata.format.mckp_metadata import check_prefill_placement, record_codec_declaration, validate_banked_codecs
     from tt_strata.format.tensix_format import CODEC_NAME
 
     CODEC_SKIP = 255
@@ -1931,7 +1939,7 @@ def pack_layer_from_mixed_store(
             routed_codecs, local_experts = validate_banked_codecs(
                 gum_arr, dnm_arr, label=str(bh_ep_bin), experts=E, banks=banks, chips=chips,
                 gu_declared=gu_declared, dn_declared=epm.get("codecs_dn", gu_declared),
-                batched_prefill=os.environ.get("STRATA_BATCHED_PREFILL", "1") != "0",
+                prefill=prefill,
             )
             E_tot = E
             if extra_bfp4_experts:
@@ -1992,6 +2000,8 @@ def pack_layer_from_mixed_store(
     core_slices = _dn_core_slices(bank_cols, dn_cpb)
     assert E % chips == 0
     E_loc = E // chips
+    if prefill is not None:
+        check_prefill_placement(str(meta_path), 0, E_loc, *prefill)
     gu_r = 256
     dn_r = 256
 

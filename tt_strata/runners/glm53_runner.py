@@ -34,7 +34,7 @@ from . import paths as _paths, server_stop
 from .decode_options import enable_measured
 from .expert_sharding import expert_dims as _expert_dims, resolve_expert_sharding as _resolve_expert_sharding
 from .expert_sharding import mckp_tp4i_shape, pack_tp4i, tp4i_source as _tp4i_source
-from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
+from .prompt_pieces import PROMPT_LENGTHS, later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -135,6 +135,18 @@ def validate_expert_sharding(store: Glm53Store, chips: int, sharding: str, layer
                 raise ValueError(f"{ep_meta}: EP image comes from different MCKP codes. Restore the matching pair.")
 
 
+def _batched_prefill_enabled() -> bool:
+    return os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1"
+
+
+def _prefill_plan(k: int, max_seq: int) -> tuple[int, tuple[int, ...]] | None:
+    if not _batched_prefill_enabled():
+        return None
+    _, _, tail_rows = prompt_pieces(max_seq, max_seq)[-1]
+    lengths = {rows for rows in PROMPT_LENGTHS if rows <= max_seq}
+    return k, tuple(sorted(lengths | {tail_rows}))
+
+
 class Glm53StrataMoELayer:
     def __init__(self, host, layer_id: int):
         from tt_strata.kernels import strata_moe as sm
@@ -177,6 +189,7 @@ class Glm53StrataMoELayer:
             fmt="bfp8",
             swiglu_limit=self.limit,
         )
+        prefill = _prefill_plan(self.k, host.max_seq)
         if self.tp4i:
             from tt_strata.kernels.strata_moe_tp4i import append_shared_bfp4_expert, upload_packed_layer
 
@@ -184,14 +197,14 @@ class Glm53StrataMoELayer:
             packed = st.pack_tp4i(layer_id, shape)
             if self.fuse_shared:
                 packed = append_shared_bfp4_expert(packed, w_sh_g, w_sh_u, w_sh_d)
-            self.P = upload_packed_layer(dev, packed, dn_cpb_override=shape["dn_cpb"])
+            self.P = upload_packed_layer(dev, packed, dn_cpb_override=shape["dn_cpb"], prefill=prefill)
         else:
             extra_exps = [(w_sh_g, w_sh_u, w_sh_d, layer_id % max(self.chips, 1))] if self.fuse_shared else None
             self.P = sm.pack_layer_from_mixed_store(
                 dev, st.expert_prefix(layer_id),
                 H=self.dim, I=I_exp, E=E_base,
                 chips=self.chips, dn_cpb=10,
-                extra_bfp4_experts=extra_exps,
+                extra_bfp4_experts=extra_exps, prefill=prefill,
             )
         if self.chips == 4 and (self.dim, I_exp, E_base) == (4096, 2048, 288):
             mckp_dispatch.configure(self.P, "glm53", selector=host._mckp_selector)
@@ -205,18 +218,21 @@ class Glm53StrataMoELayer:
         from tt_strata.kernels import strata_moe as sm
 
         ids_l1, w_l1 = self.router.route_row(x_row, include_extra=not prefill)
-        _x_own_l1 = (x_row.memory_config().buffer_type != ttnn.BufferType.L1)
-        x_l1 = ttnn.to_memory_config(x_row, ttnn.L1_MEMORY_CONFIG) if _x_own_l1 else x_row
-        P, k_use = (self.prefill_P, self.k) if prefill else (self.P, self.k_decode)
-        exp_cpb = max(8, k_use) if self.tp4i else 4
-        kw = {"gu_exp_cpb": exp_cpb, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG, "swiglu_limit": self.limit}
-        if self.chips > 1:
-            y = sm.moe_layer_ep(x_l1, P, ids_l1, w_l1, k_use, self.host.h128, reduce=reduce, **kw)
-        else:
-            y = sm.moe_layer(x_l1, P, ids_l1, w_l1, k_use, self.host.h128, **kw)
-        if _x_own_l1: ttnn.deallocate(x_l1)
-        ttnn.deallocate(ids_l1); ttnn.deallocate(w_l1)
-        return y
+        x_l1 = x_row
+        try:
+            if x_row.memory_config().buffer_type != ttnn.BufferType.L1:
+                x_l1 = ttnn.to_memory_config(x_row, ttnn.L1_MEMORY_CONFIG)
+            P, k_use = (self.prefill_P, self.k) if prefill else (self.P, self.k_decode)
+            exp_cpb = max(8, k_use) if self.tp4i else 4
+            kw = {"gu_exp_cpb": exp_cpb, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG, "swiglu_limit": self.limit}
+            if self.chips > 1:
+                return sm.moe_layer_ep(x_l1, P, ids_l1, w_l1, k_use, self.host.h128, reduce=reduce, **kw)
+            return sm.moe_layer(x_l1, P, ids_l1, w_l1, k_use, self.host.h128, **kw)
+        finally:
+            if x_l1 is not x_row:
+                ttnn.deallocate(x_l1)
+            ttnn.deallocate(ids_l1)
+            ttnn.deallocate(w_l1)
 
     def decode(self, x_row, *, reduce: bool = True, prefill: bool = False):
         import ttnn
@@ -253,7 +269,7 @@ class Glm53StrataMoELayer:
 
         t = int(x.shape[-2])
         real_n = max(real_n, 4)  # fewer rows would need kernels of their own
-        if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+        if real_n <= PROMPT_LENGTHS[-1] and _batched_prefill_enabled():
             from tt_strata.kernels import strata_moe_prefill as smp
             # Route a fixed tensor shape in TP4_I. The bucketer and scatter still use the real row count.
             ids_rm, w_rm = self.router.route_batch(x, t if self.tp4i else real_n)
@@ -397,18 +413,25 @@ class Glm53DecoderLayer:
 
         post_m, comb_m, col_m = self.ffn_hc.collapse(hyper_4xh)
         hm = tp4.fast_rms_norm(col_m, self.post_norm, self.eps); ttnn.deallocate(col_m)
-        if fuse_r4:
+        try:
             if self.is_moe:
-                ym_loc = self.mlp.decode(hm, reduce=False)
+                ym = self.mlp.decode(hm, reduce=not fuse_r4)
+            elif fuse_r4:
+                ym = self.mlp.forward_partial(hm, rows=1, out_mc=sm.ccl_mem_cfg())
             else:
-                ym_loc = self.mlp.forward_partial(hm, rows=1, out_mc=sm.ccl_mem_cfg())
+                ym = self.mlp(hm, rows=1)
+        except mckp_dispatch.RetryMckpTrace:
+            # The injection normally consumes these, including the attention-updated residual.
+            ttnn.deallocate(hyper_4xh)
+            ttnn.deallocate(post_m)
+            if comb_m is not None:
+                ttnn.deallocate(comb_m)
+            raise
+        finally:
             ttnn.deallocate(hm)
-            hyper_4xh = self.ffn_hc.gather_inject_reduce4(hyper_4xh, ym_loc, post_m, comb_m)
-        else:
-            ym = self.mlp.decode(hm) if self.is_moe else self.mlp(hm, rows=1)
-            ttnn.deallocate(hm)
-            hyper_4xh = self.ffn_hc.inject(hyper_4xh, ym, post_m, comb_m)
-        return hyper_4xh
+        if fuse_r4:
+            return self.ffn_hc.gather_inject_reduce4(hyper_4xh, ym, post_m, comb_m)
+        return self.ffn_hc.inject(hyper_4xh, ym, post_m, comb_m)
 
 
 class Glm53StageHost:
@@ -505,6 +528,7 @@ class Glm53StageHost:
     def release_trace(self):
         import ttnn
         if self._trace is not None:
+            ttnn.synchronize_device(self.device, cq_id=0)
             try: ttnn.release_trace(self.device, self._trace)
             except Exception: pass
             self._trace = None
@@ -627,12 +651,14 @@ class Glm53StageHost:
         from tensix_runner import ops
         hyper = self._embed_hyper(primary) if self.has_embed else ttnn.clone(primary)
         mrow = None if self.mask_tab is None else ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
-        for lid in self.layer_ids:
-            hyper = self.layers[lid].decode_step(hyper, cur, idx, mrow)
-            if dump_layers and lid in dump_layers and dumps_out is not None:
-                dumps_out[f"L{lid:02d}"] = ttnn.to_torch(hyper).reshape(self.hc_mult, self.dim).to(torch.bfloat16).contiguous()
-        if mrow is not None:
-            ttnn.deallocate(mrow)
+        try:
+            for lid in self.layer_ids:
+                hyper = self.layers[lid].decode_step(hyper, cur, idx, mrow)
+                if dump_layers and lid in dump_layers and dumps_out is not None:
+                    dumps_out[f"L{lid:02d}"] = ttnn.to_torch(hyper).reshape(self.hc_mult, self.dim).to(torch.bfloat16).contiguous()
+        finally:
+            if mrow is not None:
+                ttnn.deallocate(mrow)
         if self.has_head:
             # Glm5NextTextHyperHead: unweighted mean over hc_mult=4 streams!
             summed = ttnn.sum(hyper, dim=2, keepdim=True, compute_kernel_config=ops.compute_config("hifi4"), fast_and_approximate_mode=False)
@@ -709,6 +735,8 @@ class Glm53StageHost:
                     if ttnn.is_trace_capture_active(self.device):
                         raise
                     self.release_trace()
+                    if "res" not in locals():
+                        raise
                     return res, {}  # The next step warms the fallback before recapturing.
                 except Exception as e:
                     print(f"  [GLM53 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
@@ -936,7 +964,7 @@ def main():
                     dmps.update(d)
                 return int(pl), dmps
 
-        use_batched_pf = (os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1")
+        use_batched_pf = _batched_prefill_enabled()
         if args.bench_prefill_only:
             print("\n=== RUNNING GLM-5.3-FLASH PREFILL (pp32 + pp512) BENCHMARK SUITE ===", flush=True)
             fox_ids = tok.encode(" ".join(["The quick brown fox jumps over the lazy dog."] * 100), add_special_tokens=False).ids

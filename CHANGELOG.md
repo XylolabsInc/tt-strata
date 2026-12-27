@@ -26,6 +26,10 @@
 - Share a selector across a loaded host and skip fast unpack when its layer
   has no S2_K or S3_K experts. Treat an empty switch as unset.
 - Restore output topology before retrying an expert launch.
+- Check GLM prefill workspace against actual ownership, top-k and padded piece sizes.
+- Retry both compressed-decode expert programs through their final fallback and
+  clear warm-up replay counts. Synchronize GLM trace teardown and free aborted
+  decode intermediates before recapture.
 
 ## v0.1.5
 

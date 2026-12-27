@@ -209,6 +209,7 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     store = SimpleNamespace(get=lambda k: shared_weight, expert_prefix=lambda l: f"layer_{l:02d}",
                             pack_tp4i=Mock(return_value="width_sharded"))
     host = SimpleNamespace(store=store, cfg=cfg(), device="device", chips=4, expert_sharding=sharding, h128=None,
+                           max_seq=4224,
                            _mckp_selector=selector)
     layer = glm.Glm53StrataMoELayer(host, 0)
     assert layer.P["fast_mckp_selector"] is selector and layer.prefill_P["fast_mckp_selector"] is selector
@@ -220,6 +221,7 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
         sm.pack_layer_from_mixed_store.assert_called_once_with(
             "device", "layer_00", H=4096, I=2048, E=288, chips=4, dn_cpb=10,
             extra_bfp4_experts=[(shared_weight, shared_weight, shared_weight, 0)] if merged else None,
+            prefill=(8, (32, 128, 512)),
         )
         upload.assert_not_called()
     else:
@@ -228,7 +230,8 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
             append.assert_called_once_with("width_sharded", shared_weight, shared_weight, shared_weight)
         else:
             append.assert_not_called()
-        upload.assert_called_once_with("device", "width_sharded_merged" if merged else "width_sharded", dn_cpb_override=13)
+        upload.assert_called_once_with("device", "width_sharded_merged" if merged else "width_sharded", dn_cpb_override=13,
+                                       prefill=(8, (32, 128, 512)))
 
     x = SimpleNamespace(shape=(1, 1, 32, 4096), memory_config=lambda: SimpleNamespace(buffer_type="L1"))
     decode = [("route", merged), ("decode", 9 if merged else 8, 4 if ep else 9 if merged else 8, False)]
@@ -244,12 +247,23 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     assert calls == [("route_batch", 13 if ep else 32), ("prefill", 288, 72 if ep else 288, 13, 8, 3 if ep else 8, False),
                      ("shared", 32), ("add", "routed", "shared"), ("reduce", 4)]
     calls.clear()
-    monkeypatch.setenv("STRATA_BATCHED_PREFILL", "0")
+    monkeypatch.setenv("STRATA_BATCHED_PREFILL", "")
+    assert glm._prefill_plan(8, 4224) is None
     monkeypatch.setattr(glm, "_concat_chunked", lambda rows, **kw: rows)
     x.shape = (1, 1, 4, 4096)
     layer.prefill(x, 4)
     row = decode if ep else [("route", False), ("decode", 8, 8, False), ("shared", 1), ("add", "routed", "shared")]
     assert calls == [*row, ("reduce", 4)] * 4
+
+
+@pytest.mark.parametrize("switch,expected", [(None, (8, (32, 128, 256, 512))), ("1", (8, (32, 128, 256, 512))),
+                                            ("0", None), ("", None), ("false", None)])
+def test_prefill_plan_uses_the_configured_lengths_and_switch(monkeypatch, switch, expected):
+    if switch is None:
+        monkeypatch.delenv("STRATA_BATCHED_PREFILL", raising=False)
+    else:
+        monkeypatch.setenv("STRATA_BATCHED_PREFILL", switch)
+    assert glm._prefill_plan(8, 768) == expected
 
 
 def test_mckp_workspace_follows_prompt_pieces():
