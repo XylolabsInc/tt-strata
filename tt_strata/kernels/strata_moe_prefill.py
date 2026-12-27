@@ -560,7 +560,8 @@ def _gate_up_mckp_batch(
         return prog
 
     try:
-        mckp_dispatch.launch(P, key, kt, [x_rot_rm, P["gu"], P["gu_meta"], hdr, desc, h_bkt], build_program)
+        mckp_dispatch.launch(P, key, kt, [x_rot_rm, P["gu"], P["gu_meta"], hdr, desc, h_bkt], build_program,
+                             batched=True)
     except Exception:
         ttnn.deallocate(h_bkt)
         raise
@@ -666,7 +667,8 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
         return prog
 
     try:
-        mckp_dispatch.launch(P, key, it, [h_rot_bkt, P["dn"], P["dn_meta"], hdr, desc, y_bkt], build_program)
+        mckp_dispatch.launch(P, key, it, [h_rot_bkt, P["dn"], P["dn_meta"], hdr, desc, y_bkt], build_program,
+                             batched=True)
     except Exception:
         ttnn.deallocate(y_bkt)
         raise

@@ -68,11 +68,25 @@ def test_normal_stock_paths_never_prepare(monkeypatch, calls, capsys):
     dispatch.configure(packed, "deepseek_v41")
     dispatch.launch(packed, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
     assert capsys.readouterr().out == ""
-    for fields in (dict(EP4, is_bfp4_only=True), dict(EP4, sharding="tp4_i"), dict(EP4, chips=2)):
-        dispatch.configure(fields, "intellect4")
+    for runner, fields in (("intellect4", dict(EP4, is_bfp4_only=True)),
+                           ("nemochonk_flash", dict(EP4)), ("intellect4", dict(EP4, chips=2))):
+        dispatch.configure(fields, runner)
         dispatch.launch(fields, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
     assert calls.prepares == []
     assert calls.launches == [0] * 5
+
+
+@pytest.mark.parametrize("runner,tiles,mode", [("glm53", 16, 1), ("intellect4", 16, 1), ("nemochonk_flash", 56, 3)])
+def test_tp4i_qualifies_row_kernels_without_preparing_batched(monkeypatch, calls, runner, tiles, mode):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    packed = dict(EP4, sharding="tp4_i")
+    dispatch.configure(packed, runner)
+    tensors = [DeviceTensor(), DeviceTensor()]
+    dispatch.launch(packed, SHAPE, tiles, tensors, build, batched=True)
+    assert calls.launches == [0] and calls.prepares == []
+    dispatch.launch(packed, SHAPE, tiles, tensors, build)
+    dispatch.launch(packed, SHAPE, tiles, tensors, build)
+    assert calls.launches == [0, mode, mode] and calls.prepares == [mode]
 
 
 def test_reads_switch_on_load_and_checks_each_shape_once(monkeypatch, calls, capsys):

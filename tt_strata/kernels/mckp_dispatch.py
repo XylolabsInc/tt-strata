@@ -10,7 +10,11 @@ FAST_UNPACK = 1
 COALESCE = 2
 FAST_PAIRED = FAST_UNPACK | COALESCE
 
-OPT_IN_RUNNERS = {("glm53", "ep", 4), ("intellect4", "ep", 4)}
+OPT_IN_RUNNERS = {
+    ("glm53", "ep", 4), ("glm53", "tp4_i", 4),
+    ("intellect4", "ep", 4), ("intellect4", "tp4_i", 4),
+    ("nemochonk_flash", "tp4_i", 4),
+}
 DEFAULT_FAST_MCKP_DEQUANT = "0"  # Flip after the four-chip qualification.
 _NEXT_MODE = {FAST_PAIRED: FAST_UNPACK, FAST_UNPACK: STOCK}
 _MODE_NAME = {STOCK: "stock", FAST_UNPACK: "16 pages", FAST_PAIRED: "32 pages"}
@@ -30,6 +34,7 @@ class _Choice:
 class ModeSelector:
     def __init__(self, runner, sharding, chips):
         self.runner = runner
+        self.sharding = sharding
         self.listed = (runner, sharding, chips) in OPT_IN_RUNNERS
         switch = os.environ.get("STRATA_FAST_MCKP_DEQUANT", DEFAULT_FAST_MCKP_DEQUANT)
         if self.listed and switch not in ("0", "1"):
@@ -95,11 +100,13 @@ def _prepare(tensors, program):
         output.update_tensor_topology(topology)
 
 
-def launch(packed, shape, reduction_tiles, tensors, build_program):
+def launch(packed, shape, reduction_tiles, tensors, build_program, *, batched=False):
     import ttnn
 
     selector = packed.get("fast_mckp_selector")
-    if selector is None:
+    # TP4_I qualifies the row kernels. The batched kernels have different
+    # bucket counts and live workspaces when every rank owns every expert.
+    if selector is None or (batched and selector.sharding == "tp4_i"):
         ttnn.generic_op(tensors, build_program(STOCK))
         return
 

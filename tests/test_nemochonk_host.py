@@ -23,6 +23,45 @@ from tt_strata.packers.pack_nemochonk_flash import (
 from tt_strata.packers.pack_nemochonk_nano import bfp8_tiles
 
 
+def test_nemochonk_recaptures_after_unpack_mode_downgrade(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from tt_strata.kernels import mckp_dispatch
+    from tt_strata.runners.nemochonk_runner import NemoChonkHost
+
+    released = []
+    runtime = SimpleNamespace(active=False, last_id=0)
+
+    def begin(*args, **kwargs):
+        runtime.active = True
+        runtime.last_id += 1
+        return runtime.last_id
+
+    def end(*args, **kwargs):
+        runtime.active = False
+
+    def body(*args, **kwargs):
+        if runtime.active and runtime.last_id == 1:
+            raise mckp_dispatch.RetryMckpTrace("warm the smaller unpack program")
+        return "token"
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(
+        begin_trace_capture=begin, end_trace_capture=end, is_trace_capture_active=lambda _: runtime.active,
+        deallocate=lambda _: None, release_trace=lambda _, trace_id: released.append(trace_id),
+    ))
+    host = SimpleNamespace(
+        max_seq=512, force_sparse_dsa=False, dsa_topk=512, use_trace=True, _trace_failed=False,
+        _traces={}, device=object(), _make_ids=lambda ids, **kw: ids, _make_pos=lambda pos, **kw: pos,
+        _decode_body=body, _read_tok=lambda _: 42,
+    )
+    host.release_traces = lambda: NemoChonkHost.release_traces(host)
+    assert NemoChonkHost.step(host, 1, 0) == (42, {})
+    assert released == [1] and host._traces == {} and not host._trace_failed
+    assert NemoChonkHost.step(host, 42, 1) == (42, {})
+    assert host._traces[False][0] == 2 and not host._trace_failed
+
+
 def test_parse_blocks_flash_and_nano():
     # Flash-422B: 92 sublayers -> 52 blocks (40 GDP + 12 DSA, 4 dense + 36 MoE)
     flash_pat = (

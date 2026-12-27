@@ -19,6 +19,8 @@
 - Load Wave 2 expert images with BFP4_R anchors and MCKP experts. Check codec
   support on the expert view used for the batched dispatch.
 - Require an actual replay to verify decode parity after a capture downgrade.
+- Extend opt-in fast S2_K and S3_K decode unpack to TP4_I on GLM-5.3-Flash,
+  hydra-1-flash, INTELLECT-4 and NemoChonk-Flash.
 
 ## v0.1.5
 

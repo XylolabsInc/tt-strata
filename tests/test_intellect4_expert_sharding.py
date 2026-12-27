@@ -66,7 +66,7 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
     from tt_strata.kernels import strata_moe_tp4i
 
     packed = Mock(return_value="width_sharded")
-    upload = Mock(return_value="tp4_i")
+    upload = Mock(return_value={"sharding": "tp4_i", "chips": 4})
     monkeypatch.setattr(runner, "pack_tp4i", packed)
     monkeypatch.setattr(strata_moe_tp4i, "upload_packed_layer", upload)
     monkeypatch.setattr(bh_tp4_ops, "replicated_matrix", lambda *_: None)
@@ -77,9 +77,9 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
 
     store = SimpleNamespace(cfg=CFG, get_layer=lambda *_: torch.zeros(256), expert_prefix=lambda _: "layer_03")
     layer = runner.BlackholeDeepseekV4MoE("device", 4, store, 3, None, expert_sharding=layout)
+    assert layer.P["fast_mckp_runner"] == "intellect4"
     ep = layout == "ep"
     if ep:
-        assert layer.P["fast_mckp_runner"] == "intellect4"
         sm.pack_layer_from_mixed_store.assert_called_once_with(
             "device", "layer_03", H=4096, I=2048, E=256, chips=4, act_mode="swiglu", alloc_inv_sxd=False,
         )

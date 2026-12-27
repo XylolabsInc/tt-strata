@@ -748,10 +748,10 @@ class BlackholeDeepseekV4MoE:
                 dev, prefix, H=self.H, I=self.I, E=self.E, chips=chips,
                 act_mode="swiglu", alloc_inv_sxd=False,
             )
-            if chips == 4 and (self.H, self.I, self.E, self.k) == (4096, 2048, 256, 6):
-                from tt_strata.kernels import mckp_dispatch
+        if chips == 4 and (self.H, self.I, self.E, self.k) == (4096, 2048, 256, 6):
+            from tt_strata.kernels import mckp_dispatch
 
-                mckp_dispatch.configure(self.P, "intellect4", selector=mckp_selector)
+            mckp_dispatch.configure(self.P, "intellect4", selector=mckp_selector)
 
     def _route_npu(self, x_dev, real_n: int, tok_ids_dev):
         """100% on-NPU `sqrtsoftplus` + `tid2eid` / `noaux_tc` top-6 router -> `(ids_rm [1,1,real_n,32] u16, w_rm bf16)`."""

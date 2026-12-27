@@ -33,7 +33,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..kernels.host_memory import WeightsFile
+from tt_strata.kernels import mckp_dispatch
+
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
     REQUEST_ERRORS, TEXT_PARTS, completion_budget, developer_as_system, order_tool_results, read_request,
@@ -591,6 +592,7 @@ class NemoChonkDecoderBlock:
                 H_lat = int(moe_cfg.get("expert_latent_dim", moe_cfg.get("latent_dim")))
                 I_full = int(moe_cfg["expert_hidden_dim"])
                 E_tot = int(moe_cfg["num_experts"])
+                k = int(moe_cfg["num_experts_per_tok"])
                 n_slices = 4
                 I_sub = I_full // n_slices
                 if host.expert_sharding == "tp4_i":
@@ -608,6 +610,8 @@ class NemoChonkDecoderBlock:
                             alloc_inv_sxd=False,
                         )
                     ]
+                    if self.chips == 4 and (H_lat, I_full, E_tot, k) == (1536, 7168, 512, 10):
+                        mckp_dispatch.configure(p_slices[0], "nemochonk_flash", selector=host._mckp_selector)
                 else:
                     p_slices = [
                         sm.pack_layer_from_mixed_store(
@@ -635,7 +639,7 @@ class NemoChonkDecoderBlock:
                     w_routed_up=g(mp + "routed_expert_up_proj.weight"),
                     w_shared_w1=g(mp + "shared_experts.w1.weight"),
                     w_shared_w2=g(mp + "shared_experts.w2.weight"),
-                    top_k=int(moe_cfg["num_experts_per_tok"]),
+                    top_k=k,
                     routed_scale=float(moe_cfg.get("routed_scale", 3.16)),
                     bias_space=str(moe_cfg.get("router_bias_space", "logit")),
                     clamp_scale=host.clamp_scale,
@@ -748,6 +752,7 @@ class NemoChonkHost:
         self.expert_sharding = _resolve_expert_sharding(expert_sharding, moe_mode=self.moe_mode, chips=self.chips)
         if self.moe_mode == "strata":
             validate_strata_profile(store, self.chips, self.max_seq, trunk_profile)
+            self._mckp_selector = mckp_dispatch.ModeSelector("nemochonk_flash", self.expert_sharding, self.chips)
         validate_expert_sharding(store, self.chips, self.expert_sharding, self.moe_mode)
 
         if trunk_profile is None:
@@ -1086,6 +1091,11 @@ class NemoChonkHost:
                         ttnn.end_trace_capture(self.device, tid, cq_id=0)
                     self._traces[use_sparse] = (tid, ins, out_t)
                     return res, {}
+                except mckp_dispatch.RetryMckpTrace:
+                    if ttnn.is_trace_capture_active(self.device) or "res" not in locals():
+                        raise
+                    self.release_traces()
+                    return res, {}  # Warm the fallback in the next eager step before recapturing.
                 except Exception as exc:
                     print(f"  [NemoChonk TRACE FALLBACK -> EAGER] sparse={use_sparse}: {exc}", flush=True)
                     self.release_traces()
