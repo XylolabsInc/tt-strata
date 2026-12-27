@@ -80,6 +80,18 @@ def _call_arguments(function: dict) -> Mapping:
     return tool_arguments(function.get("arguments"), "Tool call arguments")
 
 
+def _tool_result_ids(messages: list[dict]) -> list[set[str]]:
+    # A positional result can precede a later explicit match.
+    turns: list[set[str]] = [set()]
+    for message in messages:
+        role = message.get("role")
+        if role == "assistant":
+            turns.append(set())
+        elif role == "tool" and (call_id := message.get("tool_call_id")):
+            turns[-1].add(call_id)
+    return turns
+
+
 def _raw_or_json(value) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
@@ -143,8 +155,10 @@ class Intellect4Format:
             messages = [synthetic, *messages]
 
         in_env = False
-        prior_calls = []
-        output_index = 0
+        result_ids = _tool_result_ids(messages)
+        turn = 0
+        prior_calls = {}
+        positional_calls = iter(())
         for index, message in enumerate(messages):
             role = message.get("role")
             if role == "assistant":
@@ -156,12 +170,17 @@ class Intellect4Format:
                     ids.append(self.open["user"])
                     field("content", answer)
                     ids.append(self.close["user"])
-                prior_calls = []
-                output_index = 0
+                turn += 1
+                prior_calls = {}
+                unclaimed = []
                 for call in message.get("tool_calls") or []:
                     function = _function(call)
                     name = str(function["name"])
-                    prior_calls.append((call.get("id"), name))
+                    call_id = call.get("id")
+                    if call_id:
+                        prior_calls.setdefault(call_id, name)
+                    if call_id not in result_ids[turn]:
+                        unclaimed.append(name)
                     ids.append(self.open["tool"])
                     field("name", name)
                     ids.append(self.open["content"])
@@ -171,6 +190,7 @@ class Intellect4Format:
                         field("content", _raw_or_json(value))
                         ids.append(self.close["arg"])
                     ids.extend((self.close["content"], self.close["tool"]))
+                positional_calls = iter(unclaimed)
                 ids.append(self.return_id)
                 continue
 
@@ -200,14 +220,12 @@ class Intellect4Format:
             else:
                 name = message.get("name")
                 if role == "tool":
-                    if not name:
-                        call_id = message.get("tool_call_id")
-                        name = next((n for i, n in prior_calls if i and i == call_id), None)
-                        if name is None and output_index < len(prior_calls):
-                            name = prior_calls[output_index][1]
+                    matched = prior_calls.get(message.get("tool_call_id"))
+                    if matched is None:
+                        matched = next(positional_calls, None)
+                    name = name or matched
                     if not name:
                         raise ValueError("Tool output requires a name or a matching tool call")
-                    output_index += 1
                 if name:
                     field("name", str(name))
                 if metadata is not None:

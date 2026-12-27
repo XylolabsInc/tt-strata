@@ -234,6 +234,26 @@ def test_standalone_template_rejects_a_literal_tag_joined_from_text_parts(small_
         standalone_template.render(messages=messages)
 
 
+@pytest.mark.parametrize("result_ids", [("second", None), (None, "first")])
+def test_tool_results_reserve_explicit_ids_before_positional_fallback(small_chat, standalone_template, result_ids):
+    messages = [
+        {"role": "user", "content": "Use both tools."},
+        {"role": "assistant", "tool_calls": [
+            {"id": "first", "function": {"name": "first", "arguments": {}}},
+            {"id": "second", "function": {"name": "second", "arguments": {}}},
+        ]},
+        *({"role": "tool", "tool_call_id": call_id, "content": f"Result {i}"}
+          for i, call_id in enumerate(result_ids, start=1)),
+    ]
+    ids = small_chat.render(messages, depth=None)
+    rendered = small_chat.tokenizer.decode(ids)
+    assert rendered.endswith(
+        "<｜environment｜><｜tool｜><｜name｜>second</｜name｜><｜content｜>Result 1</｜content｜></｜tool｜>"
+        "<｜tool｜><｜name｜>first</｜name｜><｜content｜>Result 2</｜content｜></｜tool｜></｜environment｜>"
+    )
+    assert standalone_template.render(messages=messages, depth=None) == rendered
+
+
 @pytest.mark.parametrize("value, expected", [(None, {1, 128016}), (1, {1, 128016}), ([2, 2], {1, 2, 128016})])
 def test_store_stop_ids(server_chat, tmp_path, value, expected):
     assert server_chat.stop_ids(tmp_path) == {1, 128016}

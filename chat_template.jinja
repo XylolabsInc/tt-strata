@@ -144,7 +144,18 @@
 {%- endif -%}
 {%- set tools = tools or [] -%}
 {{- reject_reserved(messages) ~ reject_reserved(tools) -}}
-{%- set state = namespace(environment=false, calls=[], output_index=0) -%}
+{#- Reserve explicit matches even when a positional result arrives first. -#}
+{%- set results = namespace(turns=[], pending=[]) -%}
+{%- for message in messages -%}
+    {%- if message.role == 'assistant' -%}
+        {%- set results.turns = results.turns + [results.pending] -%}
+        {%- set results.pending = [] -%}
+    {%- elif message.role == 'tool' and message.get('tool_call_id') -%}
+        {%- set results.pending = results.pending + [message.tool_call_id] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set results.turns = results.turns + [results.pending] -%}
+{%- set state = namespace(environment=false, turn=0, calls=[], unclaimed=[], output_index=0) -%}
 {{- '<｜begin▁of▁sentence｜>' -}}
 {%- if messages[0].role not in ['system', 'developer'] and (tools or budget is not none) -%}
     {{- '<｜environment｜>' ~ system_item(none, tools, budget) -}}
@@ -164,9 +175,14 @@
         {%- if answer -%}
             {{- '<｜user｜>' ~ field('content', answer) ~ '</｜user｜>' -}}
         {%- endif -%}
+        {%- set state.turn = state.turn + 1 -%}
         {%- set state.calls = message.get('tool_calls') or [] -%}
+        {%- set state.unclaimed = [] -%}
         {%- set state.output_index = 0 -%}
         {%- for call in state.calls -%}
+            {%- if call.get('id') not in results.turns[state.turn] -%}
+                {%- set state.unclaimed = state.unclaimed + [call] -%}
+            {%- endif -%}
             {%- set function = call.function if call.function is mapping else call -%}
             {%- set args = function.get('arguments') -%}
             {%- if args is none or args == '' -%}{%- set args = {} -%}{%- endif -%}
@@ -194,24 +210,22 @@
             {%- endif -%}
             {%- set name = message.get('name') -%}
             {%- if role == 'tool' -%}
-                {%- if not name -%}
-                    {%- set match = namespace(call=none) -%}
-                    {%- for call in state.calls -%}
-                        {%- if match.call is none and call.get('id') and call.get('id') == message.get('tool_call_id') -%}
-                            {%- set match.call = call -%}
-                        {%- endif -%}
-                    {%- endfor -%}
-                    {%- if match.call is none and state.output_index < state.calls | length -%}
-                        {%- set match.call = state.calls[state.output_index] -%}
+                {%- set match = namespace(call=none) -%}
+                {%- for call in state.calls -%}
+                    {%- if match.call is none and call.get('id') and call.get('id') == message.get('tool_call_id') -%}
+                        {%- set match.call = call -%}
                     {%- endif -%}
-                    {%- if match.call is not none -%}
-                        {%- set name = match.call.function.name if match.call.function is mapping else match.call.name -%}
-                    {%- endif -%}
+                {%- endfor -%}
+                {%- if match.call is none and state.output_index < state.unclaimed | length -%}
+                    {%- set match.call = state.unclaimed[state.output_index] -%}
+                    {%- set state.output_index = state.output_index + 1 -%}
+                {%- endif -%}
+                {%- if not name and match.call is not none -%}
+                    {%- set name = match.call.function.name if match.call.function is mapping else match.call.name -%}
                 {%- endif -%}
                 {%- if not name -%}
                     {{- raise_exception('Tool output requires a name or a matching tool call') -}}
                 {%- endif -%}
-                {%- set state.output_index = state.output_index + 1 -%}
             {%- endif -%}
             {{- '<｜' ~ tag ~ '｜>' -}}
             {%- if name -%}{{- field('name', name) -}}{%- endif -%}
