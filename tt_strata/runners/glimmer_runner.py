@@ -29,6 +29,9 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
+from .chat_requests import (
+    REQUEST_ERRORS, read_request, request_effort, request_max_tokens, request_messages, template_options, validate_tools,
+)
 from .generation_config import load_stop_ids
 from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
 from .trace_stats import out_of_dram, trace_stats
@@ -109,8 +112,8 @@ class GlimmerStore:
         return self.root / "experts" / f"layer_{lid:02d}.mckp"
 
 
-def _chat_ids(tok, msgs: list[dict]) -> list[int]:
-    out = tok.apply_chat_template(msgs, add_generation_prompt=True)
+def _chat_ids(tok, msgs: list[dict], **options) -> list[int]:
+    out = tok.apply_chat_template(msgs, add_generation_prompt=True, **options)
     if isinstance(out, list):
         return [int(x) for x in out]
     if hasattr(out, "input_ids"):
@@ -927,7 +930,10 @@ class GlimmerStrataHost:
 
 
 def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bind_host: str, port: int) -> None:
+    from jinja2 import TemplateError
+
     lock = threading.Lock()
+    request_errors = (*REQUEST_ERRORS, TemplateError)
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, obj: dict):
@@ -950,30 +956,37 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            max_toks = int(body.get("max_tokens", 128))
-            if self.path == "/v1/chat/completions":
-                msgs = body.get("messages", [])
-                pids = _chat_ids(tok, msgs)
-                with self.server.trace_request(lock, _DecodeTraceError, release=host.release_trace) as ready:
-                    if not ready:
-                        return self._send(503, {"error": "decoder unavailable"})
-                    gids, stats = host.generate(pids, max_new_tokens=max_toks, eos_ids=eos)
-                text = tok.decode(gids, skip_special_tokens=True)
-                self._send(
-                    200,
-                    {
-                        "id": f"chatcmpl-{int(time.time())}",
-                        "object": "chat.completion",
-                        "model": model_name,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": stats["prompt_tokens"], "completion_tokens": stats["gen_tokens"], "total_tokens": stats["prompt_tokens"] + stats["gen_tokens"]},
-                        "timings": stats,
-                    },
-                )
-            else:
-                self._send(404, {"error": "not found"})
+            if self.path != "/v1/chat/completions":
+                return self._send(404, {"error": "not found"})
+            try:
+                body = read_request(self.rfile, self.headers.get("Content-Length"))
+                msgs = request_messages(body)
+                max_toks = request_max_tokens(body, 128)
+                tools = body.get("tools")
+                validate_tools(tools)
+                if tools or any(message.get("tool_calls") or message["role"] == "tool" for message in msgs):
+                    raise ValueError("Muse-Glimmer tool calling is unavailable in this runner")
+                effort = request_effort(body, template_options(body), ("low", "medium", "high", "xhigh"))
+                options = {} if effort is None else {"reasoning_effort": effort}
+                pids = _chat_ids(tok, msgs, **options)
+            except request_errors as exc:
+                return self._send(400, {"error": str(exc)})
+            with self.server.trace_request(lock, _DecodeTraceError, release=host.release_trace) as ready:
+                if not ready:
+                    return self._send(503, {"error": "decoder unavailable"})
+                gids, stats = host.generate(pids, max_new_tokens=max_toks, eos_ids=eos)
+            text = tok.decode(gids, skip_special_tokens=True)
+            self._send(
+                200,
+                {
+                    "id": f"chatcmpl-{int(time.time())}",
+                    "object": "chat.completion",
+                    "model": model_name,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": stats["prompt_tokens"], "completion_tokens": stats["gen_tokens"], "total_tokens": stats["prompt_tokens"] + stats["gen_tokens"]},
+                    "timings": stats,
+                },
+            )
 
     srv = server_stop.TraceThreadingHTTPServer((bind_host, port), Handler)
     print(f"[glimmer_strata] Listening on http://{bind_host}:{port} ({model_name})", flush=True)

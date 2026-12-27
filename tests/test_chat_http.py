@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+import json
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+
+@pytest.fixture(params=["intellect4", "deepseek", "glimmer", "nemochonk"])
+def chat_http(request, monkeypatch):
+    pytest.importorskip("jinja2")
+    from tt_strata.runners import (
+        deepseek_v41_runner, glimmer_runner, intellect4_runner, nemochonk_runner, server_stop,
+    )
+
+    def make_server(address, handler):
+        server.handler = handler
+        return server
+
+    def serve(_server, lock):
+        server.lock = lock
+
+    server = server_stop.TraceHTTPServer.__new__(server_stop.TraceHTTPServer)
+    monkeypatch.setattr(server_stop, "TraceHTTPServer", make_server)
+    monkeypatch.setattr(server_stop, "TraceThreadingHTTPServer", make_server)
+    monkeypatch.setattr(nemochonk_runner, "ThreadingHTTPServer", make_server)
+    monkeypatch.setattr(server_stop, "serve", serve)
+    host = SimpleNamespace(max_seq=32, generate=Mock(), release_trace=Mock(), _decode_trace=SimpleNamespace(forget=Mock()))
+    tok = Mock(eos_token_id=1)
+    chat = Mock(render=Mock(return_value=[42]))
+    if request.param == "intellect4":
+        args = SimpleNamespace(host="localhost", port=0, max_new_tokens=128, model_id="model")
+        intellect4_runner.run_server(host, chat, {1}, args)
+    elif request.param == "deepseek":
+        deepseek_v41_runner._serve_openai(host, tok, "model", "localhost", 0)
+    elif request.param == "glimmer":
+        glimmer_runner.run_server(host, tok, {1}, "model", "localhost", 0)
+    else:
+        nemochonk_runner.run_server(host, tok, "model", "localhost", 0)
+
+    def send(body):
+        data = json.dumps(body).encode() if isinstance(body, dict) else body
+        handler = server.handler.__new__(server.handler)
+        handler.server = server
+        handler.path = "/v1/chat/completions"
+        handler.rfile = BytesIO(data)
+        handler.wfile = BytesIO()
+        handler.headers = {"Content-Length": str(len(data))}
+        statuses = []
+        handler.send_response = lambda code: statuses.append((code, server.lock.locked()))
+        handler.send_header = handler.end_headers = lambda *_: None
+        handler.do_POST()
+        return *statuses[0], json.loads(handler.wfile.getvalue())
+
+    return send, host, server
+
+
+@pytest.mark.parametrize(("payload", "field"), [
+    (b"{bad", "property name"),
+    (b"[]", "request object"),
+    ({"model": {}}, "model"),
+    ({"model": "\ud800"}, "UTF-8"),
+    ({"max_tokens": True}, "max_tokens"),
+    ({"max_tokens": 2.5}, "max_tokens"),
+    ({"max_tokens": 0}, "max_tokens"),
+    ({"max_tokens": -4}, "max_tokens"),
+    ({"max_tokens": 1, "max_completion_tokens": 0}, "max_completion_tokens"),
+    ({"reasoning_effort": False}, "reasoning_effort"),
+    ({"reasoning_effort": "turbo"}, "reasoning_effort"),
+    ({"reasoning_effort": "low", "chat_template_kwargs": []}, "chat_template_kwargs"),
+    ({"reasoning_effort": "low", "chat_template_kwargs": {"depth": []}}, "depth"),
+    ({"messages": [False]}, "messages[0]"),
+    ({"messages": [{"role": "user", "content": [{"type": "text"}]}]}, "content"),
+    ({"messages": [{"role": "assistant", "tool_calls": False}]}, "tool_calls"),
+    ({"messages": [{"role": "assistant", "reasoning_content": False}]}, "reasoning_content"),
+    ({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": 4}}]}]}, "function name"),
+])
+def test_bad_request_gets_a_clear_400_before_generation(chat_http, payload, field):
+    send, host, _ = chat_http
+    body = ({"messages": [{"role": "user", "content": "Hi"}], **payload} if isinstance(payload, dict) else payload)
+    code, locked, data = send(body)
+    assert code == 400 and not locked
+    assert field in data["error"]
+    host.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("options", [
+    {"reasoning_effort": "low", "chat_template_kwargs": []},
+    {"reasoning_effort": "low", "chat_template_kwargs": {"depth": []}},
+    {"reasoning_effort": "low", "depth": []},
+])
+def test_jinja_validates_unused_depth_before_effort_override(options):
+    jinja2 = pytest.importorskip("jinja2")
+    template = Path(__file__).resolve().parents[1] / "chat_template.jinja"
+
+    def raise_exception(message):
+        raise jinja2.TemplateError(message)
+
+    with pytest.raises(jinja2.TemplateError, match="depth|chat_template_kwargs"):
+        jinja2.Template(template.read_text()).render(
+            messages=[{"role": "user", "content": "Hi"}], raise_exception=raise_exception, **options,
+        )

@@ -39,6 +39,9 @@ from ..format.tensix_format import check_s15_5trit_layout
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding
 from ..kernels.q8_embedding import unpack_q8_g32 as _unpack_q8_g32
 from . import paths as _paths, server_stop
+from .chat_requests import (
+    REQUEST_ERRORS, read_request, request_effort, request_max_tokens, request_messages, template_options, validate_tools,
+)
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
@@ -63,9 +66,10 @@ ANS7 = [
 ]
 
 
-def _encode_chat(tok, msgs: list[dict[str, str]], *, enable_thinking: bool = False) -> list[int]:
+def _encode_chat(tok, msgs: list[dict], *, enable_thinking: bool = False, reasoning_effort=None) -> list[int]:
     return tok.apply_chat_template(
         msgs, tokenize=True, return_dict=False, add_generation_prompt=True, enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -1659,6 +1663,7 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
 
     lock = threading.Lock()
     stop_ids = {int(tok.eos_token_id)} if tok.eos_token_id is not None else set()
+    request_errors = (*REQUEST_ERRORS, TemplateError)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
@@ -1682,13 +1687,18 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
         def do_POST(self):
             if self.path != "/v1/chat/completions":
                 return self._send(404, {"error": "not found"})
-            n = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(n).decode("utf-8"))
-            msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "Hello")}]
-            max_new = int(req.get("max_tokens", 128))
             try:
-                pids = _encode_chat(tok, msgs)
-            except (TypeError, ValueError, TemplateError) as exc:
+                req = read_request(self.rfile, self.headers.get("Content-Length"))
+                msgs = request_messages(req, default_prompt="Hello")
+                max_new = request_max_tokens(req, 128)
+                validate_tools(req.get("tools"))
+                options = template_options(req)
+                effort = request_effort(req, options, ("none", "minimal", "low", "medium", "high", "xhigh", "max"), numeric=True)
+                thinking = options.get("enable_thinking", effort not in (None, "none"))
+                if not isinstance(thinking, bool):
+                    raise ValueError("chat_template_kwargs.enable_thinking must be a boolean")
+                pids = _encode_chat(tok, msgs, enable_thinking=thinking, reasoning_effort=effort)
+            except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
             with self.server.trace_request(lock, DecodeTraceError, release=host_runner._decode_trace.forget) as ready:
                 if not ready:

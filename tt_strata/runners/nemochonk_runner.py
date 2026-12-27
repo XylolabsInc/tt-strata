@@ -35,6 +35,9 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
+from .chat_requests import (
+    REQUEST_ERRORS, read_request, request_effort, request_max_tokens, request_messages, template_options, validate_tools,
+)
 from .decode_options import enable_measured
 from .nemochonk_memory import (
     ContextLimitError,
@@ -1120,23 +1123,26 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            max_toks = int(body.get("max_tokens", 128))
             is_chat = self.path == "/v1/chat/completions"
-            if is_chat:
-                try:
-                    if body.get("tools"):
-                        raise ValueError("NemoChonk chat in this runner supports text messages")
-                    pids = tok.encode_messages(body.get("messages", []), reasoning_effort=body.get("reasoning_effort"))
-                except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                    self._send(400, {"error": str(exc)})
-                    return
-            elif self.path == "/v1/completions":
-                pids = tok.encode(str(body.get("prompt", "")), add_bos=True)
-            else:
-                self._send(404, {"error": "not found"})
-                return
+            if not is_chat and self.path != "/v1/completions":
+                return self._send(404, {"error": "not found"})
+            try:
+                body = read_request(self.rfile, self.headers.get("Content-Length"))
+                max_toks = request_max_tokens(body, 128)
+                options = template_options(body)
+                tools = body.get("tools")
+                validate_tools(tools)
+                if tools:
+                    raise ValueError("NemoChonk chat in this runner supports text messages")
+                effort = request_effort(body, options, ("low", "high", "max"))
+                if is_chat:
+                    pids = tok.encode_messages(request_messages(body), reasoning_effort=effort)
+                else:
+                    if effort is not None:
+                        raise ValueError("reasoning_effort requires /v1/chat/completions")
+                    pids = tok.encode(body.get("prompt", ""), add_bos=True)
+            except REQUEST_ERRORS as exc:
+                return self._send(400, {"error": str(exc)})
             try:
                 with lock:
                     gids, stats = host.generate(pids, max_new_tokens=max_toks)

@@ -74,6 +74,22 @@
 {%- endmacro -%}
 
 {%- set budgets = {'low': 16, 'high': 32, 'max': 128} -%}
+{%- macro check_depth(value) -%}
+    {%- if not (value is none or (value is string and value in budgets)
+        or (value is number and value is not boolean and value > 0 and value | tojson != 'Infinity')) -%}
+        {{- raise_exception('depth must be low, high, max, a positive number or null') -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set nested_depth = 'max' -%}
+{%- if chat_template_kwargs is defined -%}
+    {%- if chat_template_kwargs is not mapping -%}
+        {{- raise_exception('chat_template_kwargs must be an object') -}}
+    {%- endif -%}
+    {%- set nested_depth = chat_template_kwargs.get('depth', 'max') -%}
+    {{- check_depth(nested_depth) -}}
+{%- endif -%}
+{%- set requested_depth = depth if depth is defined else nested_depth -%}
+{{- check_depth(requested_depth) -}}
 {%- if reasoning_effort is defined and reasoning_effort is not none -%}
     {%- set effort = 'high' if reasoning_effort == 'medium' else reasoning_effort -%}
     {%- if effort is not string or effort not in budgets -%}
@@ -81,17 +97,12 @@
     {%- endif -%}
     {%- set budget = budgets[effort] -%}
 {%- else -%}
-    {%- if depth is not defined -%}
-        {%- set depth = chat_template_kwargs.get('depth', 'max') if chat_template_kwargs is mapping else 'max' -%}
-    {%- endif -%}
-    {%- if depth is none -%}
+    {%- if requested_depth is none -%}
         {%- set budget = none -%}
-    {%- elif depth is string and depth in budgets -%}
-        {%- set budget = budgets[depth] -%}
-    {%- elif depth is number and depth is not boolean and depth > 0 -%}
-        {%- set budget = depth | int if depth == depth | int else depth -%}
+    {%- elif requested_depth is string -%}
+        {%- set budget = budgets[requested_depth] -%}
     {%- else -%}
-        {{- raise_exception('depth must be low, high, max, a positive number or null') -}}
+        {%- set budget = requested_depth | int if requested_depth == requested_depth | int else requested_depth -%}
     {%- endif -%}
 {%- endif -%}
 

@@ -25,6 +25,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths, server_stop
+from .chat_requests import REQUEST_ERRORS, read_request, request_max_tokens, request_messages
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
@@ -1185,19 +1186,12 @@ def run_server(host: Intellect4StrataHost, chat: Intellect4Format, eos: set[int]
             if self.path != "/v1/chat/completions":
                 return self._json(404, {"error": "not found"})
             try:
-                size = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(size))
-                if not isinstance(req, dict):
-                    raise ValueError("Expected a JSON request object")
-                msgs = req.get("messages")
-                if msgs is None:
-                    msgs = [{"role": "user", "content": req.get("prompt", "")}]
-                max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or args.max_new_tokens)
-                if max_tok < 1:
-                    raise ValueError("max_tokens must be positive")
+                req = read_request(self.rfile, self.headers.get("Content-Length"))
+                msgs = request_messages(req, default_prompt="")
+                max_tok = request_max_tokens(req, args.max_new_tokens)
                 tools = req.get("tools")
                 ids = chat.render(msgs, tools=tools, depth=request_depth(req))
-            except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+            except REQUEST_ERRORS as exc:
                 return self._json(400, {"error": str(exc)})
             if len(ids) > host.max_seq:
                 return self._json(400, {"error": f"Prompt has {len(ids)} tokens, limit is {host.max_seq}"})

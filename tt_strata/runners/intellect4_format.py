@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
-from .chat_requests import validate_tools
+from .chat_requests import template_options, tool_arguments, validate_tools
 from .generation_config import load_stop_ids
 
 BOS = "<｜begin▁of▁sentence｜>"
@@ -23,6 +23,8 @@ ELEMENTS = ("environment", "system", "user", "tool", "name", "content", "metadat
 
 
 def request_depth(request: dict) -> str | float | None:
+    depth = template_options(request, supports_depth=True).get("depth", "max")
+    _depth_budget(depth)
     effort = request.get("reasoning_effort")
     if effort is not None:
         if effort == "medium":
@@ -30,12 +32,7 @@ def request_depth(request: dict) -> str | float | None:
         if not isinstance(effort, str) or effort not in DEPTHS:
             raise ValueError("reasoning_effort must be low, medium, high or max")
         return effort
-    kwargs = request.get("chat_template_kwargs")
-    if kwargs is None:
-        return "max"
-    if not isinstance(kwargs, dict):
-        raise TypeError("chat_template_kwargs must be an object")
-    return kwargs.get("depth", "max")
+    return depth
 
 
 def _depth_budget(depth: str | float | None) -> int | float | None:
@@ -79,14 +76,7 @@ def _function(tool: dict) -> dict:
 
 
 def _call_arguments(function: dict) -> Mapping:
-    value = function.get("arguments")
-    if value is None or value == "":
-        return {}
-    if isinstance(value, str):
-        value = json.loads(value)
-    if not isinstance(value, Mapping):
-        raise TypeError("Tool call arguments must be a JSON object")
-    return value
+    return tool_arguments(function.get("arguments"), "Tool call arguments")
 
 
 def _raw_or_json(value) -> str:
