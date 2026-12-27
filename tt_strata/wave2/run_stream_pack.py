@@ -29,6 +29,7 @@ from tt_strata.generic.stream_pack_strata_ep4 import (
     read_values,
     require_free,
 )
+from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 from tt_strata.wave2 import ROOT
 from tt_strata.wave2.bh_store import BankImage, atomic_json, bank_columns, validate_image
 from tt_strata.wave2.model_specs import PROFILES, ModelSpec
@@ -303,6 +304,7 @@ def stream_pack(
                 raise ValueError(
                     "Resume signature differs: source, mode, target, or layout changed"
                 )
+            state["calibrated"] = False
         else:
             if (out / "manifest.json").exists() or any(out.glob("rank*.bin")):
                 raise ValueError("Refusing to reuse files without pack_state.json")
@@ -314,6 +316,7 @@ def stream_pack(
                 "rank_sizes": [0] * 4,
                 "pending": {},
                 "complete": False,
+                "calibrated": False,
             }
             atomic_json(state_file, state)
         for image in images.values():
@@ -490,6 +493,7 @@ def stream_pack(
                     for (aux, layer), image in images.items()
                 },
                 "source_signature": signature,
+                "calibrated": False,
                 "resident_modalities": "text; vision and MTP tensors retained on disk",
             }
             atomic_json(out / "manifest.json", manifest)
@@ -639,12 +643,14 @@ def parser():
         action="store_true",
         help="Validate metadata and print the allocation without downloading",
     )
+    add_rtn_arg(p)
     return p
 
 
 def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
+    require_rtn_or_calib(p, args, skip=args.plan)
     if not args.min_free_gib.is_finite() or args.min_free_gib < 200:
         p.error("--min-free-gib must be finite and at least 200")
     if args.dn_cpb < 1 or args.gu_ps is not None and args.gu_ps < 1:

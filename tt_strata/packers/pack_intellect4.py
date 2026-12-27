@@ -31,6 +31,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tt_strata.format import tensix_format as sf
+from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 
 H = 4096
 I_MOE = 2048
@@ -237,6 +238,7 @@ def pack_store(src_dir: Path, out_dir: Path, *, s3_frac: float = 0.70, workers: 
         "E": E_MOE,
         "total_expert_bytes": total_exp_bytes,
         "total_expert_gib": round(total_exp_bytes / 1024**3, 3),
+        "calibrated": False,
         "elapsed_s": round(time.time() - t0, 1),
     }
     (out_dir / "pack_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -244,7 +246,7 @@ def pack_store(src_dir: Path, out_dir: Path, *, s3_frac: float = 0.70, workers: 
     return meta
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src", type=Path, default=None, help="Local upstream HF snapshot directory")
     ap.add_argument("--repo", default="PrimeIntellect/INTELLECT-4", help="HF repo to download when --src is omitted")
@@ -253,7 +255,9 @@ def main() -> None:
     ap.add_argument("--s3-frac", type=float, default=0.70)
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--experts-only", action="store_true")
-    args = ap.parse_args()
+    add_rtn_arg(ap)
+    args = ap.parse_args(argv)
+    require_rtn_or_calib(ap, args)
     src_dir = args.src
     if src_dir is None:
         from huggingface_hub import snapshot_download

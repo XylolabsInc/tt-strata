@@ -24,6 +24,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tt_strata.format.tensix_format import CODEC_BFP4_R, NPU_TILE_BYTES, TILE, bfp4_tiles_bytes, fwht128
+from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 from tt_strata.packers.ling32_store_state import PACK_FORMAT, atomic_write, portable_pack_id, store_lock
 from tt_strata.packers.pack_glm53_mckp import deq_fp8_block128
 
@@ -397,7 +398,7 @@ def pack_store(
         sha = {name: expected_hash(hashes, name, shard=True) for name in plan}
         source = {**origin, "hashes": {**sha, **{name: hashes[name] for name in meta_names}}}
         if state is None:
-            state = {"format": PACK_FORMAT, "source": source, "pack_id": uuid4().hex, "done": []}
+            state = {"format": PACK_FORMAT, "source": source, "pack_id": uuid4().hex, "done": [], "calibrated": False}
         elif state["source"] != source or not set(state["done"]) <= plan.keys():
             raise ValueError(f"{state_path}: source or pack format changed")
 
@@ -421,6 +422,8 @@ def pack_store(
             for name in done:
                 (staging / name).unlink(missing_ok=True)
         require_free(store, floor)
+
+        state["calibrated"] = False
 
         def save_state():
             atomic_write(state_path, lambda p: p.write_text(json.dumps(state) + "\n"))
@@ -473,7 +476,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--min-free-gib", type=float, default=10, help="Free-space floor for the output filesystem")
     ap.add_argument("--check-only", action="store_true", help="Check portable store names, shapes and dtypes")
+    add_rtn_arg(ap)
     args = ap.parse_args(argv)
+    require_rtn_or_calib(ap, args, skip=args.check_only)
     if args.check_only:
         text_config(json.loads((args.out_store / "config.json").read_bytes()))
         check_store(args.out_store, air_layout())

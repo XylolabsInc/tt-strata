@@ -123,8 +123,9 @@ NemoChonk-Flash splits every expert over the four chips, so all four work on eac
 
 Each bundle ships `install.sh` and `run.sh`. For the last row, `--help` lists the ten model names.
 
-The NemoChonk-Flash packer requires `--rtn` to pack experts from upstream weights or `--calib-codes DIR` to use
-calibrated experts. [Calibration guide](docs/calibration.md)
+Released packs are calibrated. A packer that rounds experts without calibration needs `--rtn`, which is meant for tests.
+`pack_nemochonk_flash` and `pack_glm53_mckp` take `--calib-codes DIR`, and `pack_deepseek_v41` takes `--imatrix`.
+[Calibration guide](docs/calibration.md)
 
 ### INTELLECT-4 chat template
 

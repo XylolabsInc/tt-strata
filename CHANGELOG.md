@@ -35,6 +35,7 @@
   clear warm-up replay counts. Synchronize GLM trace teardown and free aborted
   decode intermediates before recapture.
 - Enable fast unpack by default for four-chip GLM-5.3-Flash in EP and TP4_I.
+- Packers that round routed experts without calibration now require `--rtn` and mark those stores as uncalibrated.
 
 ## v0.1.5
 

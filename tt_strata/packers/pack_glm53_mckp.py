@@ -35,6 +35,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 from tt_strata.runners import paths as _paths
 
 
@@ -279,6 +280,17 @@ def _wait_for_local_file(path: Path, poll_s: float = 2.0, timeout_s: float = 144
         time.sleep(poll_s)
 
 
+def _store_has_calib_codes(out_store: Path) -> bool:
+    """True when out_store already holds calibrated experts, so an upstream pass only extracts dense layers."""
+    state_path = out_store / "pack_state.json"
+    if not state_path.is_file():
+        return False
+    try:
+        return bool(json.loads(state_path.read_text()).get("calib_codes"))
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return False
+
+
 def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default=REPO, help="Hugging Face repo ID (e.g. zai-org/GLM-5.3-Flash or perplexity-ai/hydra-1-flash)")
@@ -290,9 +302,16 @@ def main(argv: list[str] | None = None):
     ap.add_argument("--s3-frac", type=float, default=0.30, help="Global S3_K fraction (0.30=MCKP_2.55 -> 27.8 GiB/chip; 0.62=MCKP_2.87 -> 30.7 GiB/chip)")
     ap.add_argument("--experts-only", action="store_true", help="Skip dense layer extraction when dense/ is already packed")
     ap.add_argument("--calib-codes", type=Path, help="Write the expert files from calibrated stores (codes_sNN.pt); reads no upstream shard")
+    add_rtn_arg(ap)
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
+    dense_into_calib = (
+        not args.rtn
+        and args.calib_codes is None
+        and _store_has_calib_codes(Path(args.out_store))
+    )
+    require_rtn_or_calib(ap, args, skip=args.dry_run or dense_into_calib, calib_arg="calib_codes")
 
     args.revision = args.revision or (REVISION if args.repo == REPO else "main")
     base_url = resolve_base_url(args.repo, args.revision)
@@ -328,7 +347,7 @@ def main(argv: list[str] | None = None):
         state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
         check_state_repo(state, args.repo, Path(args.out_store))
         exp_dir.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps({**state, "repo": args.repo, "calib_codes": str(args.calib_codes)}, indent=2))
+        state_path.write_text(json.dumps({**state, "repo": args.repo, "calib_codes": str(args.calib_codes), "calibrated": True}, indent=2))
         # Remove every old layer first, so that an interrupted run cannot be loaded as a mix of RTN and calibrated layers.
         for old in exp_dir.glob("layer_*.mckp.*"):
             old.unlink()
@@ -378,6 +397,8 @@ def main(argv: list[str] | None = None):
     state["repo"] = args.repo
     state["revision"] = args.revision
     state["s3_frac"] = args.s3_frac
+    if not dense_only:
+        state["calibrated"] = False
     done_shards = set(state["done_shards"])
 
     # Group text keys by shard & count expected dense keys per layer (skip MTP layer >= N_LAYERS)

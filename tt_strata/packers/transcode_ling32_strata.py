@@ -44,6 +44,7 @@ import torch
 from safetensors.torch import save_file
 
 from tt_strata.format.tensix_format import bfp4_tiles_bytes
+from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 from tt_strata.packers.ling32_store_state import store_lock
 from tt_strata.runners import paths as _paths
 
@@ -290,13 +291,15 @@ def save_state(path: Path, state: dict) -> None:
     tmp.replace(path)
 
 
-def main():
+def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-store", default=_paths.default_store_dir("ling32_store"))
     ap.add_argument("--local-parts-dir", default="", help="Optional dir with local .strata.part-{aa,ab}; if empty streams directly over HTTP!")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
+    add_rtn_arg(ap)
+    args = ap.parse_args(argv)
+    require_rtn_or_calib(ap, args, skip=args.dry_run)
 
     if args.dry_run:
         print(json.dumps({
@@ -319,6 +322,7 @@ def transcode_store(store: Path, args) -> None:
     state = json.loads(state_path.read_text()) if state_path.exists() else {"s1_done": False, "done_entries": []}
     if "source" in state:
         raise ValueError(f"Refusing to transcode into a Ling32 direct store: {store}")
+    state["calibrated"] = False
     (store / "dense").mkdir(exist_ok=True)
     (store / "experts").mkdir(exist_ok=True)
 

@@ -35,6 +35,8 @@ from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
+
 REPO = "inclusionAI/Ling-3.2-flash"
 REV = "e3042e5f03c61d012b1574a0956bb03b16f464fc"
 TILE = 32
@@ -459,7 +461,7 @@ def pack_moe_layer(
     return per_chip_mb
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", default=REPO)
     ap.add_argument("--revision", default=REV)
@@ -472,7 +474,9 @@ def main() -> None:
     ap.add_argument("--upload-repo", default="")
     ap.add_argument("--upload-batch", type=int, default=8)
     ap.add_argument("--prune-after-upload", action="store_true")
-    args = ap.parse_args()
+    add_rtn_arg(ap)
+    args = ap.parse_args(argv)
+    require_rtn_or_calib(ap, args)
 
     torch.set_num_threads(1)
     lib = _load_lib(args.so)
@@ -510,6 +514,7 @@ def main() -> None:
         "dn_cpb": DN_CPB,
         "s2k_dn_layers": sorted(S2K_DN_LAYERS),
         "s2k_gu_layers": sorted(S2K_GU_LAYERS),
+        "calibrated": False,
     }, indent=2) + "\n")
 
     api = None

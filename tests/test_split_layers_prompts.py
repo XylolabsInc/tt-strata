@@ -118,7 +118,7 @@ def test_a_glm_pack_does_not_go_on_with_another_revision(tmp_path):
     state = {"repo": pack.REPO, "revision": "main", "done_shards": ["a.safetensors"], "done_layers_exp": []}
     (tmp_path / "pack_state.json").write_text(json.dumps(state))
     with pytest.raises(ValueError, match="shards from revision 'main'"):
-        pack.main(["--out-store", str(tmp_path), "--dl-tmp", str(tmp_path / "dl")])
+        pack.main(["--rtn", "--out-store", str(tmp_path), "--dl-tmp", str(tmp_path / "dl")])
     assert json.loads((tmp_path / "pack_state.json").read_text()) == state
 
 

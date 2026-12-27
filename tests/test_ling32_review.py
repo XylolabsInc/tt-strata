@@ -294,7 +294,7 @@ def test_old_new_refuse_other_store(sample, tmp_path, monkeypatch):
     store = tmp_path / "direct"
     pack(sample, store)
     before = (store / "config.json").read_bytes()
-    monkeypatch.setattr(sys, "argv", ["old", "--out-store", str(store)])
+    monkeypatch.setattr(sys, "argv", ["old", "--rtn", "--out-store", str(store)])
     monkeypatch.setattr(old, "VirtualStrataSource", lambda *_a, **_kw: pytest.fail("legacy writer reached source"))
     with pytest.raises(ValueError, match="direct store"):
         old.main()

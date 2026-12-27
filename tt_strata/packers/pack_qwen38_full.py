@@ -33,6 +33,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tt_strata.format.tensix_format import bfp4_tiles_bytes, fwht128
+from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 from tt_strata.runners import paths as _paths
 
 REPO = "Qwen/Qwen3.8-Flash-Next-FP8"
@@ -112,14 +113,16 @@ def ensure_file_size(path: Path, size: int):
             f.truncate(size)
 
 
-def main():
+def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", default=_paths.default_store_dir("qwen38_store"))
     ap.add_argument("--reuse-dir", default=_paths.default_cache_dir("qwen38_shards"))
     ap.add_argument("--dl-tmp", default=_paths.default_cache_dir("qwen38_dl_tmp"))
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--max-shards", type=int, default=0, help="0 = all 131 shards")
-    args = ap.parse_args()
+    add_rtn_arg(ap)
+    args = ap.parse_args(argv)
+    require_rtn_or_calib(ap, args)
 
     torch.set_num_threads(1)
     store = Path(args.store)
@@ -167,6 +170,7 @@ def main():
         state = json.loads(state_path.read_text())
     else:
         state = {"done_shards": [], "done_ple_shards": [], "done_layers_exp": [], "done_layers_dense": []}
+    state["calibrated"] = False
     done_shards = set(state["done_shards"])
     done_ple = set(state["done_ple_shards"])
 

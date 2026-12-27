@@ -435,3 +435,109 @@ def test_expert_choice_is_checked_before_any_download_or_write(tmp_path, monkeyp
     monkeypatch.setattr(sys, "argv", ["pack", "--src-dir", str(tmp_path), "--out-dir", str(out), "--only-dense"])
     pk.main()  # the dense part alone needs no expert mode
     assert dense == [1] and not (out / "experts").exists()
+
+
+def _wave2_qwen3_meta(meta):
+    import json
+
+    meta.mkdir()
+    cfg = {
+        "model_type": "qwen3_moe",
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "moe_intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "num_experts": 32,
+        "num_experts_per_tok": 2,
+        "vocab_size": 128,
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-6,
+        "norm_topk_prob": True,
+        "rope_theta": 10000,
+    }
+    names = ["model.embed_tokens.weight", "lm_head.weight", "model.norm.weight"]
+    for layer in range(2):
+        pre = f"model.layers.{layer}."
+        names += [pre + n for n in ("input_layernorm.weight", "post_attention_layernorm.weight", "mlp.gate.weight")]
+        names += [pre + f"self_attn.{p}_proj.weight" for p in "qkvo"]
+        names += [pre + f"self_attn.{p}_norm.weight" for p in "qk"]
+        names += [pre + f"mlp.experts.{e}.{p}_proj.weight" for e in range(32) for p in ("gate", "up", "down")]
+    (meta / "config.json").write_text(json.dumps(cfg))
+    (meta / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(names, "part0.safetensors")})
+    )
+    return meta
+
+
+@pytest.mark.parametrize(
+    "module_name, make_argv, dry_run_flag, calib_flag",
+    [
+        (
+            "tt_strata.packers.pack_glm53_mckp",
+            lambda out, tmp: ["--out-store", str(out), "--dl-tmp", str(tmp / "dl")],
+            "--dry-run",
+            "--calib-codes",
+        ),
+        ("tt_strata.packers.pack_intellect4", lambda out, tmp: ["--out", str(out)], None, None),
+        (
+            "tt_strata.packers.pack_ling32_flash",
+            lambda out, tmp: ["--out-dir", str(out), "--dl-dir", str(tmp / "dl"), "--so", str(tmp / "missing.so")],
+            None,
+            None,
+        ),
+        ("tt_strata.packers.pack_ling32_air", lambda out, tmp: ["--out-store", str(out)], None, None),
+        ("tt_strata.packers.pack_muse_glimmer", lambda out, tmp: ["--out", str(out)], None, None),
+        (
+            "tt_strata.packers.pack_qwen38_full",
+            lambda out, tmp: ["--store", str(out), "--reuse-dir", str(tmp / "reuse"), "--dl-tmp", str(tmp / "dl")],
+            None,
+            None,
+        ),
+        ("tt_strata.packers.transcode_ling32_strata", lambda out, tmp: ["--out-store", str(out)], "--dry-run", None),
+        (
+            "tt_strata.wave2.run_stream_pack",
+            lambda out, tmp: ["--model", "qwen3_235b", "--out", str(out), "--delete-raw-shards"],
+            "--plan",
+            None,
+        ),
+    ],
+)
+def test_packers_require_rtn_before_writing(
+    tmp_path, monkeypatch, capsys, module_name, make_argv, dry_run_flag, calib_flag
+):
+    """Every changed packer refuses uncalibrated runs before writing, and allows dry-run modes without --rtn."""
+    import importlib
+    import sys
+
+    mod = importlib.import_module(module_name)
+    out = tmp_path / "out"
+    base = make_argv(out, tmp_path)
+
+    def run(*extra):
+        monkeypatch.setattr(sys, "argv", [module_name, *base, *extra])
+        return mod.main()
+
+    with pytest.raises(SystemExit) as stop:
+        run()
+    assert stop.value.code == 2 and "--rtn" in capsys.readouterr().err
+    assert not out.exists()
+
+    if calib_flag is not None:
+        codes = tmp_path / "codes"
+        codes.mkdir()
+        for bad in (("--rtn", calib_flag, str(codes)), (calib_flag, str(tmp_path / "typo"))):
+            with pytest.raises(SystemExit) as stop:
+                run(*bad)
+            assert stop.value.code == 2 and calib_flag in capsys.readouterr().err
+            assert not out.exists()
+
+    if dry_run_flag is not None:
+        extra = [dry_run_flag]
+        if dry_run_flag == "--plan":
+            extra = ["--meta", str(_wave2_qwen3_meta(tmp_path / "meta")), "--plan"]
+        assert run(*extra) in (None, 0)
+        assert capsys.readouterr().out.strip().startswith("{")
+        assert not out.exists()

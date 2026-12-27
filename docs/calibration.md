@@ -2,6 +2,8 @@
 
 A Strata expert stores one 2-bit (S2_K) or 3-bit (S3_K) code per weight and one BF16 scale per 64 weights. Round to nearest picks them from the weights alone. Calibration picks them for the inputs each expert really sees. The packed files keep their size and layout, and the kernels read them unchanged.
 
+Released Strata packs are calibrated. The packers write a rounded pack only when you pass `--rtn`, which is meant for tests.
+
 KL divergence against the native MXFP4 model, same bytes on both sides, 3,060 scored tokens, computed in PyTorch:
 
 | Model | Expert codecs | Round to nearest | Calibrated |

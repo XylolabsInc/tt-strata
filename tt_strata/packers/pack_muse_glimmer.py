@@ -26,6 +26,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tt_strata.format import tensix_format as sf
+from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 
 P = "model.language_model."
 H = 6656
@@ -169,6 +170,7 @@ def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", worker
         "I_virtual": I_VIRT,
         "total_expert_bytes": total_exp_bytes,
         "total_expert_gib": round(total_exp_bytes / 1024**3, 3),
+        "calibrated": False,
         "elapsed_s": round(time.time() - t0, 1),
     }
     (out_dir / "pack_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -176,7 +178,7 @@ def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", worker
     return meta
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src", type=Path, default=None, help="Local upstream HF snapshot directory")
     ap.add_argument("--repo", default="meta-models/Muse-Glimmer-1.5-30B", help="HF repo to download when --src is omitted")
@@ -184,7 +186,9 @@ def main() -> None:
     ap.add_argument("--out", "--out-dir", dest="out", type=Path, required=True)
     ap.add_argument("--codec", choices=("s3_k", "s2_k"), default="s3_k")
     ap.add_argument("--workers", type=int, default=16)
-    args = ap.parse_args()
+    add_rtn_arg(ap)
+    args = ap.parse_args(argv)
+    require_rtn_or_calib(ap, args)
     src_dir = args.src
     if src_dir is None:
         from huggingface_hub import snapshot_download
