@@ -5,6 +5,8 @@
 from dataclasses import dataclass, field
 import os
 
+from tt_strata.format.tensix_format import CODEC_S2K, CODEC_S3K
+
 STOCK = 0
 FAST_UNPACK = 1
 COALESCE = 2
@@ -15,7 +17,7 @@ OPT_IN_RUNNERS = {
     ("intellect4", "ep", 4), ("intellect4", "tp4_i", 4),
     ("nemochonk_flash", "tp4_i", 4),
 }
-DEFAULT_FAST_MCKP_DEQUANT = "0"  # Flip after the four-chip qualification.
+_FAST_CODECS = frozenset((CODEC_S2K, CODEC_S3K))
 _NEXT_MODE = {FAST_PAIRED: FAST_UNPACK, FAST_UNPACK: STOCK}
 _MODE_NAME = {STOCK: "stock", FAST_UNPACK: "16 pages", FAST_PAIRED: "32 pages"}
 
@@ -32,11 +34,12 @@ class _Choice:
 
 
 class ModeSelector:
-    def __init__(self, runner, sharding, chips):
+    def __init__(self, runner, sharding, chips, *, default=False):
         self.runner = runner
         self.sharding = sharding
+        self.chips = chips
         self.listed = (runner, sharding, chips) in OPT_IN_RUNNERS
-        switch = os.environ.get("STRATA_FAST_MCKP_DEQUANT", DEFAULT_FAST_MCKP_DEQUANT)
+        switch = os.environ.get("STRATA_FAST_MCKP_DEQUANT") or ("1" if default else "0")
         if self.listed and switch not in ("0", "1"):
             raise ValueError(f"STRATA_FAST_MCKP_DEQUANT must be 0 or 1, got {switch!r}")
         self.enabled = self.listed and switch == "1"
@@ -47,17 +50,27 @@ class ModeSelector:
         if not self.listed:
             return
         packed["fast_mckp_runner"] = self.runner
-        reason = "switch=0" if not self.enabled else "BFP4-only pack" if packed.get("is_bfp4_only") else None
-        if reason is None:
+        if not self.enabled:
+            reason = "switch=0"
+        elif packed.get("is_bfp4_only"):
+            reason = "BFP4-only pack"
+        elif _FAST_CODECS.isdisjoint(packed.get("routed_codecs", ())):
+            reason = "no routed S2_K or S3_K experts"
+        else:
             packed["fast_mckp_selector"] = self
-        elif reason not in self.reported_stock:
+            return
+        packed.pop("fast_mckp_selector", None)
+        if reason not in self.reported_stock:
             print(f"[strata mckp {self.runner}] mode=0 (stock), {reason}", flush=True)
             self.reported_stock.add(reason)
 
 
-def configure(packed, runner, *, selector=None):
+def configure(packed, runner, *, selector):
+    """Attach the selector owned by the loaded host to a layer's pack."""
     if selector is None:
-        selector = ModeSelector(runner, packed.get("sharding", "ep"), packed.get("chips", 1))
+        return
+    if (selector.runner, selector.sharding, selector.chips) != (runner, packed.get("sharding", "ep"), packed["chips"]):
+        raise ValueError(f"MCKP selector does not match the {runner} expert image")
     selector.attach(packed)
 
 
@@ -113,12 +126,14 @@ def launch(packed, shape, reduction_tiles, tensors, build_program, *, batched=Fa
     choice = selector.choices.get(shape)
     if choice is None:
         choice = selector.choices[shape] = _Choice(FAST_PAIRED if reduction_tiles >= 32 else FAST_UNPACK)
-    device = tensors[-1].device()
+    output = tensors[-1]
+    device = output.device()
     operation = shape[0]
     while True:
         if not choice.checked and ttnn.is_trace_capture_active(device):
             raise RetryMckpTrace(f"{operation} mode {choice.mode} needs an eager launch before capture")
         program = build_program(choice.mode)
+        topology = output.tensor_topology() if choice.mode != STOCK else None
         try:
             if not choice.checked and choice.mode != STOCK:
                 # The first opt-in launch checks live CB regions across the mesh
@@ -128,6 +143,8 @@ def launch(packed, shape, reduction_tiles, tensors, build_program, *, batched=Fa
             # uses warmed programs and replays keep the dispatch mode recorded.
             ttnn.generic_op(tensors, program)
         except RuntimeError as error:
+            if topology is not None:
+                output.update_tensor_topology(topology)
             reason = _capacity_failure(error)
             if reason is None:
                 raise

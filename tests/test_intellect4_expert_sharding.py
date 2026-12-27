@@ -15,6 +15,7 @@ import torch
 
 from tt_strata import kernels
 from tt_strata.format.tensix_format import CODEC_S2K
+from tt_strata.kernels import mckp_dispatch
 from tt_strata.kernels.strata_moe_tp4i import mckp_bucket_capacity
 from tt_strata.packers import pack_intellect4
 from tt_strata.runners import bh_kda_mla, bh_tp4_ops, intellect4_runner as runner
@@ -46,9 +47,12 @@ def test_layout_selection_before_open(monkeypatch, tmp_path, capsys):
 def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layout):
     monkeypatch.setenv("STRATA_FUSED_SHARED", "1")
     monkeypatch.setenv("STRATA_FAST_ROUTER", "1")
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    selector = mckp_dispatch.ModeSelector("intellect4", layout, 4)
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
     calls = []
     sm = SimpleNamespace(
-        pack_layer_from_mixed_store=Mock(return_value={"sharding": "ep", "chips": 4}),
+        pack_layer_from_mixed_store=Mock(return_value={"sharding": "ep", "chips": 4, "routed_codecs": {CODEC_S2K}}),
         moe_layer_ep=lambda *a, **kw: calls.append(("decode", kw["gu_exp_cpb"], kw["reduce"])) or "routed",
         reduce_sum_mesh=lambda a, n: calls.append(("reduce", a, n)) or "reduced",
     )
@@ -66,7 +70,7 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
     from tt_strata.kernels import strata_moe_tp4i
 
     packed = Mock(return_value="width_sharded")
-    upload = Mock(return_value={"sharding": "tp4_i", "chips": 4})
+    upload = Mock(return_value={"sharding": "tp4_i", "chips": 4, "routed_codecs": {CODEC_S2K}})
     monkeypatch.setattr(runner, "pack_tp4i", packed)
     monkeypatch.setattr(strata_moe_tp4i, "upload_packed_layer", upload)
     monkeypatch.setattr(bh_tp4_ops, "replicated_matrix", lambda *_: None)
@@ -76,8 +80,8 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
     ))
 
     store = SimpleNamespace(cfg=CFG, get_layer=lambda *_: torch.zeros(256), expert_prefix=lambda _: "layer_03")
-    layer = runner.BlackholeDeepseekV4MoE("device", 4, store, 3, None, expert_sharding=layout)
-    assert layer.P["fast_mckp_runner"] == "intellect4"
+    layer = runner.BlackholeDeepseekV4MoE("device", 4, store, 3, None, expert_sharding=layout, mckp_selector=selector)
+    assert layer.P["fast_mckp_selector"] is selector
     ep = layout == "ep"
     if ep:
         sm.pack_layer_from_mixed_store.assert_called_once_with(
@@ -100,6 +104,35 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
         layer.prefill(SimpleNamespace(shape=(1, 1, rows, 4096)), count, None)
         assert calls == [("route", rows), ("prefill", count, 3 if ep else 8, False), ("shared", rows),
                          ("add", "routed", "shared"), ("reduce", "local_sum", 4)]
+
+
+@pytest.mark.parametrize("layout", ("ep", "tp4_i"))
+def test_host_passes_one_selector_to_all_expert_layers(monkeypatch, layout):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    config = dict(CFG, hc_mult=4, hc_eps=1e-6, rms_norm_eps=1e-6, vocab_size=32, num_hidden_layers=2,
+                  qk_rope_head_dim=64, hc_sinkhorn_iters=1, sliding_window=128, head_dim=128)
+    state = {"hc_head_fn": torch.zeros(4, 4 * config["hidden_size"]), "hc_head_base": torch.zeros(4)}
+    store = SimpleNamespace(cfg=config, get_global=lambda name: state.get(name, torch.zeros(1, 1)),
+                            get_layer=lambda *_: torch.zeros(1))
+    tt = SimpleNamespace(as_tensor=Mock(), bfloat16="bf16", ROW_MAJOR_LAYOUT="row", DRAM_MEMORY_CONFIG="dram")
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=SimpleNamespace(norm_weight=Mock())))
+    monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(fwht128_matrix=Mock()), raising=False)
+    monkeypatch.setattr(bh_tp4_ops, "rep_kw", lambda *_: {})
+    monkeypatch.setattr(bh_tp4_ops, "sharded_col_lm_head", Mock())
+    monkeypatch.setattr(bh_kda_mla, "BlackholeSinkhornMHC", Mock())
+    monkeypatch.setattr(runner, "validate_expert_sharding", Mock())
+    monkeypatch.setattr(runner, "_to_dev_rep", Mock())
+    monkeypatch.setattr(runner, "_build_dsv4_rope_dev", Mock())
+    monkeypatch.setattr(runner, "_make_j64_dev", Mock())
+    monkeypatch.setattr(runner, "BlackholeDeepseekV4Attention", Mock(return_value=SimpleNamespace(has_comp=False)))
+    moe = Mock()
+    monkeypatch.setattr(runner, "BlackholeDeepseekV4MoE", moe)
+
+    runner.Intellect4StrataHost(store, "device", max_seq=128, expert_sharding=layout)
+
+    first, second = [call.kwargs["mckp_selector"] for call in moe.call_args_list]
+    assert first is second and first.enabled and first.sharding == layout and first.runner == "intellect4"
 
 
 @pytest.mark.parametrize("real, rows, ep, tp", [(13, 32, 80, 272), (73, 128, 96, 288), (257, 512, 176, 368)])

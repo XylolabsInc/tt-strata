@@ -194,7 +194,7 @@ class Glm53StrataMoELayer:
                 extra_bfp4_experts=extra_exps,
             )
         if self.chips == 4 and (self.dim, I_exp, E_base) == (4096, 2048, 288):
-            mckp_dispatch.configure(self.P, "glm53", selector=getattr(host, "_mckp_selector", None))
+            mckp_dispatch.configure(self.P, "glm53", selector=host._mckp_selector)
         # Batched prefill routes only the base experts and keeps the same bucket sizes.
         self.prefill_P = dict(self.P, E=E_base, mckp_decode_only=0) if self.fuse_shared else self.P
         if self.tp4i and self.fuse_shared:

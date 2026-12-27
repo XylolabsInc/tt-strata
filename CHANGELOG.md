@@ -18,9 +18,14 @@
   disagrees with the packed bank codecs.
 - Load Wave 2 expert images with BFP4_R anchors and MCKP experts. Check codec
   support on the expert view used for the batched dispatch.
+- Check the per-rank EP expert allotment when loading for batched prefill.
 - Require an actual replay to verify decode parity after a capture downgrade.
+- Verify an eager token against replay at each compressed-decode capture length.
 - Extend opt-in fast S2_K and S3_K decode unpack to TP4_I on GLM-5.3-Flash,
   hydra-1-flash, INTELLECT-4 and NemoChonk-Flash.
+- Share a selector across a loaded host and skip fast unpack when its layer
+  has no S2_K or S3_K experts. Treat an empty switch as unset.
+- Restore output topology before retrying an expert launch.
 
 ## v0.1.5
 

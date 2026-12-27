@@ -10,7 +10,7 @@ import pytest
 from tt_strata.kernels import mckp_dispatch as dispatch
 
 
-EP4 = dict(sharding="ep", chips=4)
+EP4 = dict(sharding="ep", chips=4, routed_codecs={2, 3})
 SHAPE = ("decode", 128)
 L1_ERROR = "Statically allocated circular buffers clash with L1 buffers"
 CONFIG_ERROR = "Program size (70689) too large for kernel config buffer (70688)"
@@ -34,12 +34,19 @@ def build(mode):
     return SimpleNamespace(mode=mode)
 
 
+def configure(packed, runner):
+    selector = dispatch.ModeSelector(runner, packed["sharding"], packed["chips"])
+    dispatch.configure(packed, runner, selector=selector)
+    return selector
+
+
 @pytest.fixture
 def calls(monkeypatch):
-    state = SimpleNamespace(capture=False, prepares=[], launches=[], pre_fail={}, launch_fail={})
+    state = SimpleNamespace(capture=False, prepares=[], prepare_inputs=[], launches=[], pre_fail={}, launch_fail={})
 
     def prepare(tensors, program):
         state.prepares.append(program.mode)
+        state.prepare_inputs.append(tensors)
         tensors[-1].placement = "merged"
         if program.mode in state.pre_fail:
             raise RuntimeError(state.pre_fail[program.mode])
@@ -47,6 +54,7 @@ def calls(monkeypatch):
     def enqueue(tensors, program):
         assert tensors[-1].placement == "original"
         if program.mode in state.launch_fail:
+            tensors[-1].placement = "mutated by enqueue"
             raise RuntimeError(state.launch_fail[program.mode])
         state.launches.append(program.mode)
 
@@ -58,29 +66,31 @@ def calls(monkeypatch):
 
 
 def test_normal_stock_paths_never_prepare(monkeypatch, calls, capsys):
-    monkeypatch.delenv("STRATA_FAST_MCKP_DEQUANT", raising=False)
-    packed = dict(EP4)
-    dispatch.configure(packed, "glm53")
-    dispatch.launch(packed, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
-    assert capsys.readouterr().out.count("mode=0") == 1
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
+    for sharding in ("ep", "tp4_i"):
+        packed = dict(EP4, sharding=sharding)
+        selector = dispatch.ModeSelector("glm53", sharding, 4, default=True)
+        dispatch.configure(packed, "glm53", selector=selector)
+        dispatch.launch(packed, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
+    assert capsys.readouterr().out.count("mode=0") == 2
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
     packed = dict(EP4)
-    dispatch.configure(packed, "deepseek_v41")
+    configure(packed, "deepseek_v41")
     dispatch.launch(packed, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
     assert capsys.readouterr().out == ""
     for runner, fields in (("intellect4", dict(EP4, is_bfp4_only=True)),
                            ("nemochonk_flash", dict(EP4)), ("intellect4", dict(EP4, chips=2))):
-        dispatch.configure(fields, runner)
+        configure(fields, runner)
         dispatch.launch(fields, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
     assert calls.prepares == []
-    assert calls.launches == [0] * 5
+    assert calls.launches == [0] * 6
 
 
 @pytest.mark.parametrize("runner,tiles,mode", [("glm53", 16, 1), ("intellect4", 16, 1), ("nemochonk_flash", 56, 3)])
 def test_tp4i_qualifies_row_kernels_without_preparing_batched(monkeypatch, calls, runner, tiles, mode):
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
     packed = dict(EP4, sharding="tp4_i")
-    dispatch.configure(packed, runner)
+    configure(packed, runner)
     tensors = [DeviceTensor(), DeviceTensor()]
     dispatch.launch(packed, SHAPE, tiles, tensors, build, batched=True)
     assert calls.launches == [0] and calls.prepares == []
@@ -90,10 +100,10 @@ def test_tp4i_qualifies_row_kernels_without_preparing_batched(monkeypatch, calls
 
 
 def test_reads_switch_on_load_and_checks_each_shape_once(monkeypatch, calls, capsys):
-    for invalid in ("", "true", "3", "1 ", "-1"):
+    for invalid in ("true", "3", "1 ", "-1"):
         monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", invalid)
         with pytest.raises(ValueError, match="must be 0 or 1"):
-            dispatch.configure(dict(EP4), "intellect4")
+            configure(dict(EP4), "intellect4")
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
     selector = dispatch.ModeSelector("intellect4", "ep", 4)
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
@@ -111,7 +121,7 @@ def test_reads_switch_on_load_and_checks_each_shape_once(monkeypatch, calls, cap
 def test_linked_configuration_fallback_and_unrelated_error(monkeypatch, calls):
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
     packed = dict(EP4)
-    dispatch.configure(packed, "glm53")
+    configure(packed, "glm53")
     tensors = [DeviceTensor(), DeviceTensor()]
     calls.pre_fail = {3: CONFIG_ERROR, 1: CONFIG_ERROR}
     dispatch.launch(packed, SHAPE, 128, tensors, build)
@@ -127,7 +137,7 @@ def test_linked_configuration_fallback_and_unrelated_error(monkeypatch, calls):
 def test_capture_defers_downgrade_until_eager(monkeypatch, calls, capsys):
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
     packed = dict(EP4)
-    dispatch.configure(packed, "intellect4")
+    configure(packed, "intellect4")
     tensors = [DeviceTensor(), DeviceTensor()]
     dispatch.launch(packed, SHAPE, 128, tensors, build)
     calls.capture = True
@@ -135,6 +145,7 @@ def test_capture_defers_downgrade_until_eager(monkeypatch, calls, capsys):
     with pytest.raises(dispatch.RetryMckpTrace):
         dispatch.launch(packed, SHAPE, 128, tensors, build)
     assert calls.prepares == [3]
+    assert tensors[-1].placement == "original"
     calls.capture = False
     dispatch.launch(packed, SHAPE, 128, tensors, build)
     calls.capture = True
@@ -142,6 +153,52 @@ def test_capture_defers_downgrade_until_eager(monkeypatch, calls, capsys):
     assert calls.prepares == [3, 1]
     assert calls.launches == [3, 1, 1]
     assert "contiguous worker L1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("switch", [None, ""])
+def test_unset_switch_uses_the_hosts_default(monkeypatch, switch):
+    if switch is None:
+        monkeypatch.delenv("STRATA_FAST_MCKP_DEQUANT", raising=False)
+    else:
+        monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", switch)
+    assert dispatch.ModeSelector("glm53", "ep", 4, default=True).enabled
+    assert not dispatch.ModeSelector("intellect4", "ep", 4).enabled
+
+
+@pytest.mark.parametrize("codecs", [None, {0}, {1}, {4}, {0, 4}])
+def test_packs_without_fast_codecs_use_stock(monkeypatch, calls, codecs):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    packed = dict(EP4)
+    if codecs is None:
+        del packed["routed_codecs"]
+    else:
+        packed["routed_codecs"] = codecs
+    configure(packed, "glm53")
+    dispatch.launch(packed, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
+    assert calls.prepares == [] and calls.launches == [0]
+
+
+def test_eager_retry_restores_topology_after_enqueue_failure(monkeypatch, calls):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    packed = dict(EP4)
+    configure(packed, "glm53")
+    tensors = [DeviceTensor(), DeviceTensor()]
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    calls.launch_fail[3] = L1_ERROR
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    assert tensors[-1].placement == "original"
+    assert calls.prepares == [3, 1] and calls.launches == [3, 1]
+
+
+def test_slow_dispatch_probe_keeps_enqueue_arguments_and_topology(monkeypatch, calls):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    monkeypatch.setenv("TT_METAL_SLOW_DISPATCH_MODE", "1")
+    packed = dict(EP4)
+    configure(packed, "glm53")
+    tensors = [DeviceTensor(), DeviceTensor()]
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    assert calls.prepare_inputs == [[tensors[0], *tensors]]
+    assert tensors[-1].placement == "original" and calls.launches == [3]
 
 
 def test_compressed_decode_retries_after_a_mode_change(monkeypatch):
@@ -216,7 +273,7 @@ def test_live_l1_edges_on_blackhole_simulator(monkeypatch):
             noise = ttnn.allocate_tensor_on_device(ttnn.Shape((1, 1, view.num_banks, used // 2)),
                                                    ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.L1_MEMORY_CONFIG)
             try:
-                packed = {}
+                packed = dict(EP4)
                 selector = dispatch.ModeSelector("glm53", "ep", 4)
                 dispatch.configure(packed, "glm53", selector=selector)
                 state = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)

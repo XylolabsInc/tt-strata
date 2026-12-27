@@ -13,6 +13,7 @@ import torch
 
 from tt_strata import kernels
 from tt_strata.format.tensix_format import CODEC_S2K, CODEC_S3K
+from tt_strata.kernels import mckp_dispatch
 from tt_strata.kernels.strata_moe_tp4i import mckp_bucket_capacity
 from tt_strata.packers import pack_glm53_mckp as mckp
 from tt_strata.packers import prepack_glm53_bh_ep4 as prepack
@@ -154,6 +155,9 @@ def test_host_reads_the_layout_from_the_environment(monkeypatch):
 ])
 def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_router):
     calls = []
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    selector = mckp_dispatch.ModeSelector("glm53", sharding, 4)
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
     monkeypatch.setenv("STRATA_FUSED_SHARED", fused)
     monkeypatch.setenv("STRATA_FAST_ROUTER", fast_router)
     monkeypatch.setenv("STRATA_DN_CPB", "13")
@@ -169,7 +173,8 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=SimpleNamespace(rows=lambda x, _: x)))
     sm = SimpleNamespace(
         pack_layer_from_mixed_store=Mock(side_effect=lambda *a, **kw:
-                                       {"E": 288 + int(bool(kw["extra_bfp4_experts"])), "E_loc": 72, "chips": 4}),
+                                       {"E": 288 + int(bool(kw["extra_bfp4_experts"])), "E_loc": 72,
+                                        "chips": 4, "routed_codecs": {CODEC_S2K, CODEC_S3K}}),
         moe_layer_ep=lambda *a, **kw: calls.append(("decode", a[4], kw["gu_exp_cpb"], kw["reduce"])) or "routed",
         ccl_mem_cfg=lambda: "ccl", reduce_sum_mesh=lambda a, n: calls.append(("reduce", n)) or a,
     )
@@ -184,7 +189,8 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     monkeypatch.setattr(strata_moe_tp4i, "append_shared_bfp4_expert", append)
     def packed_sizes(dev, data, **kwargs):
         experts = 289 if data == "width_sharded_merged" else 288
-        return {"E": experts, "E_loc": experts, "chips": 4, "sharding": "tp4_i"}
+        return {"E": experts, "E_loc": experts, "chips": 4, "sharding": "tp4_i",
+                "routed_codecs": {CODEC_S2K, CODEC_S3K}}
 
     upload = Mock(side_effect=packed_sizes)
     monkeypatch.setattr(strata_moe_tp4i, "upload_packed_layer", upload)
@@ -202,9 +208,10 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     shared_weight = torch.empty(2048, 1)
     store = SimpleNamespace(get=lambda k: shared_weight, expert_prefix=lambda l: f"layer_{l:02d}",
                             pack_tp4i=Mock(return_value="width_sharded"))
-    host = SimpleNamespace(store=store, cfg=cfg(), device="device", chips=4, expert_sharding=sharding, h128=None)
+    host = SimpleNamespace(store=store, cfg=cfg(), device="device", chips=4, expert_sharding=sharding, h128=None,
+                           _mckp_selector=selector)
     layer = glm.Glm53StrataMoELayer(host, 0)
-    assert layer.P["fast_mckp_runner"] == "glm53"
+    assert layer.P["fast_mckp_selector"] is selector and layer.prefill_P["fast_mckp_selector"] is selector
     ep = sharding == "ep"
     merged = fused == fast_router == "1"
     assert router.call_args.kwargs["extra_cnt"] == int(merged)
