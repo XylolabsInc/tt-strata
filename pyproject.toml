@@ -8,7 +8,7 @@ version = "0.1.5"
 description = "Strata v1.2 mixed-precision quantization, zero-semaphore Tenstorrent Blackhole kernels, and 4-chip TP4+EP4 runners"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "tt_strata/runners/templates/deepseek_v41/LICENSE"]
 requires-python = ">=3.12"
 authors = [{ name = "Jiyong Youn (hletrd), Xylolabs Inc." }]
 keywords = ["tenstorrent", "tensix", "blackhole", "ttnn", "strata", "quantization", "moe", "llm"]

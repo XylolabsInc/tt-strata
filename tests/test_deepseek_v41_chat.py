@@ -4,6 +4,7 @@
 import hashlib
 import os
 import sys
+import tomllib
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -34,6 +35,14 @@ def test_new_store_gets_template_and_license_without_overwriting(tmp_path):
     template.write_text("local template")
     install_chat_template(tmp_path)
     assert template.read_text() == "local template"
+
+
+def test_deepseek_template_license_is_declared_in_package_metadata():
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    license_path = "tt_strata/runners/templates/deepseek_v41/LICENSE"
+    assert license_path in project["license-files"]
+    assert "Copyright (c) 2023 DeepSeek" in (root / license_path).read_text()
 
 
 def test_invalid_template_stops_startup_before_loading_the_store(monkeypatch, tmp_path, capsys):
