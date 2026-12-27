@@ -26,8 +26,8 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 
+from ..kernels.host_memory import WeightsFile
 from . import paths as _paths
 from . import server_stop, server_warmup
 from .chat_requests import (
@@ -93,7 +93,7 @@ class GlimmerStore:
     def _open(self, path: Path):
         sp = str(path)
         if sp not in self._handles:
-            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+            self._handles[sp] = WeightsFile(sp)
         return self._handles[sp]
 
     def _get_upstream(self, key: str) -> torch.Tensor:

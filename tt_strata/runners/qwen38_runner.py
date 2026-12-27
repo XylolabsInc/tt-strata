@@ -29,8 +29,8 @@ import time
 
 import numpy as np
 import torch
-from safetensors import safe_open
 
+from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .decode_options import enable_measured
 from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
@@ -199,7 +199,7 @@ class Qwen38Store:
     def _open_file(self, path: Path):
         sp = str(path)
         if sp not in self._handles:
-            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+            self._handles[sp] = WeightsFile(sp)
         return self._handles[sp]
 
     def get(self, key: str) -> torch.Tensor:

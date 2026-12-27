@@ -33,9 +33,9 @@ import time
 
 import numpy as np
 import torch
-from safetensors import safe_open
 
 from ..format.tensix_format import check_s15_5trit_layout
+from ..kernels.host_memory import WeightsFile
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding
 from ..kernels.q8_embedding import unpack_q8_g32 as _unpack_q8_g32
 from . import paths as _paths, server_stop
@@ -299,7 +299,7 @@ class DeepSeekV41Store:
     def _open(self, path: Path):
         sp = str(path)
         if sp not in self._handles:
-            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+            self._handles[sp] = WeightsFile(sp)
         return self._handles[sp]
 
     def _get_from_st(self, path: Path, key: str) -> torch.Tensor:

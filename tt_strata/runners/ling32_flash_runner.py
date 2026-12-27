@@ -27,8 +27,8 @@ import threading
 import time
 
 import torch
-from safetensors import safe_open
 
+from ..kernels.host_memory import WeightsFile
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding, unpack_q8_g32
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
@@ -136,7 +136,7 @@ class Ling32FlashStore:
     def _open(self, path: Path):
         sp = str(path)
         if sp not in self._handles:
-            h = safe_open(sp, framework="pt", device="cpu")
+            h = WeightsFile(sp)
             self._handles[sp] = (h, set(h.keys()))
         return self._handles[sp]
 

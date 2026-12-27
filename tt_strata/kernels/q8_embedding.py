@@ -5,6 +5,7 @@
 import torch
 
 from ._source import load_cpp
+from .host_memory import check_not_mapped
 
 
 def read_embedding(handle, keys, key, shape, *, prefer_raw=False):
@@ -65,8 +66,11 @@ class PackedEmbedding:
             kw["mesh_mapper"] = (
                 ttnn.ReplicateTensorToMesh(dev) if shard_dim is None else ttnn.ShardTensorToMesh(dev, dim=shard_dim)
             )
-        self.codes = ttnn.from_torch(codes.contiguous().view(torch.uint32), **kw)
-        self.scales = ttnn.from_torch(scales.contiguous().view(torch.uint32), **kw)
+        codes, scales = codes.contiguous(), scales.contiguous()
+        check_not_mapped(codes, "the packed token table")
+        check_not_mapped(scales, "the scales of the packed token table")
+        self.codes = ttnn.from_torch(codes.view(torch.uint32), **kw)
+        self.scales = ttnn.from_torch(scales.view(torch.uint32), **kw)
 
     def lookup(self, ids, *, rows=None, output_rows=None, decode=False):
         """Write rows from one ID page, with the option to expose its final tile's padding."""

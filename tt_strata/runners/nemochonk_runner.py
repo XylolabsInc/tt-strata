@@ -32,8 +32,8 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-from safetensors import safe_open
 
+from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
     REQUEST_ERRORS, TEXT_PARTS, completion_budget, developer_as_system, order_tool_results, read_request,
@@ -396,7 +396,7 @@ class NemoChonkStore:
     def _open(self, path: Path):
         sp = str(path)
         if sp not in self._handles:
-            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+            self._handles[sp] = WeightsFile(sp)
         return self._handles[sp]
 
     def get_global(self, key: str) -> torch.Tensor:

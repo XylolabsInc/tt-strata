@@ -1418,11 +1418,15 @@ def pack_layer_from_bfp4_store(
         ):
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
+            # The host never reads this mapping, so its pages stay small and can be pinned. The metadata is read, so it is copied.
             raw_ep = np.memmap(bfp4_ep_bin, dtype=np.uint8, mode="c")
             def _sl_np(name):
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
+            def _meta_np(name):
+                t = epm["tensors"][name]
+                return np.fromfile(bfp4_ep_bin, dtype=np.uint8, count=t["nbytes"], offset=t["off"]).reshape(t["shape"])
+            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _meta_np("gu_meta"), _sl_np("dn"), _meta_np("dn_meta")
             E_tot = E
             if extra_bfp4_experts:
                 gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
@@ -1887,11 +1891,15 @@ def pack_layer_from_mixed_store(
             core_slices = _dn_core_slices(bank_cols, dn_cpb)
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
+            # The host never reads this mapping, so its pages stay small and can be pinned. The metadata is read, so it is copied.
             raw_ep = np.memmap(bh_ep_bin, dtype=np.uint8, mode="c")
             def _sl_np(name):
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
+            def _meta_np(name):
+                t = epm["tensors"][name]
+                return np.fromfile(bh_ep_bin, dtype=np.uint8, count=t["nbytes"], offset=t["off"]).reshape(t["shape"])
+            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _meta_np("gu_meta"), _sl_np("dn"), _meta_np("dn_meta")
             E_tot = E
             if extra_bfp4_experts:
                 gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(

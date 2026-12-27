@@ -3,6 +3,12 @@
 
 # Changelog
 
+## v0.1.5.1
+
+- DeepSeek-V4.1-Flash and Ling-3.2-flash could load without an end on four chips
+  when the host's IOMMU translates addresses. All runners now copy tensors from
+  the weights files into ordinary memory before an upload.
+
 ## v0.1.5
 
 - INTELLECT-4 uses its own prompt format and stops at its return token. Answers

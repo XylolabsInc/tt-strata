@@ -27,8 +27,8 @@ import sys
 import time
 
 import torch
-from safetensors import safe_open
 
+from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .decode_options import enable_measured
 from .expert_sharding import expert_dims as _expert_dims, resolve_expert_sharding as _resolve_expert_sharding
@@ -77,7 +77,7 @@ class Glm53Store:
     def _open(self, path: Path):
         sp = str(path)
         if sp not in self._handles:
-            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+            self._handles[sp] = WeightsFile(sp)
         return self._handles[sp]
 
     def get(self, key: str) -> torch.Tensor:

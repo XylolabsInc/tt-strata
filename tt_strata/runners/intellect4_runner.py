@@ -22,8 +22,8 @@ import threading
 import time
 
 import torch
-from safetensors import safe_open
 
+from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .chat_requests import REQUEST_ERRORS, completion_budget, read_request, request_max_tokens, request_messages
 from .compressed_decode import (
@@ -102,7 +102,7 @@ class Intellect4Store:
     def _open(self, path: Path):
         sp = str(path)
         if sp not in self._handles:
-            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+            self._handles[sp] = WeightsFile(sp)
         return self._handles[sp]
 
     def _get_from_st(self, path: Path, key: str) -> torch.Tensor:
