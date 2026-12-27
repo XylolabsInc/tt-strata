@@ -7,15 +7,18 @@
 
 - INTELLECT-4 uses its own prompt format and stops at its return token. Answers
   could previously run to the length limit after the model ended its turn.
+  The generic thinking switch leaves the selected INTELLECT-4 depth in place.
 - Muse-Glimmer-1.5-30B stops at its end-of-turn mark. The chat API also returns
   tool calls and separates commentary and reasoning from the answer.
 - Mistral 5 Nano and Flash Preview (NemoChonk) use the Tekken v15 text chat
   format and separate thinking from the answer. Reasoning settings were
-  previously in the wrong place.
+  previously in the wrong place. V15 chat supports function calls, tool results
+  matched by ID, and assistant prefixes.
 - DeepSeek-V4.1-Flash-1214 uses the published chat template. Older stores without
-  a template use the packaged copy, and new stores include it. Tool arguments
-  in chat history can be sent as JSON strings.
+  a template use the packaged copy, and new stores include it.
+- DeepSeek-V4.1-Flash-1214 and Ling-3.2-flash support tool calls and explicit
+  thinking. Thinking remains off by default.
 - Malformed chat requests and prompts that leave no room for an answer return
-  HTTP 400.
+  HTTP 400. Native chat responses report `length` when generation hits its cap.
 
 Download the bundle again to get the updated runner.
