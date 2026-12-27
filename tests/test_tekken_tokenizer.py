@@ -148,6 +148,23 @@ def test_invalid_nemochonk_role_order_returns_400(nemo_http, roles, field):
     host.generate.assert_not_called()
 
 
+@pytest.mark.parametrize("content", [None, "", []])
+def test_nemochonk_rejects_assistant_history_with_no_text_or_thinking(nemo_http, content):
+    send, _, host = nemo_http
+    messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": content},
+                {"role": "user", "content": "Continue"}]
+    status, body = send(messages, [])
+    assert status == 400 and "text or thinking" in body["error"]
+    host.generate.assert_not_called()
+
+
+def test_nemochonk_accepts_thinking_only_assistant_history(tekken):
+    tok = TekkenV15Tokenizer(tekken)
+    messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "reasoning_content": "Wait."},
+                {"role": "user", "content": "Continue"}]
+    assert "[THINK]Wait.[/THINK]</s>" in tok.decode(tok.encode_messages(messages))
+
+
 @pytest.mark.chat_reference
 def test_nemochonk_system_and_thinking_match_the_live_maker():
     asset = os.environ.get("NEMOCHONK_TOKENIZER")

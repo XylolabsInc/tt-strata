@@ -178,6 +178,8 @@ class TekkenV15Tokenizer:
             if thought is not None and alias is not None and thought != alias:
                 raise ValueError("reasoning_content and reasoning must match when both are supplied")
             thought = alias if thought is None else thought
+            if thought is None and not message.get("content"):
+                raise ValueError("NemoChonk assistant history needs text or thinking")
             if thought is not None:
                 if any(kind == "thinking" for kind, _, _ in chunks):
                     raise ValueError("Use either reasoning_content or thinking parts for an assistant message")
