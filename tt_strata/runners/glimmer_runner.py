@@ -1012,7 +1012,10 @@ def main() -> None:
     tok_src = args.upstream_dir if (args.upstream_dir and (args.upstream_dir / "tokenizer.json").is_file()) else args.store
     tok = AutoTokenizer.from_pretrained(str(tok_src))
     eos_src = args.store if (args.store / "generation_config.json").is_file() else tok_src
-    eos = load_stop_ids(eos_src, tok.eos_token_id)
+    try:
+        eos = load_stop_ids(eos_src, tok, required=(200001, 200008))
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
     server_stop.exit_on_sigterm()
     if not args.no_trace and _run(args, store, tok, eos, trace=True):
         return

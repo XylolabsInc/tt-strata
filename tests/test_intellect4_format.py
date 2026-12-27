@@ -133,11 +133,23 @@ def test_legacy_deepseek_format_would_render_the_wrong_ids(chat, tokenizer):
     assert chat.open["environment"] in ids
 
 
-@pytest.mark.parametrize("value, expected", [(None, {1}), (77, {1, 77}), ([77, 128016, 77], {1, 77, 128016})])
+@pytest.mark.parametrize("value, expected", [(None, {1, 128016}), (1, {1, 128016}), ([2, 2], {1, 2, 128016})])
 def test_store_stop_ids(chat, tmp_path, value, expected):
     assert chat.stop_ids(tmp_path) == {1, 128016}
     (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": value}))
     assert chat.stop_ids(tmp_path) == expected
+
+
+def test_store_ignores_an_ordinary_token_as_eos(chat, tmp_path):
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": [1, 77]}')
+    with pytest.warns(UserWarning, match="non-special.*77"):
+        assert chat.stop_ids(tmp_path) == {1, 128016}
+
+
+def test_store_rejects_a_noninteger_stop(chat, tmp_path):
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": [1, true]}')
+    with pytest.raises(ValueError, match="eos_token_id.*integer"):
+        chat.stop_ids(tmp_path)
 
 
 @pytest.fixture
@@ -173,7 +185,7 @@ def server(chat, monkeypatch, tmp_path):
     monkeypatch.setattr(runner.server_stop, "TraceHTTPServer", make_server)
     monkeypatch.setattr(runner.server_stop, "serve", lambda *_: None)
     args = SimpleNamespace(host="localhost", port=0, max_new_tokens=128, model_id="intellect4")
-    (tmp_path / "generation_config.json").write_text('{"eos_token_id": [77, 128016]}')
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": [2, 128016]}')
     runner.run_server(stub, chat, chat.stop_ids(tmp_path), args)
 
     def request(body):
@@ -193,7 +205,7 @@ def server(chat, monkeypatch, tmp_path):
     return stub, request
 
 
-@pytest.mark.parametrize("stop", [1, 77, 128016])
+@pytest.mark.parametrize("stop", [1, 2, 128016])
 def test_server_stops_before_out_of_turn_text(server, chat, tokenizer, stop):
     model, request = server
     ids = tokenizer.encode(" 생각 <｜user｜><｜content｜>답변</｜content｜></｜user｜>", add_special_tokens=False)

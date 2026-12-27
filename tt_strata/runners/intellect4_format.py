@@ -149,7 +149,7 @@ class Intellect4Format:
         return ids[0]
 
     def stop_ids(self, store: Path) -> set[int]:
-        return load_stop_ids(store, self.tokenizer.eos_token_id, fallback=(self.eos, self.return_id))
+        return load_stop_ids(store, self.tokenizer, required=(self.eos, self.return_id))
 
     def render(
         self, messages: list[dict], *, tools: list[dict] | None = None, depth: str | float | None = "max",

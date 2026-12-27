@@ -1268,7 +1268,10 @@ def main() -> None:
         except ValueError as exc:
             ap.error(str(exc))
     chat = Intellect4Format(AutoTokenizer.from_pretrained(str(args.store)))
-    eos = chat.stop_ids(args.store)
+    try:
+        eos = chat.stop_ids(args.store)
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
     server_stop.exit_on_sigterm()
 
     def load(dev, trace):
