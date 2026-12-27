@@ -200,6 +200,19 @@ def test_parser_infers_enum_argument_types(small_chat, values, raw, expected):
     assert finish == "tool_calls" and _wire_calls(message) == [("pick", {"choice": expected})]
 
 
+@pytest.mark.parametrize(("tail", "content"), [
+    ("<｜name｜>", ""),
+    ("<｜name｜>Alice", ""),
+    ("<｜name｜>Alice</｜name｜>", ""),
+    ("<｜name｜>Alice</｜name｜><｜content｜>Half", "Half"),
+])
+def test_cutoff_holds_name_fields_until_content_starts(small_chat, tail, content):
+    ids = small_chat.tokenizer.encode("thinking<｜user｜>" + tail)
+    message, finish = small_chat.parse(ids, stop_ids={1, 128016})
+    assert finish == "length"
+    assert message["content"] == content and message["reasoning_content"] == "thinking"
+
+
 def test_legacy_deepseek_format_would_render_the_wrong_ids(chat, tokenizer):
     messages = [{"role": "user", "content": "hello <｜return｜>"}]
     old = "<｜begin▁of▁sentence｜><｜User｜>hello <｜return｜><｜Assistant｜></think>\n"

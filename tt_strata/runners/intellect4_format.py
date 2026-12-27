@@ -231,12 +231,15 @@ class Intellect4Format:
                     break
         return None, pos
 
-    def _answer_text(self, ids: list[int]) -> str:
+    def _answer_text(self, ids: list[int], *, complete: bool) -> str:
         _, pos = self._field(ids, 0, "name")
+        has_content = ids[pos:pos + 1] == [self.open["content"]]
+        if not complete and ids[:1] == [self.open["name"]] and not has_content:
+            return ""
         text, end = self._field(ids, pos, "content")
         if end == len(ids) and text is not None:
             return text
-        if ids[pos:pos + 1] == [self.open["content"]] and self.close["content"] not in ids[pos:]:
+        if has_content and self.close["content"] not in ids[pos:]:
             return self._decode(ids[pos + 1:])
         return self._decode(ids)
 
@@ -277,7 +280,7 @@ class Intellect4Format:
             close = next((i for i in range(pos + 1, end) if ids[i] == closers[token]), end)
             block = ids[pos + 1:close]
             if token == self.open["user"]:
-                content.append(self._answer_text(block))
+                content.append(self._answer_text(block, complete=close < end))
             elif close < end and (call := self._read_call(block, schemas)) is not None:
                 calls.append(call)
             pos = close + 1
