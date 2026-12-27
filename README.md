@@ -60,7 +60,7 @@ tt-model check "Say hello in one sentence."
 
 `pull` gets the scripts. The first `serve` downloads the model and packs it; the packed copy takes about 260 GB of disk space. The [Models](#models) table lists the other bundles and, if you want to do these steps yourself, the packers and runners. Each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
 
-Download the bundle again to get the v0.1.5 chat fixes. [Changelog](CHANGELOG.md)
+Changes per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Results
 
