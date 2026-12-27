@@ -74,6 +74,12 @@ TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), 
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
 DeepSeek can record again as the compressed cache grows during a long answer. Use `--no-trace` for eager decode.
 
+### Fast expert unpack
+
+Set `STRATA_FAST_MCKP_DEQUANT=1` before loading GLM-5.3-Flash, hydra-1-flash, or INTELLECT-4 with four-chip expert parallelism. The default is `0`, and those are the only accepted values for these runners. Other layouts and BFP4-only packs use stock unpack.
+
+The runner checks live worker L1 and the separate linked configuration on the first launch of each shape. It tries 32 pages for reductions of at least 32 tiles, then 16 pages, then stock when either budget is too small. The launch log records the choice and any reason for a fallback. Later calls reuse the choice. If allocations tighten during trace capture, the runner drops the incomplete recording and warms the smaller program before recapturing. Existing traces keep the recorded choice. Reload the model to change the switch.
+
 ### Decode options
 
 These options shorten a decode step; the output tokens stay the same. Together they make decode up to 30% faster (NemoChonk-Nano at 4,096 tokens).

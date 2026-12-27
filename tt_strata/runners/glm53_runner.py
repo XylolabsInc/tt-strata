@@ -28,7 +28,8 @@ import time
 
 import torch
 
-from ..kernels.host_memory import WeightsFile
+from tt_strata.kernels import mckp_dispatch
+
 from . import paths as _paths, server_stop
 from .decode_options import enable_measured
 from .expert_sharding import expert_dims as _expert_dims, resolve_expert_sharding as _resolve_expert_sharding
@@ -192,8 +193,12 @@ class Glm53StrataMoELayer:
                 chips=self.chips, dn_cpb=10,
                 extra_bfp4_experts=extra_exps,
             )
+            if self.chips == 4 and (self.dim, I_exp, E_base) == (4096, 2048, 288):
+                mckp_dispatch.configure(self.P, "glm53", selector=getattr(host, "_mckp_selector", None))
         # Batched prefill routes only the base experts and keeps the same bucket sizes.
-        self.prefill_P = dict(self.P, E=E_base, E_loc=E_base) if self.tp4i and self.fuse_shared else self.P
+        self.prefill_P = dict(self.P, E=E_base, mckp_decode_only=0) if self.fuse_shared else self.P
+        if self.tp4i and self.fuse_shared:
+            self.prefill_P["E_loc"] = E_base
 
     def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None, prefill: bool = False):
         import ttnn
@@ -417,6 +422,7 @@ class Glm53StageHost:
         self.device = dev
         self.chips = chips
         self.expert_sharding = _resolve_expert_sharding(expert_sharding)
+        self._mckp_selector = mckp_dispatch.ModeSelector("glm53", self.expert_sharding, chips)
         if self.expert_sharding != "ep":
             validate_expert_sharding(store, chips, self.expert_sharding, layer_ids)
         self.cfg = c = store.cfg
@@ -699,12 +705,19 @@ class Glm53StageHost:
                     try: self._trace_out = self._decode_body(*self._trace_in)
                     finally: ttnn.end_trace_capture(self.device, tid, cq_id=0)
                     return res, {}
+                except mckp_dispatch.RetryMckpTrace:
+                    if ttnn.is_trace_capture_active(self.device):
+                        raise
+                    self.release_trace()
+                    return res, {}  # The next step warms the fallback before recapturing.
                 except Exception as e:
                     print(f"  [GLM53 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
                     self.release_trace(); self._trace_failed = True
                     if "res" in locals(): return res, {}
                     raise  # A partial eager step may already have updated the cache.
             else:
+                # A trace retains the MCKP workload selected when captured.
+                # Release it before capturing a different unpack mode.
                 for h, d in zip(self._decode_inputs(token, pos, hyper_host_bf16, device=False), self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)
                 ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)

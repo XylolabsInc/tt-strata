@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
+from tt_strata.kernels import mckp_dispatch
 from tt_strata.format.tensix_format import (
     CODEC_BFP4_R,
     CODEC_S15,
@@ -845,10 +846,10 @@ def gate_up(
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     h = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, k * I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     work = _place_cores(dev, banks, total_cpb)
-
+    fidelity = _moe_fidelity()
     key = (
         "strata_gu_bh",
-        str(_moe_fidelity()),
+        str(fidelity),
         id(dev),
         H,
         I,
@@ -867,129 +868,138 @@ def gate_up(
         str(w.memory_config()),
         str(mc),
     )
-    prog = _PROGRAMS.get(key)
-    if prog is None:
-        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
-        w4_pages = 2 * kw * nc  # 96
-        w2_pages = 2 * kw * nc  # 96
-        cbs = [
-            _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
-            _cb(cores, 1, ttnn.bfloat16, BF_TILE, kt),
-            _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w4_pages),
-            _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w2_pages),
-            _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
-            _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
-            _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
-            _cb(cores, 7, ttnn.float32, FP32_TILE, 2 * nc),
-            _cb(cores, 8, ttnn.float32, FP32_TILE, 2 * nc),
-            _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
-            _cb(cores, 10, ttnn.bfloat16, BF_TILE, 1),
-            _cb(cores, 11, ttnn.bfloat16, BF_TILE, 14),
-            _cb(cores, 12, ttnn.bfloat16, BF_TILE, 14),
-            _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w4_pages),
-            _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w2_pages),
-            _cb(cores, 16, ttnn.bfloat16, BF_TILE, 12),
-        ]
-        ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, gt, int(balance)]
-        for t in (x_rot, ids, w, P["gu_meta"]):
-            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_w = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id, int(balance)]
-        for t in (h, ids, P["gu_meta"]):
-            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits, gt, int(clamp_after_silu)]
 
-        rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for c, b, idx_in_bank in work:
-            ps = idx_in_bank // exp_cpb
-            j_exp = idx_in_bank % exp_cpb
-            vc = b & 3
-            rd[c.x][c.y] = [
-                x_rot.buffer_address(),
-                P["gu"].buffer_address(),
-                P["gu_meta"].buffer_address(),
-                ids.buffer_address(),
-                w.buffer_address(),
-                b,
-                ps,
-                j_exp,
-                vc,
+    def build_program(fast_mode):
+        cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
+        prog = _PROGRAMS.get(cache_key)
+        if prog is None:
+            cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+            w4_pages = 2 * kw * nc  # 96
+            w2_pages = 2 * kw * nc  # 96
+            wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
+            cbs = [
+                _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
+                _cb(cores, 1, ttnn.bfloat16, BF_TILE, kt),
+                _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w4_pages),
+                _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w2_pages),
+                _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+                _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
+                _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
+                _cb(cores, 7, ttnn.float32, FP32_TILE, 2 * nc),
+                _cb(cores, 8, ttnn.float32, FP32_TILE, 2 * nc),
+                _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
+                _cb(cores, 10, ttnn.bfloat16, BF_TILE, 1),
+                _cb(cores, 11, ttnn.bfloat16, BF_TILE, 14),
+                _cb(cores, 12, ttnn.bfloat16, BF_TILE, 14),
+                _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w4_pages),
+                _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w2_pages),
+                _cb(cores, 16, ttnn.bfloat16, BF_TILE, 12),
             ]
-            wr[c.x][c.y] = [
-                h.buffer_address(),
-                P["gu"].buffer_address(),
-                P["gu_meta"].buffer_address(),
-                ids.buffer_address(),
-                b,
-                ps,
-                j_exp,
-                vc,
-            ]
+            ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, gt, int(balance)]
+            for t in (x_rot, ids, w, P["gu_meta"]):
+                ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            ct_w = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id, int(balance)]
+            for t in (h, ids, P["gu_meta"]):
+                ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits, gt, int(clamp_after_silu)]
 
-        prog = ttnn.ProgramDescriptor(
-            kernels=[
-                ttnn.KernelDescriptor(
-                    kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_READER"),
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=cores,
-                    compile_time_args=ct_r,
-                    runtime_args=rd,
-                    config=ttnn.ReaderConfigDescriptor(),
-                ),
-                ttnn.KernelDescriptor(
-                    kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_WRITER"),
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=cores,
-                    compile_time_args=ct_w,
-                    runtime_args=wr,
-                    config=ttnn.WriterConfigDescriptor(),
-                ),
-                ttnn.KernelDescriptor(
-                    kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_COMPUTE"),
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=cores,
-                    compile_time_args=ct_c,
-                    runtime_args=ttnn.RuntimeArgs(),
-                    config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=_moe_fidelity(),
-                        math_approx_mode=False,
-                        fp32_dest_acc_en=True,
-                        dst_full_sync_en=True,
+            rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            for c, b, idx_in_bank in work:
+                ps = idx_in_bank // exp_cpb
+                j_exp = idx_in_bank % exp_cpb
+                vc = b & 3
+                rd[c.x][c.y] = [
+                    x_rot.buffer_address(),
+                    P["gu"].buffer_address(),
+                    P["gu_meta"].buffer_address(),
+                    ids.buffer_address(),
+                    w.buffer_address(),
+                    b,
+                    ps,
+                    j_exp,
+                    vc,
+                ]
+                wr[c.x][c.y] = [
+                    h.buffer_address(),
+                    P["gu"].buffer_address(),
+                    P["gu_meta"].buffer_address(),
+                    ids.buffer_address(),
+                    b,
+                    ps,
+                    j_exp,
+                    vc,
+                ]
+
+            prog = ttnn.ProgramDescriptor(
+                kernels=[
+                    ttnn.KernelDescriptor(
+                        kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_READER"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores,
+                        compile_time_args=ct_r,
+                        runtime_args=rd,
+                        config=ttnn.ReaderConfigDescriptor(),
                     ),
-                ),
-            ],
-            semaphores=[],
-            cbs=cbs,
-        )
-        _PROGRAMS[key] = prog
-    else:
-        rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
-        for c, b, idx_in_bank in work:
-            ps = idx_in_bank // exp_cpb
-            j_exp = idx_in_bank % exp_cpb
-            vc = b & 3
-            rd[c.x][c.y] = [
-                x_rot.buffer_address(),
-                P["gu"].buffer_address(),
-                P["gu_meta"].buffer_address(),
-                ids.buffer_address(),
-                w.buffer_address(),
-                b,
-                ps,
-                j_exp,
-                vc,
-            ]
-            wr[c.x][c.y] = [
-                h.buffer_address(),
-                P["gu"].buffer_address(),
-                P["gu_meta"].buffer_address(),
-                ids.buffer_address(),
-                b,
-                ps,
-                j_exp,
-                vc,
-            ]
+                    ttnn.KernelDescriptor(
+                        kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_WRITER"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores,
+                        compile_time_args=ct_w,
+                        runtime_args=wr,
+                        config=ttnn.WriterConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=mckp_dispatch.compute_source(_source("strata_moe_gu.cpp", "STRATA_GU_COMPUTE"), fast_mode),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores,
+                        compile_time_args=mckp_dispatch.compute_args(ct_c, fast_mode),
+                        runtime_args=ttnn.RuntimeArgs(),
+                        config=ttnn.ComputeConfigDescriptor(
+                            math_fidelity=fidelity,
+                            math_approx_mode=False,
+                            fp32_dest_acc_en=True,
+                            dst_full_sync_en=True,
+                        ),
+                    ),
+                ],
+                semaphores=[],
+                cbs=cbs,
+            )
+            _PROGRAMS[cache_key] = prog
+        else:
+            rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+            for c, b, idx_in_bank in work:
+                ps = idx_in_bank // exp_cpb
+                j_exp = idx_in_bank % exp_cpb
+                vc = b & 3
+                rd[c.x][c.y] = [
+                    x_rot.buffer_address(),
+                    P["gu"].buffer_address(),
+                    P["gu_meta"].buffer_address(),
+                    ids.buffer_address(),
+                    w.buffer_address(),
+                    b,
+                    ps,
+                    j_exp,
+                    vc,
+                ]
+                wr[c.x][c.y] = [
+                    h.buffer_address(),
+                    P["gu"].buffer_address(),
+                    P["gu_meta"].buffer_address(),
+                    ids.buffer_address(),
+                    b,
+                    ps,
+                    j_exp,
+                    vc,
+                ]
+        return prog
 
-    ttnn.generic_op([x_rot, P["gu"], P["gu_meta"], ids, w, h], prog)
+    try:
+        mckp_dispatch.launch(P, key, kt, [x_rot, P["gu"], P["gu_meta"], ids, w, h], build_program)
+    except Exception:
+        ttnn.deallocate(h)
+        raise
     return h
 
 
@@ -1015,10 +1025,10 @@ def down(
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     work = _place_cores(dev, banks, cpb)
-
+    fidelity = _moe_fidelity()
     key = (
         "strata_dn_bh",
-        str(_moe_fidelity()),
+        str(fidelity),
         id(dev),
         H,
         I,
@@ -1032,136 +1042,141 @@ def down(
         str(ids.memory_config()),
         str(mc),
     )
-    prog = _PROGRAMS.get(key)
-    if prog is None:
-        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
-        uniq_nc = sorted({s[2] for s in core_slices if s[2] > 0})
-        nc_lcm = 1
-        for v in uniq_nc:
-            nc_lcm = math.lcm(nc_lcm, v)
-        w_mult = 2 if nch >= 4 else 1
-        w_pages = w_mult * nc_lcm * kw
-        stage_bytes = _align64(max(kw * nc_max * BFP2_DB, 4096))
-        cbs = [
-            _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
-            _cb(cores, 1, ttnn.bfloat16, BF_TILE, it),
-            _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_pages),
-            _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w_pages),
-            _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
-            _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, 16),
-            _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm),
-            _cb(cores, 7, ttnn.float32, FP32_TILE, nc_lcm),
-            _cb(cores, 8, ttnn.float32, FP32_TILE, nc_max),
-            _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
-            _cb(cores, 10, ttnn.bfloat16, BF_TILE, 1),
-            _cb(cores, 11, ttnn.bfloat16, BF_TILE, 22),
-            _cb(cores, 12, ttnn.float32, FP32_TILE, nc_max),
-            _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w_pages),
-            _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w_pages),
-            _cb(cores, 15, ttnn.bfloat16, BF_TILE, 18),
-            _cb(cores, 16, ttnn.bfloat16, BF_TILE, nc_max),
-        ]
-        ct_r = [k, it, kw, nc_max, banks, int(ids32), w_pages, nc_lcm, stage_bytes, gt]
-        for t in (h_rot, ids, P["dn_meta"]):
-            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_w = [k, it, kw, banks, int(ids32), w_pages, stage_bytes]
-        for t in (y, ids, P["dn_meta"]):
-            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_c = [k, it, kw]
 
-        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
-            assert sb == b
-            vc = b & 3
-            rd[c.x][c.y] = [
-                h_rot.buffer_address(),
-                P["dn"].buffer_address(),
-                P["dn_meta"].buffer_address(),
-                ids.buffer_address(),
-                b,
-                coff,
-                ncols,
-                bank_cols[b][1],
-                vc,
+    def build_program(fast_mode):
+        cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
+        prog = _PROGRAMS.get(cache_key)
+        if prog is None:
+            cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+            nc_lcm = math.lcm(*(nc for _, _, nc, _ in core_slices if nc))
+            w_pages = (2 if nch >= 4 else 1) * nc_lcm * kw
+            stage_bytes = _align64(max(kw * nc_max * BFP2_DB, 4096))
+            wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
+            cbs = [
+                _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
+                _cb(cores, 1, ttnn.bfloat16, BF_TILE, it),
+                _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_pages),
+                _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w_pages),
+                _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+                _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
+                _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm),
+                _cb(cores, 7, ttnn.float32, FP32_TILE, nc_lcm),
+                _cb(cores, 8, ttnn.float32, FP32_TILE, nc_max),
+                _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
+                _cb(cores, 10, ttnn.bfloat16, BF_TILE, 1),
+                _cb(cores, 11, ttnn.bfloat16, BF_TILE, 22),
+                _cb(cores, 12, ttnn.float32, FP32_TILE, nc_max),
+                _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w_pages),
+                _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w_pages),
+                _cb(cores, 15, ttnn.bfloat16, BF_TILE, 18),
+                _cb(cores, 16, ttnn.bfloat16, BF_TILE, nc_max),
             ]
-            wr[c.x][c.y] = [
-                y.buffer_address(),
-                P["dn"].buffer_address(),
-                P["dn_meta"].buffer_address(),
-                ids.buffer_address(),
-                b,
-                coff,
-                gcol0,
-                ncols,
-                vc,
-            ]
-            cp[c.x][c.y] = [coff]
+            ct_r = [k, it, kw, nc_max, banks, int(ids32), w_pages, nc_lcm, stage_bytes, gt]
+            for t in (h_rot, ids, P["dn_meta"]):
+                ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            ct_w = [k, it, kw, banks, int(ids32), w_pages, stage_bytes]
+            for t in (y, ids, P["dn_meta"]):
+                ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            ct_c = [k, it, kw]
 
-        prog = ttnn.ProgramDescriptor(
-            kernels=[
-                ttnn.KernelDescriptor(
-                    kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_READER"),
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=cores,
-                    compile_time_args=ct_r,
-                    runtime_args=rd,
-                    config=ttnn.ReaderConfigDescriptor(),
-                ),
-                ttnn.KernelDescriptor(
-                    kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_WRITER"),
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=cores,
-                    compile_time_args=ct_w,
-                    runtime_args=wr,
-                    config=ttnn.WriterConfigDescriptor(),
-                ),
-                ttnn.KernelDescriptor(
-                    kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"),
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=cores,
-                    compile_time_args=ct_c,
-                    runtime_args=cp,
-                    config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=_moe_fidelity(),
-                        math_approx_mode=False,
-                        fp32_dest_acc_en=True,
-                        dst_full_sync_en=True,
+            rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+                assert sb == b
+                vc = b & 3
+                rd[c.x][c.y] = [
+                    h_rot.buffer_address(),
+                    P["dn"].buffer_address(),
+                    P["dn_meta"].buffer_address(),
+                    ids.buffer_address(),
+                    b,
+                    coff,
+                    ncols,
+                    bank_cols[b][1],
+                    vc,
+                ]
+                wr[c.x][c.y] = [
+                    y.buffer_address(),
+                    P["dn"].buffer_address(),
+                    P["dn_meta"].buffer_address(),
+                    ids.buffer_address(),
+                    b,
+                    coff,
+                    gcol0,
+                    ncols,
+                    vc,
+                ]
+                cp[c.x][c.y] = [coff]
+
+            prog = ttnn.ProgramDescriptor(
+                kernels=[
+                    ttnn.KernelDescriptor(
+                        kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_READER"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores,
+                        compile_time_args=ct_r,
+                        runtime_args=rd,
+                        config=ttnn.ReaderConfigDescriptor(),
                     ),
-                ),
-            ],
-            semaphores=[],
-            cbs=cbs,
-        )
-        _PROGRAMS[key] = prog
-    else:
-        rd, wr, cp = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args, prog.kernels[2].runtime_args
-        for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
-            vc = b & 3
-            rd[c.x][c.y] = [
-                h_rot.buffer_address(),
-                P["dn"].buffer_address(),
-                P["dn_meta"].buffer_address(),
-                ids.buffer_address(),
-                b,
-                coff,
-                ncols,
-                bank_cols[b][1],
-                vc,
-            ]
-            wr[c.x][c.y] = [
-                y.buffer_address(),
-                P["dn"].buffer_address(),
-                P["dn_meta"].buffer_address(),
-                ids.buffer_address(),
-                b,
-                coff,
-                gcol0,
-                ncols,
-                vc,
-            ]
-            cp[c.x][c.y] = [coff]
+                    ttnn.KernelDescriptor(
+                        kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_WRITER"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores,
+                        compile_time_args=ct_w,
+                        runtime_args=wr,
+                        config=ttnn.WriterConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=mckp_dispatch.compute_source(_source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"), fast_mode),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores,
+                        compile_time_args=mckp_dispatch.compute_args(ct_c, fast_mode),
+                        runtime_args=cp,
+                        config=ttnn.ComputeConfigDescriptor(
+                            math_fidelity=fidelity,
+                            math_approx_mode=False,
+                            fp32_dest_acc_en=True,
+                            dst_full_sync_en=True,
+                        ),
+                    ),
+                ],
+                semaphores=[],
+                cbs=cbs,
+            )
+            _PROGRAMS[cache_key] = prog
+        else:
+            rd, wr, cp = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args, prog.kernels[2].runtime_args
+            for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+                vc = b & 3
+                rd[c.x][c.y] = [
+                    h_rot.buffer_address(),
+                    P["dn"].buffer_address(),
+                    P["dn_meta"].buffer_address(),
+                    ids.buffer_address(),
+                    b,
+                    coff,
+                    ncols,
+                    bank_cols[b][1],
+                    vc,
+                ]
+                wr[c.x][c.y] = [
+                    y.buffer_address(),
+                    P["dn"].buffer_address(),
+                    P["dn_meta"].buffer_address(),
+                    ids.buffer_address(),
+                    b,
+                    coff,
+                    gcol0,
+                    ncols,
+                    vc,
+                ]
+                cp[c.x][c.y] = [coff]
+        return prog
 
-    ttnn.generic_op([h_rot, P["dn"], P["dn_meta"], ids, y], prog)
+    try:
+        mckp_dispatch.launch(P, key, it, [h_rot, P["dn"], P["dn_meta"], ids, y], build_program)
+    except Exception:
+        ttnn.deallocate(y)
+        raise
     return y
 
 
@@ -1423,10 +1438,11 @@ def pack_layer_from_bfp4_store(
             def _sl_np(name):
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            def _meta_np(name):
-                t = epm["tensors"][name]
-                return np.fromfile(bfp4_ep_bin, dtype=np.uint8, count=t["nbytes"], offset=t["off"]).reshape(t["shape"])
-            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _meta_np("gu_meta"), _sl_np("dn"), _meta_np("dn_meta")
+            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
+            from tt_strata.format.mckp_metadata import validate_banked_codecs
+
+            if not validate_banked_codecs(gum_arr, dnm_arr, label=str(bfp4_ep_bin), experts=E, banks=banks, chips=chips):
+                raise ValueError(f"{bfp4_ep_bin}: expected a BFP4_R-only image")
             E_tot = E
             if extra_bfp4_experts:
                 gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
@@ -1831,6 +1847,9 @@ def pack_layer_from_mixed_store(
     import json as _json
     import numpy as np
 
+    from tt_strata.format.mckp_metadata import validate_banked_codecs
+    from tt_strata.format.tensix_format import CODEC_NAME
+
     CODEC_SKIP = 255
     pref = str(mckp_prefix)
     bin_path = Path(pref if pref.endswith(".bin") else f"{pref}.bin")
@@ -1838,6 +1857,11 @@ def pack_layer_from_mixed_store(
     manifest = _json.loads(meta_path.read_text()) if meta_path.is_file() else {}
     if manifest:
         assert int(manifest["H"]) == H and int(manifest["I"]) == I and int(manifest["E"]) == E
+    recs_by_e = {int(r["e"]): r for r in manifest.get("records", ())}
+    for eid, entry in recs_by_e.items():
+        codec = entry.get("codec")
+        if type(codec) is not int or codec not in CODEC_NAME:
+            raise ValueError(f"{meta_path}: expert {eid} has unknown codec {codec!r}")
     mode = act_mode or str(manifest.get("act_mode", "swiglu"))
     assert mode in ("swiglu", "clamped_relu2"), f"Unsupported act_mode={mode!r}"
     it = I // TILE
@@ -1896,10 +1920,15 @@ def pack_layer_from_mixed_store(
             def _sl_np(name):
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            def _meta_np(name):
-                t = epm["tensors"][name]
-                return np.fromfile(bh_ep_bin, dtype=np.uint8, count=t["nbytes"], offset=t["off"]).reshape(t["shape"])
-            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _meta_np("gu_meta"), _sl_np("dn"), _meta_np("dn_meta")
+            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
+            declared = [int(recs_by_e[e]["codec"]) for e in range(E)] if recs_by_e.keys() == set(range(E)) else None
+            gu_declared = epm.get("codecs", declared)
+            bfp4_only = validate_banked_codecs(
+                gum_arr, dnm_arr, label=str(bh_ep_bin), experts=E, banks=banks, chips=chips,
+                gu_declared=gu_declared, dn_declared=epm.get("codecs_dn", gu_declared),
+            )
+            if bfp4_only and mode != "swiglu":
+                raise ValueError(f"{bh_ep_bin}: BFP4_R batched prefill requires SwiGLU")
             E_tot = E
             if extra_bfp4_experts:
                 gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
@@ -1942,6 +1971,7 @@ def pack_layer_from_mixed_store(
                 "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
                 "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
                 "inv_sxd": inv_sxd_dev, "inv_sxd_unit": True, "act_mode": mode,
+                "is_bfp4_only": bfp4_only, "mckp_decode_only": E_tot - E,
                 "gu_pair_tail": bool(pair_tail),
                 "group_size": int(epm.get("group_size", 64)), "gt": int(epm.get("group_size", 64)) // TILE,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
@@ -1964,7 +1994,12 @@ def pack_layer_from_mixed_store(
         raise FileNotFoundError(f"{meta_path}: required when no matching EP{chips} image is available")
     if "bytes" in manifest and bin_path.stat().st_size < int(manifest["bytes"]):
         raise ValueError(f"{bin_path}: binary ends before the size declared in the manifest")
-    recs_by_e = {int(r["e"]): r for r in manifest["records"]}
+    if recs_by_e.keys() != set(range(E)):
+        raise ValueError(f"{meta_path}: expected one record for each of the {E} experts")
+    for eid, entry in recs_by_e.items():
+        if int(entry["codec"]) not in (CODEC_S2K, CODEC_S3K):
+            raise ValueError(f"{meta_path}: expert {eid} uses codec {entry['codec']!r} without a compatible EP image. "
+                             "The raw MCKP loader supports S2_K and S3_K.")
 
     def _unbitpack(buf: memoryview, n_elems: int, codec: int) -> torch.Tensor:
         if codec == CODEC_S2K:
@@ -2211,6 +2246,8 @@ def pack_layer_from_mixed_store(
         "dn_meta": dn_meta_dev,
         "inv_sxd": inv_sxd_dev,
         "inv_sxd_unit": True,
+        "is_bfp4_only": False,
+        "mckp_decode_only": E_tot - E,
         "gu_pair_tail": H == 768 and not extra_bfp4_experts and all(
             int(r["codec"]) in (CODEC_S2K, CODEC_S3K) for r in recs_by_e.values()
         ),

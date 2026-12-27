@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from tt_strata.format.tensix_format import CODEC_S15_5TRIT, CODEC_S2K
 from tt_strata.packers import prepack_bfp4_bh_ep4 as prepack
 
 
@@ -83,6 +84,11 @@ def test_mixed_prepack_rank_axis(monkeypatch, tmp_path, chips):
         for i, name in enumerate(("gu", "gu_meta", "dn", "dn_meta")):
             shape = (chips, 32, 64) if i % 2 else (chips, 1, 8192)
             data = np.random.default_rng(i).integers(0, 256, shape, dtype=np.uint8)
+            if name.endswith("_meta"):
+                codes = data.reshape(chips, 4, 8, 64).view("<u4")[..., 0]
+                codes.fill(255)
+                for expert in range(4):
+                    codes[expert % chips, expert] = CODEC_S2K if expert % 2 else CODEC_S15_5TRIT
             header["tensors"][name] = dict(off=f.tell(), shape=shape, nbytes=data.nbytes)
             data.tofile(f)
             arrays[name] = data

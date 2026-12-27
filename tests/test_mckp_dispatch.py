@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from tt_strata.kernels import mckp_dispatch as dispatch
+
+
+EP4 = dict(sharding="ep", chips=4)
+SHAPE = ("decode", 128)
+L1_ERROR = "Statically allocated circular buffers clash with L1 buffers"
+CONFIG_ERROR = "Program size (70689) too large for kernel config buffer (70688)"
+
+
+class DeviceTensor:
+    shape = (1, 1, 1, 4096)
+    placement = "original"
+
+    def device(self):
+        return self
+
+    def tensor_topology(self):
+        return self.placement
+
+    def update_tensor_topology(self, placement):
+        self.placement = placement
+
+
+def build(mode):
+    return SimpleNamespace(mode=mode)
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    state = SimpleNamespace(capture=False, prepares=[], launches=[], pre_fail={}, launch_fail={})
+
+    def prepare(tensors, program):
+        state.prepares.append(program.mode)
+        tensors[-1].placement = "merged"
+        if program.mode in state.pre_fail:
+            raise RuntimeError(state.pre_fail[program.mode])
+
+    def enqueue(tensors, program):
+        assert tensors[-1].placement == "original"
+        if program.mode in state.launch_fail:
+            raise RuntimeError(state.launch_fail[program.mode])
+        state.launches.append(program.mode)
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(
+        experimental=SimpleNamespace(prepare_generic_op=prepare), generic_op=enqueue,
+        is_trace_capture_active=lambda _: state.capture,
+    ))
+    return state
+
+
+def test_normal_stock_paths_never_prepare(monkeypatch, calls, capsys):
+    monkeypatch.delenv("STRATA_FAST_MCKP_DEQUANT", raising=False)
+    packed = dict(EP4)
+    dispatch.configure(packed, "glm53")
+    dispatch.launch(packed, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
+    assert capsys.readouterr().out.count("mode=0") == 1
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    packed = dict(EP4)
+    dispatch.configure(packed, "deepseek_v41")
+    dispatch.launch(packed, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
+    assert capsys.readouterr().out == ""
+    for fields in (dict(EP4, is_bfp4_only=True), dict(EP4, sharding="tp4_i"), dict(EP4, chips=2)):
+        dispatch.configure(fields, "intellect4")
+        dispatch.launch(fields, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
+    assert calls.prepares == []
+    assert calls.launches == [0] * 5
+
+
+def test_reads_switch_on_load_and_checks_each_shape_once(monkeypatch, calls, capsys):
+    for invalid in ("", "true", "3", "1 ", "-1"):
+        monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", invalid)
+        with pytest.raises(ValueError, match="must be 0 or 1"):
+            dispatch.configure(dict(EP4), "intellect4")
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    selector = dispatch.ModeSelector("intellect4", "ep", 4)
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
+    tensors = [DeviceTensor(), DeviceTensor()]
+    for _ in range(2):
+        packed = dict(EP4)
+        dispatch.configure(packed, "intellect4", selector=selector)
+        dispatch.launch(packed, SHAPE, 32, tensors, build)
+        dispatch.launch(packed, ("other shape",), 31, tensors, build)
+    assert calls.prepares == [3, 1]
+    assert calls.launches == [3, 1, 3, 1]
+    assert len(capsys.readouterr().out.splitlines()) == 2
+
+
+def test_linked_configuration_fallback_and_unrelated_error(monkeypatch, calls):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    packed = dict(EP4)
+    dispatch.configure(packed, "glm53")
+    tensors = [DeviceTensor(), DeviceTensor()]
+    calls.pre_fail = {3: CONFIG_ERROR, 1: CONFIG_ERROR}
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    assert calls.prepares == [3, 1]
+    assert calls.launches == [0, 0]
+    calls.pre_fail[3] = "compiler emitted an unrelated diagnostic"
+    with pytest.raises(RuntimeError, match="unrelated diagnostic"):
+        dispatch.launch(packed, ("other shape",), 128, tensors, build)
+    assert calls.launches == [0, 0]
+
+
+def test_capture_defers_downgrade_until_eager(monkeypatch, calls, capsys):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    packed = dict(EP4)
+    dispatch.configure(packed, "intellect4")
+    tensors = [DeviceTensor(), DeviceTensor()]
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    calls.capture = True
+    calls.launch_fail = {3: L1_ERROR}
+    with pytest.raises(dispatch.RetryMckpTrace):
+        dispatch.launch(packed, SHAPE, 128, tensors, build)
+    assert calls.prepares == [3]
+    calls.capture = False
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    calls.capture = True
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    assert calls.prepares == [3, 1]
+    assert calls.launches == [3, 1, 1]
+    assert "contiguous worker L1" in capsys.readouterr().out
+
+
+def test_compressed_decode_retries_after_a_mode_change(monkeypatch):
+    from tt_strata.runners.compressed_decode import CompressedDecode
+
+    released = []
+    fake_ttnn = SimpleNamespace(is_trace_capture_active=lambda _: False,
+                               synchronize_device=lambda *a, **kw: None,
+                               release_trace=lambda dev, trace_id: released.append(trace_id))
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    host = SimpleNamespace(dev=object(), TRACE_NAME="test")
+    trace = CompressedDecode(host, window=128, width=32, rates={})
+    trace.inputs[()] = object()
+    trace.run = lambda tok, pos: tok + 1
+    trace.replay = lambda tok, pos: tok + 1
+
+    def record(caps):
+        trace.traces[caps] = len(released)
+        if not released:
+            raise dispatch.RetryMckpTrace("warm the smaller program")
+
+    trace._record = record
+    assert trace.step(1, 512, None) == 2
+    assert released == [0] and not trace.traces and not trace._trace_failed
+    assert trace.step(2, 513, None) == 3
+    assert trace.traces == {(): 1}
+    assert trace.step(3, 514, None) == 4
+    assert not trace._trace_failed
+
+
+def test_live_l1_edges_on_blackhole_simulator(monkeypatch):
+    target = os.environ.get("TT_METAL_SIMULATOR", "").rsplit("/", 1)[-1]
+    chips = {"libttsim_bh.so": 1, "libttsim_bh_x4.so": 4}.get(target)
+    if chips is None:
+        pytest.skip("requires Blackhole ttsim")
+    import ttnn
+
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, chips), l1_small_size=24576, trace_region_size=0)
+    mesh.enable_program_cache()
+    footprints = {3: 1_316_864, 1: 1_299_456, 0: 1_299_456}
+    seen = []
+    enqueue = ttnn.generic_op
+
+    def observed(tensors, program):
+        enqueue(tensors, program)
+        seen.append(program.cbs[0].total_size)
+
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    monkeypatch.setattr(ttnn, "generic_op", observed)
+    try:
+        view = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+        alignment = max(ttnn.device.get_l1_alignment(), ttnn.device.get_dram_alignment())
+        core = ttnn.CoreCoord(0, 0)
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
+        dram = [ttnn.allocate_tensor_on_device(ttnn.Shape((1, 1, 32, 32)), ttnn.bfloat16,
+                ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG) for _ in range(2)]
+
+        def build(mode):
+            args = ttnn.RuntimeArgs()
+            args[0][0] = []
+            return ttnn.ProgramDescriptor(kernels=[ttnn.KernelDescriptor(
+                kernel_source=f"// mode {mode}\nvoid kernel_main() {{}}", core_ranges=cores,
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, compile_time_args=[],
+                runtime_args=args, config=ttnn.ReaderConfigDescriptor(),
+            )], semaphores=[], cbs=[ttnn.CBDescriptor(total_size=footprints[mode], core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=64)])])
+
+        for mode, offset, expected in ((3, alignment, 3), (3, 0, 3), (3, -alignment, 1),
+                                        (1, alignment, 1), (1, 0, 1), (1, -alignment, None)):
+            gap = footprints[mode] + offset
+            used = view.total_bytes_per_bank - gap
+            noise = ttnn.allocate_tensor_on_device(ttnn.Shape((1, 1, view.num_banks, used // 2)),
+                                                   ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.L1_MEMORY_CONFIG)
+            try:
+                packed = {}
+                selector = dispatch.ModeSelector("glm53", "ep", 4)
+                dispatch.configure(packed, "glm53", selector=selector)
+                state = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+                assert min(int(b["address"]) for b in state.block_table if b["allocated"] == "yes") == gap
+                if expected is None:
+                    before = len(seen)
+                    with pytest.raises(RuntimeError, match="contiguous worker L1"):
+                        dispatch.launch(packed, ("Muse-sized gate/up",), 32, dram, build)
+                    assert len(seen) == before
+                else:
+                    dispatch.launch(packed, ("Muse-sized gate/up",), 32, dram, build)
+                    assert seen[-1] == footprints[expected]
+            finally:
+                ttnn.deallocate(noise)
+    finally:
+        ttnn.close_mesh_device(mesh)

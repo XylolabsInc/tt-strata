@@ -10,6 +10,10 @@
 - Keep prefill down writes contiguous on uneven EP worker splits.
 - Cache prefill programs by the input and output tensor accessors.
 - Keep a separate prefill program for each math fidelity.
+- Add opt-in fast S2_K and S3_K unpack for four-chip EP on GLM-5.3-Flash,
+  hydra-1-flash and INTELLECT-4. Select a fitting program per loaded shape and
+  retry a capture after warming a smaller program. The default remains off.
+- Reject incompatible expert codecs before uploading packed expert weights.
 
 ## v0.1.5
 

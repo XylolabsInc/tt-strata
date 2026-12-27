@@ -692,7 +692,7 @@ class BlackholeDeepseekV4Attention:
 class BlackholeDeepseekV4MoE:
     """On-NPU routing, EP or TP4_I routed experts, and a TP shared expert."""
 
-    def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, h128, *, expert_sharding: str = "ep"):
+    def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, h128, *, expert_sharding: str = "ep", mckp_selector=None):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
         from .bh_kda_mla import BlackholeSwiGLUClamped
@@ -748,6 +748,10 @@ class BlackholeDeepseekV4MoE:
                 dev, prefix, H=self.H, I=self.I, E=self.E, chips=chips,
                 act_mode="swiglu", alloc_inv_sxd=False,
             )
+            if chips == 4 and (self.H, self.I, self.E, self.k) == (4096, 2048, 256, 6):
+                from tt_strata.kernels import mckp_dispatch
+
+                mckp_dispatch.configure(self.P, "intellect4", selector=mckp_selector)
 
     def _route_npu(self, x_dev, real_n: int, tok_ids_dev):
         """100% on-NPU `sqrtsoftplus` + `tid2eid` / `noaux_tc` top-6 router -> `(ids_rm [1,1,real_n,32] u16, w_rm bf16)`."""
@@ -879,6 +883,9 @@ class Intellect4StrataHost:
         self.n_layers = min(int(self.cfg["num_hidden_layers"]), max_layers) if max_layers else int(self.cfg["num_hidden_layers"])
         self.expert_sharding = resolve_expert_sharding(expert_sharding)
         validate_expert_sharding(store, chips, self.expert_sharding, self.n_layers)
+        from tt_strata.kernels import mckp_dispatch
+
+        mckp_selector = mckp_dispatch.ModeSelector("intellect4", self.expert_sharding, chips)
 
         t0 = time.perf_counter()
         self.embed_w = ttnn.as_tensor(
@@ -937,7 +944,10 @@ class Intellect4StrataHost:
                     dev, chips, store, l, max_seq=max_seq, rope_dev=rope_dev, j64=j64,
                     attn_fmt=attn_fmt, trace_decode=use_trace,
                 ),
-                "moe": BlackholeDeepseekV4MoE(dev, chips, store, l, self.h128, expert_sharding=self.expert_sharding),
+                "moe": BlackholeDeepseekV4MoE(
+                    dev, chips, store, l, self.h128,
+                    expert_sharding=self.expert_sharding, mckp_selector=mckp_selector,
+                ),
             })
             if (l + 1) % 8 == 0 or l == self.n_layers - 1:
                 print(f"[intellect4_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)

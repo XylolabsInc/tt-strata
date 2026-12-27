@@ -790,7 +790,8 @@ def append_shared_bfp4_expert(packed: dict, w_gate, w_up, w_down) -> dict:
             dn, r0=r0, r1=r1, bank_cols=bank_cols, core_slices=core_slices, group_size=group_size,
         ))
 
-    meta = dict(m, E=E + 1, E_loc=E + 1, codecs=[*m["codecs"], CODEC_BFP4_R],
+    meta = dict(m, E=E + 1, E_loc=E + 1, mckp_decode_only=int(m.get("mckp_decode_only", 0)) + 1,
+                codecs=[*m["codecs"], CODEC_BFP4_R],
                 codecs_dn=[*m.get("codecs_dn", m["codecs"]), CODEC_BFP4_R])
     meta.pop("tensors", None)
     out = {"meta": meta}
@@ -1672,6 +1673,18 @@ def upload_packed_layer(
             f"is incompatible with requested dn_cpb={dn_cpb} ({dn_layout_width(dn_cpb, bank_cols)})"
         )
 
+    from tt_strata.format.mckp_metadata import validate_banked_codecs
+
+    decode_only = int(m.get("mckp_decode_only", 0))
+    gu_declared = m.get("codecs")
+    bfp4_only = validate_banked_codecs(
+        packed["gu_meta"], packed["dn_meta"], label=f"Strata {sharding} image",
+        experts=E, banks=banks, chips=chips, decode_only=decode_only, sharding=sharding,
+        gu_declared=gu_declared, dn_declared=m.get("codecs_dn", gu_declared),
+    )
+    if bfp4_only and act_mode != "swiglu":
+        raise ValueError(f"Strata {sharding} image: BFP4_R batched prefill requires SwiGLU")
+
     import ttnn
 
     from tt_strata.kernels import strata_moe as sm
@@ -1748,6 +1761,8 @@ def upload_packed_layer(
         "dn_meta": dn_meta_dev,
         "inv_sxd": inv_sxd_dev,
         "inv_sxd_unit": True,
+        "is_bfp4_only": bfp4_only,
+        "mckp_decode_only": decode_only,
         "act_mode": act_mode,
         "gu_pair_tail": False,
         "group_size": group_size,

@@ -22,11 +22,18 @@ inline void read_gu_tail_pairs(uint32_t bank, uint32_t vc, uint32_t codec, uint3
     }
 }
 #else
+template <bool FAST_UNPACK = false>
 ALWI void unpack_gu_tail_pair(uint32_t codec, uint32_t pair) {
     cb_wait_front(cb_code, 3);
-    if (codec == CODEC_S2K) unpack_s2k_to_wu();
-    else if (pair == 0u) unpack_s3k_to_wu<0>(1);
-    else unpack_s3k_to_wu<16>(1);
+    if constexpr (FAST_UNPACK) {
+        if (codec == CODEC_S2K) unpack_s2k_to_wu_fast();
+        else if (pair == 0u) unpack_s3k_to_wu_fast<0>(1);
+        else unpack_s3k_to_wu_fast<16>(1);
+    } else {
+        if (codec == CODEC_S2K) unpack_s2k_to_wu();
+        else if (pair == 0u) unpack_s3k_to_wu<0>(1);
+        else unpack_s3k_to_wu<16>(1);
+    }
     sm_ops::pop(cb_code, 3);
 }
 

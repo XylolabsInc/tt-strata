@@ -233,7 +233,7 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     assert calls == decode
     calls.clear()
     layer.prefill(x, 13)
-    assert calls == [("route_batch", 13 if ep else 32), ("prefill", 288 + int(ep and merged), 72 if ep else 288, 13, 8, 3 if ep else 8, False),
+    assert calls == [("route_batch", 13 if ep else 32), ("prefill", 288, 72 if ep else 288, 13, 8, 3 if ep else 8, False),
                      ("shared", 32), ("add", "routed", "shared"), ("reduce", 4)]
     calls.clear()
     monkeypatch.setenv("STRATA_BATCHED_PREFILL", "0")

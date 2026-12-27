@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import torch
 
+from tt_strata.kernels.mckp_dispatch import RetryMckpTrace
+
 from . import server_stop, server_warmup
 from .prompt_pieces import PROMPT_LENGTHS, TILE, groups_capacity, groups_mask, pages_from, window_mask, window_span
 from .trace_stats import out_of_dram, trace_stats
@@ -255,6 +257,7 @@ class CompressedDecode:
         self._trace_failed = False
         self._on_fixed_step = False
         self._trace_replays = 0
+        self._mckp_trace_retries = 0
         self.warming_head = False
 
     def warm_eager(self, steps):
@@ -298,7 +301,7 @@ class CompressedDecode:
         token = self.run(tok, pos)
         if not self._trace_failed:
             try:
-                self._record(self.key(pos))
+                self._record_or_retry(self.key(pos))
             except Exception as exc:
                 self._trace_failed = True
                 _log_fallback(self.host.TRACE_NAME, exc)
@@ -308,6 +311,21 @@ class CompressedDecode:
                     raise DecodeTraceError from exc
                 self.forget()
         return token
+
+    def _record_or_retry(self, caps):
+        try:
+            self._record(caps)
+        except RetryMckpTrace as exc:
+            import ttnn
+
+            if ttnn.is_trace_capture_active(self.host.dev):
+                raise DecodeTraceError("failed to close the MCKP recording") from exc
+            self.forget()
+            self._mckp_trace_retries += 1
+            # The eager step already produced the token. The next step runs
+            # eagerly to warm the pending mode before recording it.
+            return False
+        return True
 
     def _record(self, caps):
         """Record the step whose kernels a run has just built. Recording computes nothing."""
@@ -386,8 +404,8 @@ class CompressedDecode:
                 finally:
                     free_head(out)
                 if record:
-                    self._record(caps)
-                    self.forget()
+                    if self._record_or_retry(caps):
+                        self.forget()
                 else:
                     ttnn.synchronize_device(dev, cq_id=0)
             if record:
@@ -397,9 +415,12 @@ class CompressedDecode:
                 expected = first, eager(first, len(prompt) + 1)
                 reset()
                 before = self._trace_replays
+                retries = self._mckp_trace_retries
                 first = self.step(prefill(prompt), len(prompt), eager)
-                if (first, self.step(first, len(prompt) + 1, eager)) != expected or self._trace_replays != before + 1:
+                if (first, self.step(first, len(prompt) + 1, eager)) != expected:
                     raise RuntimeError("replay disagrees with eager decode at warm-up")
+                if self._trace_replays != before + 1 and self._mckp_trace_retries == retries:
+                    raise RuntimeError("decode did not replay its trace at warm-up")
                 self._trace_replays = 0
         except DecodeTraceError:
             raise

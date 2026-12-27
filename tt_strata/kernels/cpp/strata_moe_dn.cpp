@@ -812,6 +812,272 @@ inline void smdn_s3k_pass() {
     }
 }
 
+// Fast 8-tile in-place DST unpack (STRATA_FAST_MCKP_DEQUANT=1):
+// Reads DST[0] once into LReg[4], writes outputs K0+1..K0+7 to DST[1..7], and K0+0 to DST[0] last.
+// Keep unrolling disabled to limit the instruction footprint. The next code shift
+// separates the preceding MAD and store. The final store retains a NOP for that gap.
+template <int K0>
+inline void smdn_s2k_pass_fast8() {
+    TTI_SFPLOADI(5, 0, 0x4000);  // +2.0
+    TTI_SFPLOADI(6, 0, 0xC040);  // -3.0
+    constexpr int sh0 = 30 - 2 * (K0 + 0);
+    constexpr int sh1 = 30 - 2 * (K0 + 1);
+    constexpr int sh2 = 30 - 2 * (K0 + 2);
+    constexpr int sh3 = 30 - 2 * (K0 + 3);
+    constexpr int sh4 = 30 - 2 * (K0 + 4);
+    constexpr int sh5 = 30 - 2 * (K0 + 5);
+    constexpr int sh6 = 30 - 2 * (K0 + 6);
+    constexpr int sh7 = 30 - 2 * (K0 + 7);
+#pragma GCC unroll 0
+    for (int it = 0; it < 8; ++it) {
+        TTI_SFPLOAD(4, 4, ADDR_MOD_7, 0);
+        // k = 1 -> DST[1]
+        TTI_SFPSHFT(sh1, 4, 0, 5);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        // k = 2 -> DST[2] (store k=1)
+        TTI_SFPSHFT(sh2, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 1);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        // k = 3 -> DST[3] (store k=2)
+        TTI_SFPSHFT(sh3, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        // k = 4 -> DST[4] (store k=3)
+        TTI_SFPSHFT(sh4, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        // k = 5 -> DST[5] (store k=4)
+        TTI_SFPSHFT(sh5, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 4);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        // k = 6 -> DST[6] (store k=5)
+        TTI_SFPSHFT(sh6, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 5);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        // k = 7 -> DST[7] (store k=6)
+        TTI_SFPSHFT(sh7, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 6);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        // k = 0 -> DST[0] last (store k=7)
+        TTI_SFPSHFT(sh0, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 7);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPNOP;
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 0);
+        sfpi::dst_reg++;
+    }
+}
+
+// Fast 8-tile in-place DST unpack for S3_K (decode: DST[0]=lo -> LReg[4], DST[1]=hi -> LReg[3]).
+template <int K0, int H0>
+inline void smdn_s3k_pass_fast8() {
+    TTI_SFPLOADI(5, 0, 0x4000);  // +2.0
+    TTI_SFPLOADI(6, 0, 0xC0E0);  // -7.0
+    TTI_SFPLOADI(7, 0, 0x4100);  // +8.0
+    constexpr int slo0 = 30 - 2 * (K0 + 0), shi0 = 31 - (H0 + 0);
+    constexpr int slo1 = 30 - 2 * (K0 + 1), shi1 = 31 - (H0 + 1);
+    constexpr int slo2 = 30 - 2 * (K0 + 2), shi2 = 31 - (H0 + 2);
+    constexpr int slo3 = 30 - 2 * (K0 + 3), shi3 = 31 - (H0 + 3);
+    constexpr int slo4 = 30 - 2 * (K0 + 4), shi4 = 31 - (H0 + 4);
+    constexpr int slo5 = 30 - 2 * (K0 + 5), shi5 = 31 - (H0 + 5);
+    constexpr int slo6 = 30 - 2 * (K0 + 6), shi6 = 31 - (H0 + 6);
+    constexpr int slo7 = 30 - 2 * (K0 + 7), shi7 = 31 - (H0 + 7);
+#pragma GCC unroll 0
+    for (int it = 0; it < 8; ++it) {
+        TTI_SFPLOAD(4, 4, ADDR_MOD_7, 0);
+        TTI_SFPLOAD(3, 4, ADDR_MOD_7, 64);
+        // k = 2 -> DST[2]
+        TTI_SFPSHFT(slo2, 4, 0, 5);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi2, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        // k = 3 -> DST[3] (store k=2)
+        TTI_SFPSHFT(slo3, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi3, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        // k = 4 -> DST[4] (store k=3)
+        TTI_SFPSHFT(slo4, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi4, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        // k = 5 -> DST[5] (store k=4)
+        TTI_SFPSHFT(slo5, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 4);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi5, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        // k = 6 -> DST[6] (store k=5)
+        TTI_SFPSHFT(slo6, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 5);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi6, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        // k = 7 -> DST[7] (store k=6)
+        TTI_SFPSHFT(slo7, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 6);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi7, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        // k = 0 -> DST[0] (store k=7)
+        TTI_SFPSHFT(slo0, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 7);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi0, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        // k = 1 -> DST[1] last (store k=0)
+        TTI_SFPSHFT(slo1, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 0);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi1, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        TTI_SFPNOP;
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 1);
+        sfpi::dst_reg++;
+    }
+}
+
+// Fast 4-tile unpack for REM16==4 tail (unrolling is disabled to limit the code footprint).
+template <int K0>
+inline void smdn_s2k_pass_fast4() {
+    TTI_SFPLOADI(5, 0, 0x4000);  // +2.0
+    TTI_SFPLOADI(6, 0, 0xC040);  // -3.0
+    constexpr int sh0 = 30 - 2 * (K0 + 0);
+    constexpr int sh1 = 30 - 2 * (K0 + 1);
+    constexpr int sh2 = 30 - 2 * (K0 + 2);
+    constexpr int sh3 = 30 - 2 * (K0 + 3);
+#pragma GCC unroll 0
+    for (int it = 0; it < 8; ++it) {
+        TTI_SFPLOAD(4, 4, ADDR_MOD_7, 0);
+        TTI_SFPSHFT(sh1, 4, 0, 5);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(sh2, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 1);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(sh3, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(sh0, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPNOP;
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 0);
+        sfpi::dst_reg++;
+    }
+}
+
+template <int K0, int H0>
+inline void smdn_s3k_pass_fast4() {
+    TTI_SFPLOADI(5, 0, 0x4000);  // +2.0
+    TTI_SFPLOADI(6, 0, 0xC0E0);  // -7.0
+    TTI_SFPLOADI(7, 0, 0x4100);  // +8.0
+    constexpr int slo0 = 30 - 2 * (K0 + 0), shi0 = 31 - (H0 + 0);
+    constexpr int slo1 = 30 - 2 * (K0 + 1), shi1 = 31 - (H0 + 1);
+    constexpr int slo2 = 30 - 2 * (K0 + 2), shi2 = 31 - (H0 + 2);
+    constexpr int slo3 = 30 - 2 * (K0 + 3), shi3 = 31 - (H0 + 3);
+#pragma GCC unroll 0
+    for (int it = 0; it < 8; ++it) {
+        TTI_SFPLOAD(4, 4, ADDR_MOD_7, 0);
+        TTI_SFPLOAD(3, 4, ADDR_MOD_7, 64);
+        TTI_SFPSHFT(slo2, 4, 0, 5);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi2, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        TTI_SFPSHFT(slo3, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi3, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        TTI_SFPSHFT(slo0, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi0, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        TTI_SFPSHFT(slo1, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 0);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 0, 0);
+        TTI_SFPSHFT(shi1, 3, 2, 5);
+        TTI_SFPSHFT((-31) & 0xFFF, 2, 2, 1);
+        TTI_SFPCAST(2, 2, 0);
+        TTI_SFPMAD(2, 7, 0, 1, 0);
+        TTI_SFPNOP;
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 1);
+        sfpi::dst_reg++;
+    }
+}
+
 }  // namespace ckernel::sfpu
 #endif
 
@@ -824,6 +1090,40 @@ ALWI void run_s2k() { MATH((SMDN_UPARAMS_RC((ckernel::sfpu::smdn_s2k_pass<K0, CN
 
 template <int K0, int H0, int CNT>
 ALWI void run_s3k() { MATH((SMDN_UPARAMS_RC((ckernel::sfpu::smdn_s3k_pass<K0, H0, CNT>), 0))); }
+
+#ifdef TRISC_MATH
+template <int K0>
+static __attribute__((noinline)) void run_s2k_fast8_math() {
+    SMDN_UPARAMS_RC((ckernel::sfpu::smdn_s2k_pass_fast8<K0>), 0);
+}
+
+template <int K0, int H0>
+static __attribute__((noinline)) void run_s3k_fast8_math() {
+    SMDN_UPARAMS_RC((ckernel::sfpu::smdn_s3k_pass_fast8<K0, H0>), 0);
+}
+
+template <int K0>
+static __attribute__((noinline)) void run_s2k_fast4_math() {
+    SMDN_UPARAMS_RC((ckernel::sfpu::smdn_s2k_pass_fast4<K0>), 0);
+}
+
+template <int K0, int H0>
+static __attribute__((noinline)) void run_s3k_fast4_math() {
+    SMDN_UPARAMS_RC((ckernel::sfpu::smdn_s3k_pass_fast4<K0, H0>), 0);
+}
+#endif
+
+template <int K0>
+ALWI void run_s2k_fast8() { MATH((run_s2k_fast8_math<K0>())); }
+
+template <int K0, int H0>
+ALWI void run_s3k_fast8() { MATH((run_s3k_fast8_math<K0, H0>())); }
+
+template <int K0>
+ALWI void run_s2k_fast4() { MATH((run_s2k_fast4_math<K0>())); }
+
+template <int K0, int H0>
+ALWI void run_s3k_fast4() { MATH((run_s3k_fast4_math<K0, H0>())); }
 
 ALWI void unpack_s2k_16() {
     reconfig_data_format_srca(cb_code);
@@ -989,6 +1289,150 @@ ALWI void unpack_s3k_8() {
     cb_push_back(cb_wu, 10);
 }
 
+static __attribute__((noinline)) void unpack_s2k_16_body_fast() {
+    tile_regs_acquire();
+    copy_tile(cb_code, 0, 0);
+    run_s2k_fast8<0>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 8);
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 8u; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 8);
+
+    tile_regs_acquire();
+    copy_tile(cb_code, 0, 0);
+    run_s2k_fast8<8>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 8);
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 8u; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 8);
+}
+
+ALWI void unpack_s2k_16_fast() {
+    reconfig_data_format_srca(cb_code);
+    pack_reconfig_data_format(cb_wu);
+    sm_ops::copy_init(cb_code);
+    unpack_s2k_16_body_fast();
+}
+
+template <int K0>
+ALWI void unpack_s2k_4_fast() {
+    reconfig_data_format_srca(cb_code);
+    pack_reconfig_data_format(cb_wu);
+    sm_ops::copy_init(cb_code);
+    tile_regs_acquire();
+    copy_tile(cb_code, 0, 0);
+    run_s2k_fast4<K0>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 16);
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 4u; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 16);
+}
+
+template <int K0>
+ALWI void unpack_s2k_8_fast() {
+    reconfig_data_format_srca(cb_code);
+    pack_reconfig_data_format(cb_wu);
+    sm_ops::copy_init(cb_code);
+    tile_regs_acquire();
+    copy_tile(cb_code, 0, 0);
+    run_s2k_fast8<K0>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 16);
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 8u; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 16);
+}
+
+template <int H_BASE>
+static __attribute__((noinline)) void unpack_s3k_16_body_fast(uint32_t lo_idx) {
+    tile_regs_acquire();
+    copy_tile(cb_code, lo_idx, 0);
+    copy_tile(cb_code, 0, 1);
+    run_s3k_fast8<0, H_BASE + 0>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 8);
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 8u; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 8);
+
+    tile_regs_acquire();
+    copy_tile(cb_code, lo_idx, 0);
+    copy_tile(cb_code, 0, 1);
+    run_s3k_fast8<8, H_BASE + 8>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 8);
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 8u; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 8);
+}
+
+template <int H_BASE>
+ALWI void unpack_s3k_16_fast(uint32_t lo_idx) {
+    reconfig_data_format_srca(cb_code);
+    pack_reconfig_data_format(cb_wu);
+    sm_ops::copy_init(cb_code);
+    unpack_s3k_16_body_fast<H_BASE>(lo_idx);
+}
+
+template <int K0, int H0>
+ALWI void unpack_s3k_4_fast() {
+    reconfig_data_format_srca(cb_code);
+    pack_reconfig_data_format(cb_wu);
+    sm_ops::copy_init(cb_code);
+    tile_regs_acquire();
+    copy_tile(cb_code, 1, 0);
+    copy_tile(cb_code, 0, 1);
+    run_s3k_fast4<K0, H0>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 16);
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 4u; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 16);
+}
+
+template <int K0, int H0>
+ALWI void unpack_s3k_8_fast() {
+    reconfig_data_format_srca(cb_code);
+    pack_reconfig_data_format(cb_wu);
+    sm_ops::copy_init(cb_code);
+    tile_regs_acquire();
+    copy_tile(cb_code, 1, 0);
+    copy_tile(cb_code, 0, 1);
+    run_s3k_fast8<K0, H0>();
+    tile_regs_commit();
+    cb_reserve_back(cb_wu, 16);
+    tile_regs_wait();
+    for (uint32_t j = 0; j < 8u; ++j) pack_tile(j, cb_wu);
+    tile_regs_release();
+    cb_push_back(cb_wu, 16);
+}
+
+template <uint32_t IT, uint32_t K_TILES>
+ALWI void matmul_wu(uint32_t x_k0, uint32_t c, bool acc) {
+    cb_wait_front(cb_wu, 16);
+    tile_regs_acquire();
+    for (uint32_t k = 0; k < K_TILES; ++k) {
+        sm_ops::lofi_mm(cb_xs, cb_wu, x_k0 + k, k, 1, IT);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_l1_acc(acc ? 1 : 0);
+    pack_tile<true>(0, cb_d, c);
+    pack_reconfig_l1_acc(0);
+    tile_regs_release();
+    sm_ops::pop(cb_wu, 16);
+}
+
 ALWI void accum_ds(uint32_t ncols, bool ds_acc) {
     reconfig_data_format(cb_d, cb_s);
     pack_reconfig_data_format(cb_ds);
@@ -1017,6 +1461,15 @@ void kernel_main() {
     constexpr uint32_t K = get_compile_time_arg_val(0);
     constexpr uint32_t IT = get_compile_time_arg_val(1);
     constexpr uint32_t KW = get_compile_time_arg_val(2);
+#if defined(STRATA_MCKP_FAST)
+    constexpr uint32_t FAST_MODE = get_compile_time_arg_val(3);
+#else
+    constexpr uint32_t FAST_MODE = 0u;
+#endif
+    constexpr uint32_t UNPACK_BIT = 1u;
+    constexpr uint32_t COALESCE_BIT = 2u;
+    constexpr bool FAST_UNPACK = (FAST_MODE & UNPACK_BIT) != 0u;
+    constexpr bool COALESCE_32 = (FAST_MODE & COALESCE_BIT) != 0u;
     constexpr uint32_t NCH = IT / KW;
     constexpr uint32_t N_FULL16 = IT / 16u;
     constexpr uint32_t REM16 = IT % 16u;
@@ -1104,74 +1557,146 @@ void kernel_main() {
             cb_reserve_back(cb_d, ncols);
             for (uint32_t c = 0; c < ncols; ++c) {
                 const uint32_t gc = col_in_bank + c;
-                for (uint32_t q = 0; q < N_FULL16; ++q) {
-                    cb_wait_front(cb_code, 3);
-                    smdn_c::unpack_s2k_16();
-                    sm_ops::pop(cb_code, 3);
+                if constexpr (FAST_UNPACK) {
+                    if constexpr (COALESCE_32) {
+                        for (uint32_t q = 0; q < 2u * N_FULL32; q += 2u) {
+                            reconfig_data_format_srca(cb_code);
+                            pack_reconfig_data_format(cb_wu);
+                            sm_ops::copy_init(cb_code);
 
-                    reconfig_data_format(cb_wu, cb_xs);
-                    pack_reconfig_data_format(cb_d);
-                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
-                    cb_wait_front(cb_wu, 16);
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < 16; ++k) {
-                        sm_ops::lofi_mm(cb_xs, cb_wu, q * 16u + k, k, 1, IT);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(q > 0u ? 1 : 0);
-                    pack_tile<true>(0, cb_d, c);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                    sm_ops::pop(cb_wu, 16);
-                }
-                if constexpr (REM16 == 4u) {
-                    cb_wait_front(cb_code, 3);
-                    switch (gc & 3u) {
-                        case 0u: smdn_c::unpack_s2k_4<0>(); break;
-                        case 1u: smdn_c::unpack_s2k_4<4>(); break;
-                        case 2u: smdn_c::unpack_s2k_4<8>(); break;
-                        default: smdn_c::unpack_s2k_4<12>(); break;
-                    }
-                    sm_ops::pop(cb_code, 3);
-                    reconfig_data_format(cb_wu, cb_xs);
-                    pack_reconfig_data_format(cb_d);
-                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
-                    cb_wait_front(cb_wu, 16);
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < 4u; ++k) {
-                        sm_ops::lofi_mm(cb_xs, cb_wu, N_FULL16 * 16u + k, k, 1, IT);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(N_FULL16 != 0u ? 1 : 0);
-                    pack_tile<true>(0, cb_d, c);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                    sm_ops::pop(cb_wu, 16);
-                } else if constexpr (REM16 == 8u) {
-                    cb_wait_front(cb_code, 3);
-                    if ((gc & 1u) == 0u) {
-                        smdn_c::unpack_s2k_8<0>();
+                            cb_wait_front(cb_code, 3);
+                            smdn_c::unpack_s2k_16_body_fast();
+                            sm_ops::pop(cb_code, 3);
+
+                            cb_wait_front(cb_code, 3);
+                            smdn_c::unpack_s2k_16_body_fast();
+                            sm_ops::pop(cb_code, 3);
+
+                            reconfig_data_format(cb_wu, cb_xs);
+                            pack_reconfig_data_format(cb_d);
+                            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                            smdn_c::matmul_wu<IT, 16u>(q * 16u, c, q > 0u);
+                            smdn_c::matmul_wu<IT, 16u>((q + 1u) * 16u, c, true);
+                        }
+                        if constexpr (HAS_HALF16) {
+                            const uint32_t q = 2u * N_FULL32;
+                            cb_wait_front(cb_code, 3);
+                            smdn_c::unpack_s2k_16_fast();
+                            sm_ops::pop(cb_code, 3);
+
+                            reconfig_data_format(cb_wu, cb_xs);
+                            pack_reconfig_data_format(cb_d);
+                            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                            smdn_c::matmul_wu<IT, 16u>(q * 16u, c, q > 0u);
+                        }
                     } else {
-                        smdn_c::unpack_s2k_8<8>();
+                        for (uint32_t q = 0; q < N_FULL16; ++q) {
+                            cb_wait_front(cb_code, 3);
+                            smdn_c::unpack_s2k_16_fast();
+                            sm_ops::pop(cb_code, 3);
+
+                            reconfig_data_format(cb_wu, cb_xs);
+                            pack_reconfig_data_format(cb_d);
+                            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                            smdn_c::matmul_wu<IT, 16u>(q * 16u, c, q > 0u);
+                        }
                     }
-                    sm_ops::pop(cb_code, 3);
-                    reconfig_data_format(cb_wu, cb_xs);
-                    pack_reconfig_data_format(cb_d);
-                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
-                    cb_wait_front(cb_wu, 16);
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < 8u; ++k) {
-                        sm_ops::lofi_mm(cb_xs, cb_wu, N_FULL16 * 16u + k, k, 1, IT);
+                    if constexpr (REM16 == 4u) {
+                        cb_wait_front(cb_code, 3);
+                        switch (gc & 3u) {
+                            case 0u: smdn_c::unpack_s2k_4_fast<0>(); break;
+                            case 1u: smdn_c::unpack_s2k_4_fast<4>(); break;
+                            case 2u: smdn_c::unpack_s2k_4_fast<8>(); break;
+                            default: smdn_c::unpack_s2k_4_fast<12>(); break;
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        smdn_c::matmul_wu<IT, 4u>(N_FULL16 * 16u, c, N_FULL16 != 0u);
+                    } else if constexpr (REM16 == 8u) {
+                        cb_wait_front(cb_code, 3);
+                        if ((gc & 1u) == 0u) {
+                            smdn_c::unpack_s2k_8_fast<0>();
+                        } else {
+                            smdn_c::unpack_s2k_8_fast<8>();
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        smdn_c::matmul_wu<IT, 8u>(N_FULL16 * 16u, c, N_FULL16 != 0u);
                     }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(N_FULL16 != 0u ? 1 : 0);
-                    pack_tile<true>(0, cb_d, c);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                    sm_ops::pop(cb_wu, 16);
+                } else {
+                    for (uint32_t q = 0; q < N_FULL16; ++q) {
+                        cb_wait_front(cb_code, 3);
+                        smdn_c::unpack_s2k_16();
+                        sm_ops::pop(cb_code, 3);
+
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, q * 16u + k, k, 1, IT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(q > 0u ? 1 : 0);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                    }
+                    if constexpr (REM16 == 4u) {
+                        cb_wait_front(cb_code, 3);
+                        switch (gc & 3u) {
+                            case 0u: smdn_c::unpack_s2k_4<0>(); break;
+                            case 1u: smdn_c::unpack_s2k_4<4>(); break;
+                            case 2u: smdn_c::unpack_s2k_4<8>(); break;
+                            default: smdn_c::unpack_s2k_4<12>(); break;
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, N_FULL16 * 16u + k, k, 1, IT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(N_FULL16 != 0u ? 1 : 0);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                    } else if constexpr (REM16 == 8u) {
+                        cb_wait_front(cb_code, 3);
+                        if ((gc & 1u) == 0u) {
+                            smdn_c::unpack_s2k_8<0>();
+                        } else {
+                            smdn_c::unpack_s2k_8<8>();
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 8u; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, N_FULL16 * 16u + k, k, 1, IT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(N_FULL16 != 0u ? 1 : 0);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                    }
                 }
             }
             cb_push_back(cb_d, ncols);
@@ -1185,122 +1710,201 @@ void kernel_main() {
             for (uint32_t c = 0; c < ncols; ++c) {
                 const uint32_t gc = col_in_bank + c;
                 bool first_q = true;
-                for (uint32_t h = 0; h < N_FULL32; ++h) {
-                    cb_wait_front(cb_code, 3);
-                    smdn_c::unpack_s3k_16<0>(1);
-                    reconfig_data_format(cb_wu, cb_xs);
-                    pack_reconfig_data_format(cb_d);
-                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
-                    cb_wait_front(cb_wu, 16);
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < 16; ++k) {
-                        sm_ops::lofi_mm(cb_xs, cb_wu, (2u * h) * 16u + k, k, 1, IT);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(first_q ? 0 : 1);
-                    pack_tile<true>(0, cb_d, c);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                    sm_ops::pop(cb_wu, 16);
-                    first_q = false;
+                if constexpr (FAST_UNPACK) {
+                    for (uint32_t h = 0; h < N_FULL32; ++h) {
+                        cb_wait_front(cb_code, 3);
+                        if constexpr (COALESCE_32) {
+                            reconfig_data_format_srca(cb_code);
+                            pack_reconfig_data_format(cb_wu);
+                            sm_ops::copy_init(cb_code);
+                            smdn_c::unpack_s3k_16_body_fast<0>(1);
+                            smdn_c::unpack_s3k_16_body_fast<16>(2);
+                            sm_ops::pop(cb_code, 3);
 
-                    smdn_c::unpack_s3k_16<16>(2);
-                    reconfig_data_format(cb_wu, cb_xs);
-                    pack_reconfig_data_format(cb_d);
-                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
-                    cb_wait_front(cb_wu, 16);
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < 16; ++k) {
-                        sm_ops::lofi_mm(cb_xs, cb_wu, (2u * h + 1u) * 16u + k, k, 1, IT);
+                            reconfig_data_format(cb_wu, cb_xs);
+                            pack_reconfig_data_format(cb_d);
+                            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                            smdn_c::matmul_wu<IT, 16u>((2u * h) * 16u, c, !first_q);
+                            first_q = false;
+                            smdn_c::matmul_wu<IT, 16u>((2u * h + 1u) * 16u, c, true);
+                        } else {
+                            smdn_c::unpack_s3k_16_fast<0>(1);
+                            reconfig_data_format(cb_wu, cb_xs);
+                            pack_reconfig_data_format(cb_d);
+                            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                            smdn_c::matmul_wu<IT, 16u>((2u * h) * 16u, c, !first_q);
+                            first_q = false;
+
+                            smdn_c::unpack_s3k_16_fast<16>(2);
+                            sm_ops::pop(cb_code, 3);
+                            reconfig_data_format(cb_wu, cb_xs);
+                            pack_reconfig_data_format(cb_d);
+                            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                            smdn_c::matmul_wu<IT, 16u>((2u * h + 1u) * 16u, c, true);
+                        }
                     }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(1);
-                    pack_tile<true>(0, cb_d, c);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                    sm_ops::pop(cb_wu, 16);
-                    sm_ops::pop(cb_code, 3);
-                }
-                if constexpr (HAS_HALF16) {
-                    const uint32_t q_odd = 2u * N_FULL32;
-                    cb_wait_front(cb_code, 3);
-                    if ((gc & 1u) == 0u) {
+                    if constexpr (HAS_HALF16) {
+                        const uint32_t q_odd = 2u * N_FULL32;
+                        cb_wait_front(cb_code, 3);
+                        if ((gc & 1u) == 0u) {
+                            smdn_c::unpack_s3k_16_fast<0>(1);
+                        } else {
+                            smdn_c::unpack_s3k_16_fast<16>(1);
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        smdn_c::matmul_wu<IT, 16u>(q_odd * 16u, c, !first_q);
+                    }
+                    if constexpr (REM16 == 4u) {
+                        cb_wait_front(cb_code, 3);
+                        switch (gc & 7u) {
+                            case 0u: smdn_c::unpack_s3k_4_fast<0, 0>(); break;
+                            case 1u: smdn_c::unpack_s3k_4_fast<4, 4>(); break;
+                            case 2u: smdn_c::unpack_s3k_4_fast<8, 8>(); break;
+                            case 3u: smdn_c::unpack_s3k_4_fast<12, 12>(); break;
+                            case 4u: smdn_c::unpack_s3k_4_fast<0, 16>(); break;
+                            case 5u: smdn_c::unpack_s3k_4_fast<4, 20>(); break;
+                            case 6u: smdn_c::unpack_s3k_4_fast<8, 24>(); break;
+                            default: smdn_c::unpack_s3k_4_fast<12, 28>(); break;
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        smdn_c::matmul_wu<IT, 4u>(N_FULL16 * 16u, c, N_FULL16 != 0u);
+                    } else if constexpr (REM16 == 8u) {
+                        cb_wait_front(cb_code, 3);
+                        switch (gc & 3u) {
+                            case 0u: smdn_c::unpack_s3k_8_fast<0, 0>(); break;
+                            case 1u: smdn_c::unpack_s3k_8_fast<8, 8>(); break;
+                            case 2u: smdn_c::unpack_s3k_8_fast<0, 16>(); break;
+                            default: smdn_c::unpack_s3k_8_fast<8, 24>(); break;
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        smdn_c::matmul_wu<IT, 8u>(N_FULL16 * 16u, c, N_FULL16 != 0u);
+                    }
+                } else {
+                    for (uint32_t h = 0; h < N_FULL32; ++h) {
+                        cb_wait_front(cb_code, 3);
                         smdn_c::unpack_s3k_16<0>(1);
-                    } else {
-                        smdn_c::unpack_s3k_16<16>(1);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, (2u * h) * 16u + k, k, 1, IT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(first_q ? 0 : 1);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                        first_q = false;
+
+                        smdn_c::unpack_s3k_16<16>(2);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, (2u * h + 1u) * 16u + k, k, 1, IT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(1);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                        sm_ops::pop(cb_code, 3);
                     }
-                    sm_ops::pop(cb_code, 3);
-                    reconfig_data_format(cb_wu, cb_xs);
-                    pack_reconfig_data_format(cb_d);
-                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
-                    cb_wait_front(cb_wu, 16);
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < 16; ++k) {
-                        sm_ops::lofi_mm(cb_xs, cb_wu, q_odd * 16u + k, k, 1, IT);
+                    if constexpr (HAS_HALF16) {
+                        const uint32_t q_odd = 2u * N_FULL32;
+                        cb_wait_front(cb_code, 3);
+                        if ((gc & 1u) == 0u) {
+                            smdn_c::unpack_s3k_16<0>(1);
+                        } else {
+                            smdn_c::unpack_s3k_16<16>(1);
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, q_odd * 16u + k, k, 1, IT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(first_q ? 0 : 1);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
                     }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(first_q ? 0 : 1);
-                    pack_tile<true>(0, cb_d, c);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                    sm_ops::pop(cb_wu, 16);
-                    first_q = false;
-                }
-                if constexpr (REM16 == 4u) {
-                    cb_wait_front(cb_code, 3);
-                    switch (gc & 7u) {
-                        case 0u: smdn_c::unpack_s3k_4<0, 0>(); break;
-                        case 1u: smdn_c::unpack_s3k_4<4, 4>(); break;
-                        case 2u: smdn_c::unpack_s3k_4<8, 8>(); break;
-                        case 3u: smdn_c::unpack_s3k_4<12, 12>(); break;
-                        case 4u: smdn_c::unpack_s3k_4<0, 16>(); break;
-                        case 5u: smdn_c::unpack_s3k_4<4, 20>(); break;
-                        case 6u: smdn_c::unpack_s3k_4<8, 24>(); break;
-                        default: smdn_c::unpack_s3k_4<12, 28>(); break;
+                    if constexpr (REM16 == 4u) {
+                        cb_wait_front(cb_code, 3);
+                        switch (gc & 7u) {
+                            case 0u: smdn_c::unpack_s3k_4<0, 0>(); break;
+                            case 1u: smdn_c::unpack_s3k_4<4, 4>(); break;
+                            case 2u: smdn_c::unpack_s3k_4<8, 8>(); break;
+                            case 3u: smdn_c::unpack_s3k_4<12, 12>(); break;
+                            case 4u: smdn_c::unpack_s3k_4<0, 16>(); break;
+                            case 5u: smdn_c::unpack_s3k_4<4, 20>(); break;
+                            case 6u: smdn_c::unpack_s3k_4<8, 24>(); break;
+                            default: smdn_c::unpack_s3k_4<12, 28>(); break;
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, N_FULL16 * 16u + k, k, 1, IT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(N_FULL16 != 0u ? 1 : 0);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
+                    } else if constexpr (REM16 == 8u) {
+                        cb_wait_front(cb_code, 3);
+                        switch (gc & 3u) {
+                            case 0u: smdn_c::unpack_s3k_8<0, 0>(); break;
+                            case 1u: smdn_c::unpack_s3k_8<8, 8>(); break;
+                            case 2u: smdn_c::unpack_s3k_8<0, 16>(); break;
+                            default: smdn_c::unpack_s3k_8<8, 24>(); break;
+                        }
+                        sm_ops::pop(cb_code, 3);
+                        reconfig_data_format(cb_wu, cb_xs);
+                        pack_reconfig_data_format(cb_d);
+                        sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                        cb_wait_front(cb_wu, 16);
+                        tile_regs_acquire();
+                        for (uint32_t k = 0; k < 8u; ++k) {
+                            sm_ops::lofi_mm(cb_xs, cb_wu, N_FULL16 * 16u + k, k, 1, IT);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_reconfig_l1_acc(N_FULL16 != 0u ? 1 : 0);
+                        pack_tile<true>(0, cb_d, c);
+                        pack_reconfig_l1_acc(0);
+                        tile_regs_release();
+                        sm_ops::pop(cb_wu, 16);
                     }
-                    sm_ops::pop(cb_code, 3);
-                    reconfig_data_format(cb_wu, cb_xs);
-                    pack_reconfig_data_format(cb_d);
-                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
-                    cb_wait_front(cb_wu, 16);
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < 4u; ++k) {
-                        sm_ops::lofi_mm(cb_xs, cb_wu, N_FULL16 * 16u + k, k, 1, IT);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(first_q ? 0 : 1);
-                    pack_tile<true>(0, cb_d, c);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                    sm_ops::pop(cb_wu, 16);
-                } else if constexpr (REM16 == 8u) {
-                    cb_wait_front(cb_code, 3);
-                    switch (gc & 3u) {
-                        case 0u: smdn_c::unpack_s3k_8<0, 0>(); break;
-                        case 1u: smdn_c::unpack_s3k_8<8, 8>(); break;
-                        case 2u: smdn_c::unpack_s3k_8<0, 16>(); break;
-                        default: smdn_c::unpack_s3k_8<8, 24>(); break;
-                    }
-                    sm_ops::pop(cb_code, 3);
-                    reconfig_data_format(cb_wu, cb_xs);
-                    pack_reconfig_data_format(cb_d);
-                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
-                    cb_wait_front(cb_wu, 16);
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < 8u; ++k) {
-                        sm_ops::lofi_mm(cb_xs, cb_wu, N_FULL16 * 16u + k, k, 1, IT);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(first_q ? 0 : 1);
-                    pack_tile<true>(0, cb_d, c);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                    sm_ops::pop(cb_wu, 16);
                 }
             }
             cb_push_back(cb_d, ncols);

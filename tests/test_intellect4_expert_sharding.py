@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from tt_strata import kernels
+from tt_strata.format.tensix_format import CODEC_S2K
 from tt_strata.kernels.strata_moe_tp4i import mckp_bucket_capacity
 from tt_strata.packers import pack_intellect4
 from tt_strata.runners import bh_kda_mla, bh_tp4_ops, intellect4_runner as runner
@@ -47,7 +48,7 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
     monkeypatch.setenv("STRATA_FAST_ROUTER", "1")
     calls = []
     sm = SimpleNamespace(
-        pack_layer_from_mixed_store=Mock(return_value="ep"),
+        pack_layer_from_mixed_store=Mock(return_value={"sharding": "ep", "chips": 4}),
         moe_layer_ep=lambda *a, **kw: calls.append(("decode", kw["gu_exp_cpb"], kw["reduce"])) or "routed",
         reduce_sum_mesh=lambda a, n: calls.append(("reduce", a, n)) or "reduced",
     )
@@ -78,6 +79,7 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
     layer = runner.BlackholeDeepseekV4MoE("device", 4, store, 3, None, expert_sharding=layout)
     ep = layout == "ep"
     if ep:
+        assert layer.P["fast_mckp_runner"] == "intellect4"
         sm.pack_layer_from_mixed_store.assert_called_once_with(
             "device", "layer_03", H=4096, I=2048, E=256, chips=4, act_mode="swiglu", alloc_inv_sxd=False,
         )
@@ -142,7 +144,8 @@ def test_ep_uses_codes_when_image_is_stale_or_short(monkeypatch, tmp_path, capsy
     prefix = tmp_path / "layer.mckp"
     raw = Path(f"{prefix}.bin")
     raw.touch()
-    Path(f"{prefix}.json").write_text(json.dumps(dict(H=4096, I=2048, E=256, codes_sha256="current", records=[])))
+    records = [dict(e=e, codec=CODEC_S2K) for e in range(256)]
+    Path(f"{prefix}.json").write_text(json.dumps(dict(H=4096, I=2048, E=256, codes_sha256="current", records=records)))
     Path(f"{prefix}.bh_ep4.bin").write_bytes(bytes(19 if truncated else 20))
     Path(f"{prefix}.bh_ep4.json").write_text(json.dumps(dict(
         H=4096, I=2048, E=256, banks=8, chips=4, mckp_sha256="current" if truncated else "previous",
