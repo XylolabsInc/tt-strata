@@ -975,9 +975,10 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
             except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
             with self.server.trace_request(lock, _DecodeTraceError, release=host.release_trace) as ready:
-                if not ready:
-                    return self._send(503, {"error": "decoder unavailable"})
-                gids, stats = host.generate(pids, max_new_tokens=max_toks, eos_ids=eos)
+                if ready:
+                    gids, stats = host.generate(pids, max_new_tokens=max_toks, eos_ids=eos)
+            if not ready:
+                return self._send(503, {"error": "decoder unavailable"})
             text = tok.decode(gids, skip_special_tokens=True)
             finish = "stop" if gids and gids[-1] in eos else "length"
             self._send(

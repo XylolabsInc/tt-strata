@@ -1196,9 +1196,10 @@ def run_server(host: Intellect4StrataHost, chat: Intellect4Format, eos: set[int]
             except REQUEST_ERRORS as exc:
                 return self._json(400, {"error": str(exc)})
             with self.server.trace_request(lock, DecodeTraceError, release=host._decode_trace.forget) as ready:
-                if not ready:
-                    return self._json(503, {"error": "decoder unavailable"})
-                gids, st = host.generate(ids, max_new_tokens=max_tok, eos_ids=eos)
+                if ready:
+                    gids, st = host.generate(ids, max_new_tokens=max_tok, eos_ids=eos)
+            if not ready:
+                return self._json(503, {"error": "decoder unavailable"})
             message, finish = chat.parse(gids, stop_ids=eos, tools=tools)
             now = int(time.time())
             return self._json(200, {

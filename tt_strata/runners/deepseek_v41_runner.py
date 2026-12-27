@@ -1704,9 +1704,10 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
             except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
             with self.server.trace_request(lock, DecodeTraceError, release=host_runner._decode_trace.forget) as ready:
-                if not ready:
-                    return self._send(503, {"error": "decoder unavailable"})
-                out_ids, stats = host_runner.generate(pids, max_new=max_new, stop_ids=stop_ids)
+                if ready:
+                    out_ids, stats = host_runner.generate(pids, max_new=max_new, stop_ids=stop_ids)
+            if not ready:
+                return self._send(503, {"error": "decoder unavailable"})
             text = tok.decode(out_ids, skip_special_tokens=True)
             finish = "stop" if out_ids and out_ids[-1] in stop_ids else "length"
             return self._send(200, {

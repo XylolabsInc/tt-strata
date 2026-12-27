@@ -112,6 +112,15 @@ def test_server_caps_generation_to_remaining_positions(chat_http):
     host.generate.assert_not_called()
 
 
+@pytest.mark.parametrize("chat_http", ["intellect4", "deepseek", "glimmer"], indirect=True)
+def test_trace_server_sends_503_after_releasing_device_lock(chat_http):
+    send, host, server = chat_http
+    server._trace_error = RuntimeError("trace failed")
+    code, locked, data = send({"messages": [{"role": "user", "content": "Hi"}]})
+    assert (code, locked, data) == (503, False, {"error": "decoder unavailable"})
+    host.generate.assert_not_called()
+
+
 @pytest.mark.parametrize("options", [
     {"reasoning_effort": "low", "chat_template_kwargs": []},
     {"reasoning_effort": "low", "chat_template_kwargs": {"depth": []}},
