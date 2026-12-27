@@ -36,8 +36,8 @@ from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
-    REQUEST_ERRORS, TEXT_PARTS, completion_budget, order_tool_results, read_request, request_effort, request_max_tokens,
-    request_messages, template_options, tool_arguments, validate_tools,
+    REQUEST_ERRORS, TEXT_PARTS, completion_budget, developer_as_system, order_tool_results, read_request,
+    request_effort, request_max_tokens, request_messages, template_options, tool_arguments, validate_tools,
 )
 from .decode_options import enable_measured
 from .nemochonk_memory import (
@@ -282,6 +282,7 @@ class TekkenV15Tokenizer:
         if effort is not None and effort not in settings.get("values", ()):
             raise ValueError(f"Unsupported NemoChonk reasoning_effort {effort!r}")
         functions = validate_tools(tools)
+        messages = developer_as_system(messages)
         self._validate_roles(messages)
         messages = order_tool_results(messages, group_assistants=True)
         ids = [self.bos_id]

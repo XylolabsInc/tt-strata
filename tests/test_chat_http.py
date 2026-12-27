@@ -181,6 +181,25 @@ def test_published_native_formats_reject_ids_outside_the_turn(published_chat_tok
     host.generate.assert_not_called()
 
 
+@pytest.mark.chat_reference
+@pytest.mark.parametrize("leading_system", [False, True])
+def test_native_developer_instructions_match_maker_roles(published_chat_tokenizer, monkeypatch, leading_system):
+    model, tokenizer = published_chat_tokenizer
+    send, host, _ = _chat_http(model, monkeypatch, tokenizer)
+    prefix = [{"role": "system", "content": "Use metric units."}] if leading_system else []
+    instructions = {"role": "system", "content": "Be brief in Korean."}
+    user = {"role": "user", "content": "What is the weather?"}
+    assert send({"messages": [*prefix, instructions, user]})[0] == 200
+    expected = host.generate.call_args.args[0]
+    assert instructions["content"] in tokenizer.decode(expected)
+    messages = [*prefix, {**instructions, "role": "developer"}, user]
+    if model == "glimmer":
+        expected = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, add_generation_prompt=True)
+    code, _, body = send({"messages": messages})
+    assert code == 200, body
+    assert host.generate.call_args.args[0] == expected
+
+
 @pytest.mark.parametrize(("payload", "field"), [
     (b"{bad", "property name"),
     (b"[]", "request object"),

@@ -165,12 +165,20 @@ def normalize_tool_history(messages: list[dict]) -> list[dict]:
     return normalized
 
 
+def developer_as_system(messages: list[dict]) -> list[dict]:
+    return [
+        {**message, "role": "system"} if message.get("role") == "developer" else message
+        for message in messages
+    ]
+
+
 def template_ids(
     tokenizer, messages: list[dict], *, tools: list[dict] | None = None, omit_mixed_result_ids: bool = False, **options,
 ) -> list[int]:
     if tools:
         options["tools"] = tools
-    messages = order_tool_results(messages, omit_mixed_result_ids=omit_mixed_result_ids)
+    # The DeepSeek and Ling templates have no developer instructions role.
+    messages = order_tool_results(developer_as_system(messages), omit_mixed_result_ids=omit_mixed_result_ids)
     return tokenizer.apply_chat_template(
         normalize_tool_history(messages), tokenize=True, return_dict=False, add_generation_prompt=True, **options,
     )
