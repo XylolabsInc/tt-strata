@@ -1,0 +1,82 @@
+{
+  "openai-python": {
+    "version": "3.76.1",
+    "request": {
+      "model": "model",
+      "stream": null,
+      "messages": [
+        {
+          "role": "developer",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        }
+      ],
+      "max_completion_tokens": null,
+      "max_tokens": null,
+      "n": null,
+      "stop": null,
+      "temperature": null,
+      "top_p": null,
+      "chat_template_kwargs": null,
+      "enable_thinking": null,
+      "prompt": null,
+      "tool_choice": null,
+      "tools": null
+    }
+  },
+  "langchain-openai": {
+    "version": "1.8.11",
+    "request": {
+      "model": "model",
+      "stream": false,
+      "messages": [
+        {
+          "content": "Check Seoul.",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "type": "function",
+              "id": "call_seoul",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Seoul\"}"
+              }
+            }
+          ]
+        },
+        {
+          "content": "Seoul: 22 C",
+          "role": "tool",
+          "tool_call_id": "call_seoul"
+        }
+      ],
+      "max_completion_tokens": null,
+      "top_p": null
+    }
+  },
+  "open-webui": {
+    "version": "v0.14.3",
+    "request": {
+      "model": "model",
+      "stream": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        }
+      ],
+      "max_tokens": 40
+    }
+  }
+}

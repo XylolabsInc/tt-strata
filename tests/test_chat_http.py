@@ -10,6 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 
+CLIENT_REQUESTS = json.loads((Path(__file__).with_name("fixtures") / "chat_client_requests.json").read_text())
+
 
 @pytest.fixture(params=["intellect4", "deepseek", "ling", "glimmer", "nemochonk"])
 def chat_http(request, monkeypatch):
@@ -229,6 +231,24 @@ def test_native_list_content_accepts_text_aliases(published_chat_tokenizer, monk
     code, _, body = send({"messages": aliases, "tools": WEATHER_TOOLS})
     assert code == 200, body
     assert host.generate.call_args.args[0] == expected
+
+
+@pytest.mark.chat_reference
+@pytest.mark.parametrize("client", CLIENT_REQUESTS)
+def test_native_formats_accept_client_payloads(published_chat_tokenizer, monkeypatch, client):
+    model, tokenizer = published_chat_tokenizer
+    send, host, _ = _chat_http(model, monkeypatch, tokenizer)
+    request = CLIENT_REQUESTS[client]["request"]
+    code, _, body = send(request)
+    assert code == 200, body
+    generation = host.generate.call_args
+    omitted = {key: value for key, value in request.items() if value is not None}
+    omitted["messages"] = [
+        {key: value for key, value in message.items() if value is not None}
+        for message in request["messages"]
+    ]
+    assert send(omitted)[0] == 200
+    assert host.generate.call_args == generation
 
 
 @pytest.mark.parametrize(("payload", "field"), [
