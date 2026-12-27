@@ -71,7 +71,7 @@ def test_parallel_atem_calls_are_scoped_and_keep_argument_types():
     reply, finish = parser.parse(output, STOPS, validate_tools(TOOLS, namespaces=True))
     assert finish == "tool_calls"
     assert reply["content"] == ""
-    assert reply["reasoning_content"] == 'Plan <atem:invoke name="schedule"></atem:invoke>.Checking now.'
+    assert reply["reasoning_content"] == 'Plan <atem:invoke name="schedule"></atem:invoke>.\n\nChecking now.'
     assert _calls(reply) == [
         ("schedule", {"notes": " 17 ", "count": 2}),
         ("forecast.weather", {"cities": ["서울", "Rome"], "options": {"celsius": True}}),
@@ -169,6 +169,9 @@ def test_glimmer_server_sends_the_tool_catalog_and_returns_calls(monkeypatch):
     assert body["usage"]["completion_tokens"] == len(tok.encode(PARALLEL))
     choice = body["choices"][0]
     assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["reasoning_content"].split("\n\n") == [
+        'Plan <atem:invoke name="schedule"></atem:invoke>.', "Checking now.",
+    ]
     assert [name for name, _ in _calls(choice["message"])] == ["schedule", "forecast.weather"]
     assert tok.apply_chat_template.call_args.kwargs["tools"] == TOOLS
     rendered_messages = tok.apply_chat_template.call_args.args[0]

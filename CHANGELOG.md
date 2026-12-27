@@ -9,7 +9,8 @@
   could previously run to the length limit after the model ended its turn.
   The generic thinking switch leaves the selected INTELLECT-4 depth in place.
 - Muse-Glimmer-1.5-30B stops at its end-of-turn mark. The chat API also returns
-  tool calls and separates commentary and reasoning from the answer.
+  tool calls and separates commentary and reasoning from the answer. A blank
+  line separates self-channel text and commentary in `reasoning_content`.
 - Mistral 5 Nano and Flash Preview (NemoChonk) use the Tekken v15 text chat
   format and separate thinking from the answer. Reasoning settings were
   previously in the wrong place. V15 chat supports function calls, tool results

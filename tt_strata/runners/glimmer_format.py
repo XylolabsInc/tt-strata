@@ -114,7 +114,10 @@ class GlimmerReply:
             raw = self._decode(reply)
             if end < len(ids) or not _PARTIAL_HEADER.fullmatch(raw):
                 content.append(raw)
-        message = {"role": "assistant", "content": "".join(content), "reasoning_content": "".join(reasoning) or None}
+        message = {
+            "role": "assistant", "content": "".join(content),
+            "reasoning_content": "\n\n".join(part for part in reasoning if part) or None,
+        }
         if calls:
             message["tool_calls"] = calls
         finish = "length" if end == len(ids) else "tool_calls" if calls else "stop"
