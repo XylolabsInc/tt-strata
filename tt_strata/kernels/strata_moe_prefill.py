@@ -486,8 +486,9 @@ def _gate_up_mckp_batch(
     work = sm._place_cores(dev, banks, cpb)
     read_accessors = _accessor_args(x_rot_rm, P["gu_meta"], hdr, desc)
     write_accessors = _accessor_args(h_bkt, hdr, desc)
+    fidelity = sm._moe_fidelity()
     key = ("strata_bmgu_mckp", id(dev), H, I, banks, gu_ps, exp_cpb, max_buckets, lim_bits, act_code, gt,
-           read_accessors, write_accessors)
+           read_accessors, write_accessors, str(fidelity))
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -534,7 +535,7 @@ def _gate_up_mckp_batch(
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=cores, compile_time_args=ct_c, runtime_args=cp,
                     config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=sm._moe_fidelity(), math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
+                        math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
                     ),
                 ),
             ],
@@ -585,8 +586,9 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
     out_pages = ((max(2 * max_nc, 4) + stride - 1) // stride) * stride
     read_accessors = _accessor_args(h_rot_bkt, P["dn_meta"], hdr, desc)
     write_accessors = _accessor_args(y_bkt, hdr)
+    fidelity = sm._moe_fidelity()
     key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt, max_nc, out_pages,
-           read_accessors, write_accessors)
+           read_accessors, write_accessors, str(fidelity))
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -630,7 +632,7 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=cores, compile_time_args=ct_c, runtime_args=cp,
                     config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=sm._moe_fidelity(), math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
+                        math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
                     ),
                 ),
             ],

@@ -9,6 +9,7 @@
 - Initialize the down accumulator for experts with only a tail.
 - Keep prefill down writes contiguous on uneven EP worker splits.
 - Cache prefill programs by the input and output tensor accessors.
+- Keep a separate prefill program for each math fidelity.
 
 ## v0.1.5
 

@@ -111,3 +111,14 @@ def test_prefill_cache_distinguishes_tensor_accessors(device, monkeypatch):
         l1 = call(down=down, l1=True)
         assert list(dram.kernels[0].compile_time_args) != list(l1.kernels[0].compile_time_args)
         assert list(dram.kernels[0].compile_time_args) == list(call(down=down).kernels[0].compile_time_args)
+
+
+def test_prefill_cache_tracks_changed_fidelity(device, monkeypatch):
+    call = describe_batch(device, monkeypatch)
+    for down in (False, True):
+        monkeypatch.setenv("STRATA_FIDELITY", "hifi3")
+        a = call(down=down)
+        monkeypatch.setenv("STRATA_FIDELITY", "hifi2")
+        b = call(down=down)
+        assert a.kernels[2].config.math_fidelity == ttnn.MathFidelity.HiFi3
+        assert b.kernels[2].config.math_fidelity == ttnn.MathFidelity.HiFi2
