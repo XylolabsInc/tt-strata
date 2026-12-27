@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 import json
 import math
 import os
@@ -97,6 +98,7 @@ class TekkenV15Tokenizer:
         self.inst_end = self.special_str_to_id.get("[/INST]", 4)
         self.sys_start = self.special_str_to_id.get("[SYSTEM_PROMPT]", 17)
         self.sys_end = self.special_str_to_id.get("[/SYSTEM_PROMPT]", 18)
+        self.reasoning_settings = data.get("model_settings_builder", {}).get("reasoning_effort", {})
 
         # The standard `re` module cannot read this pattern (\p{L} classes), and any other split gives wrong tokens.
         try:
@@ -131,14 +133,48 @@ class TekkenV15Tokenizer:
         return ids
 
     def encode_chat(self, user_prompt: str, system_prompt: str | None = None) -> list[int]:
-        ids = [self.bos_id]
+        messages = []
         if system_prompt:
-            ids.append(self.sys_start)
-            ids.extend(self.encode(system_prompt, add_bos=False))
-            ids.append(self.sys_end)
-        ids.append(self.inst_start)
-        ids.extend(self.encode(user_prompt, add_bos=False))
-        ids.append(self.inst_end)
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_prompt})
+        return self.encode_messages(messages)
+
+    def encode_messages(self, messages: list[dict], *, reasoning_effort: str | None = None) -> list[int]:
+        settings = self.reasoning_settings
+        effort = settings.get("default") if reasoning_effort is None else reasoning_effort
+        if effort is not None and effort not in settings.get("values", ()):
+            raise ValueError(f"Unsupported NemoChonk reasoning_effort {effort!r}")
+        if not any(m.get("role") == "user" for m in messages):
+            raise ValueError("NemoChonk chat needs a user message")
+
+        ids = [self.bos_id]
+        first_user = True
+        for role, group in groupby(messages, key=lambda message: message.get("role")):
+            parts = []
+            for message in group:
+                value = message.get("content")
+                if message.get("tool_calls"):
+                    raise ValueError("NemoChonk chat in this runner supports text messages")
+                if isinstance(value, list) and all(part.get("type") == "text" for part in value):
+                    value = "".join(part["text"] for part in value)
+                if not isinstance(value, str):
+                    raise ValueError("NemoChonk chat in this runner supports text messages")
+                if value:
+                    parts.append(value)
+            text = self.encode("\n\n".join(parts))
+            if role == "system":
+                ids.extend([self.sys_start, *text, self.sys_end])
+            elif role == "user":
+                if first_user and effort is not None:
+                    ids.append(self.special_str_to_id["[MODEL_SETTINGS]"])
+                    ids.extend(self.encode(json.dumps({"reasoning_effort": effort})))
+                    ids.append(self.special_str_to_id["[/MODEL_SETTINGS]"])
+                ids.extend([self.inst_start, *text, self.inst_end])
+                first_user = False
+            elif role == "assistant":
+                ids.extend([*text, self.eos_id])
+            else:
+                raise ValueError(f"Unsupported NemoChonk chat role {role!r}")
         return ids
 
     def decode(self, ids: list[int], *, skip_special: bool = False) -> str:
@@ -1089,15 +1125,13 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
             max_toks = int(body.get("max_tokens", 128))
             is_chat = self.path == "/v1/chat/completions"
             if is_chat:
-                msgs = body.get("messages", [])
-                sys_p = None
-                user_parts = []
-                for m in msgs:
-                    if m.get("role") == "system":
-                        sys_p = m.get("content", "")
-                    elif m.get("role") == "user":
-                        user_parts.append(str(m.get("content", "")))
-                pids = tok.encode_chat("\n".join(user_parts), system_prompt=sys_p)
+                try:
+                    if body.get("tools"):
+                        raise ValueError("NemoChonk chat in this runner supports text messages")
+                    pids = tok.encode_messages(body.get("messages", []), reasoning_effort=body.get("reasoning_effort"))
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    self._send(400, {"error": str(exc)})
+                    return
             elif self.path == "/v1/completions":
                 pids = tok.encode(str(body.get("prompt", "")), add_bos=True)
             else:

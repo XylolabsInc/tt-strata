@@ -261,10 +261,11 @@ def test_server_returns_400_for_oversize_prompt(monkeypatch, dsa_host, endpoint)
     requests = []
 
     def server(_addr, handler):
+        body = b'{"messages":[{"role":"user","content":"hello"}],"prompt":"hello"}'
         request = handler.__new__(handler)
         request.path = endpoint
-        request.headers = {"Content-Length": "2"}
-        request.rfile = BytesIO(b"{}")
+        request.headers = {"Content-Length": str(len(body))}
+        request.rfile = BytesIO(body)
         request._send = Mock()
         requests.append(request)
         return SimpleNamespace(serve_forever=request.do_POST)
@@ -272,7 +273,7 @@ def test_server_returns_400_for_oversize_prompt(monkeypatch, dsa_host, endpoint)
     monkeypatch.setattr(nemochonk_runner, "ThreadingHTTPServer", server)
     dsa_host.reset_states = Mock()
     tokenizer = Mock()
-    tokenizer.encode.return_value = tokenizer.encode_chat.return_value = [1] * 2049
+    tokenizer.encode.return_value = tokenizer.encode_messages.return_value = [1] * 2049
     nemochonk_runner.run_server(dsa_host, tokenizer, "test", "127.0.0.1", 0)
     code, body = requests[0]._send.call_args.args
     assert code == 400
