@@ -149,6 +149,40 @@ def test_host_reads_the_layout_from_the_environment(monkeypatch):
     assert glm._resolve_expert_sharding("ep") == "ep"
 
 
+@pytest.mark.parametrize("sharding", ("ep", "tp4_i"))
+@pytest.mark.parametrize("repo,switch,expected", [
+    (mckp.REPO, None, True), (mckp.REPO, "", True), (mckp.REPO, "0", False),
+    ("perplexity-ai/hydra-1-flash", None, False), ("perplexity-ai/hydra-1-flash", "1", True),
+    (None, None, False),
+])
+def test_host_latches_the_store_default(monkeypatch, tmp_path, sharding, repo, switch, expected):
+    (tmp_path / "config.json").write_text(json.dumps(dict(cfg(), vocab_size=32, rms_norm_eps=1e-6)))
+    if repo is not None:
+        (tmp_path / "pack_state.json").write_text(json.dumps({"repo": repo}))
+    if switch is None:
+        monkeypatch.delenv("STRATA_FAST_MCKP_DEQUANT", raising=False)
+    else:
+        monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", switch)
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(synchronize_device=Mock()))
+    monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=Mock()))
+    monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(fwht128_matrix=Mock()), raising=False)
+    monkeypatch.setattr(glm, "_make_causal_mask_tile", Mock())
+    monkeypatch.setattr(glm, "dram_usage_summary", Mock())
+    monkeypatch.setattr(glm, "validate_expert_sharding", Mock())
+    layers = []
+
+    def build_layer(host, _):
+        layers.append(host._mckp_selector)
+        monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0" if expected else "1")
+
+    monkeypatch.setattr(glm, "Glm53DecoderLayer", build_layer)
+    host = glm.Glm53StageHost(glm.Glm53Store(tmp_path), "device", [0, 1], chips=4,
+                              has_embed=False, has_head=False, expert_sharding=sharding)
+
+    assert layers == [host._mckp_selector] * 2
+    assert host._mckp_selector.sharding == sharding and host._mckp_selector.enabled == expected
+
+
 @pytest.mark.parametrize("sharding, fused, fast_router", [
     ("ep", "0", "1"), ("ep", "1", "1"), ("tp4_i", "0", "0"),
     ("tp4_i", "0", "1"), ("tp4_i", "1", "0"), ("tp4_i", "1", "1"),

@@ -10,9 +10,9 @@
 - Keep prefill down writes contiguous on uneven EP worker splits.
 - Cache prefill programs by the input and output tensor accessors.
 - Keep a separate prefill program for each math fidelity.
-- Add opt-in fast S2_K and S3_K unpack for four-chip EP on GLM-5.3-Flash,
+- Add fast S2_K and S3_K unpack for four-chip EP on GLM-5.3-Flash,
   hydra-1-flash and INTELLECT-4. Select a fitting program per loaded shape and
-  retry a capture after warming a smaller program. The default remains off.
+  retry a capture after warming a smaller program.
 - Reject invalid codec words before uploading packed expert weights.
 - Read codec counts in DeepSeek and Ling expert sidecars. Warn when a manifest
   disagrees with the packed bank codecs.
@@ -30,6 +30,7 @@
 - Retry both compressed-decode expert programs through their final fallback and
   clear warm-up replay counts. Synchronize GLM trace teardown and free aborted
   decode intermediates before recapture.
+- Enable fast unpack by default for four-chip GLM-5.3-Flash in EP and TP4_I.
 
 ## v0.1.5
 

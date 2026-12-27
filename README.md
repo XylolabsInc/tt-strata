@@ -76,7 +76,9 @@ DeepSeek can record again as the compressed cache grows during a long answer. Us
 
 ### Fast expert unpack
 
-Set `STRATA_FAST_MCKP_DEQUANT=1` before loading GLM-5.3-Flash, hydra-1-flash, or INTELLECT-4 in EP4 or TP4_I. NemoChonk-Flash supports it in TP4_I. TP4_I uses fast unpack in the single-row kernels. Its batched prefill and BFP4-only packs use stock unpack. The switch accepts `0` and `1` and defaults to `0`.
+On four chips, GLM-5.3-Flash defaults to fast unpack in EP4 and TP4_I when the store records `zai-org/GLM-5.3-Flash` in `pack_state.json`. The expert layout is selected separately with `--expert-sharding` or `STRATA_MOE_SHARDING`. Set `STRATA_FAST_MCKP_DEQUANT=0` before loading to use stock unpack. An empty value uses the model's default.
+
+Set `STRATA_FAST_MCKP_DEQUANT=1` to opt in for hydra-1-flash and INTELLECT-4 in EP4 or TP4_I, or for NemoChonk-Flash in TP4_I. TP4_I uses fast unpack in its single-row kernels. Batched TP4_I prefill and layers with neither S2_K nor S3_K use stock unpack.
 
 The runner checks live worker L1 and the separate linked configuration on the first launch of each shape. It tries 32 pages for reductions of at least 32 tiles, then 16 pages, then stock when either budget is too small. The launch log records the choice and any reason for a fallback. Later calls reuse the choice. If allocations tighten during trace capture, the runner drops the incomplete recording and warms the smaller program before recapturing. Existing traces keep the recorded choice. Reload the model to change the switch.
 

@@ -55,6 +55,7 @@ from .ling32_runner import PowerSampler, dram_usage_summary
 
 PREFIX = "model.language_model."
 MD_DIR = _paths.mesh_graph_descriptor_dir()
+GLM53_REPO = "zai-org/GLM-5.3-Flash"
 
 
 def _tp4i_shape(cfg: dict) -> dict:
@@ -73,6 +74,7 @@ class Glm53Store:
         self.root = Path(store_dir)
         raw = json.loads((self.root / "config.json").read_text())
         self.cfg = raw.get("text_config", raw)
+        self.source_repo = _store_source_repo(self.root)
         self._handles: dict[str, object] = {}
 
     def _open(self, path: Path):
@@ -445,7 +447,11 @@ class Glm53StageHost:
         self.device = dev
         self.chips = chips
         self.expert_sharding = _resolve_expert_sharding(expert_sharding)
-        self._mckp_selector = mckp_dispatch.ModeSelector("glm53", self.expert_sharding, chips)
+        self._mckp_selector = mckp_dispatch.ModeSelector(
+            "glm53", self.expert_sharding, chips,
+            # Hydra shares the runner and shape. Use the source recorded by the packer.
+            default=getattr(store, "source_repo", None) == GLM53_REPO,
+        )
         if self.expert_sharding != "ep":
             validate_expert_sharding(store, chips, self.expert_sharding, layer_ids)
         self.cfg = c = store.cfg
@@ -836,18 +842,17 @@ def build_stage_specs(
     return [{"visible": str(i), "mgd": mgd, "cache": _paths.default_cache_dir(f"glm53_chip{i}", cache_dir), "cpus": cpus[i], "layers": splits[i], "has_embed": (i == 0), "has_head": (i == 3)} for i in range(4)]
 
 
+def _store_source_repo(store: Path) -> str | None:
+    try:
+        state = json.loads((store / "pack_state.json").read_text())
+    except (OSError, ValueError):
+        return None
+    repo = state.get("repo") if isinstance(state, dict) else None
+    return str(repo) if repo else None
+
+
 def _resolve_model_name(store: Path, override: str = "") -> str:
-    if override:
-        return override
-    sp = store / "pack_state.json"
-    if sp.is_file():
-        try:
-            repo = json.loads(sp.read_text()).get("repo")
-            if repo:
-                return str(repo)
-        except Exception:
-            pass
-    return "zai-org/GLM-5.3-Flash"
+    return override or _store_source_repo(store) or GLM53_REPO
 
 
 def main():
