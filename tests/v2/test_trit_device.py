@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
+from types import SimpleNamespace
 
 from tt_strata.kernels.v2 import trit
 
@@ -573,10 +574,165 @@ def compare(args):
         improvements[name] = arm[0] / arm[1]
         print(f"{name} word-equal  GU+DN {arm[0]:.1f} -> {arm[1]:.1f} {unit}  ({improvements[name]:.3f}x)")
     if args.gate:
-        for name in (("d2",) if args.gate == "decode" else ("d2", "p32-v32", "p512-v33")):
+        gate_cases = {"decode": ("d2",), "row-b": ("d2", "p32-v32"), "full": ("d2", "p32-v32", "p512-v33")}
+        for name in gate_cases[args.gate]:
             minimum = 1/1.02 if first["layer"] == 4 else (1.25 if name == "d2" else 2.0)
             if improvements[name] < minimum:
                 raise SystemExit(f"{name} missed {minimum:.3f}x gate")
+
+
+def replay_memory(device):
+    import ttnn
+
+    result = {}
+    for field in ("L1", "DRAM", "TRACE"):
+        view = ttnn.get_memory_view(device, getattr(ttnn.BufferType, field))
+        result[field] = (view.total_bytes_allocated_per_bank, view.largest_contiguous_bytes_free_per_bank)
+    return result
+
+
+def capture_replay(args):
+    if Path(os.environ.get("TT_METAL_SIMULATOR", "")).name != "libttsim_bh_x4.so":
+        raise RuntimeError("the changing-route test requires the four-rank Blackhole simulator")
+    import ttnn
+
+    from tt_strata.kernels import strata_moe as moe
+    from tt_strata.runners import compressed_decode as cd
+
+    os.environ["STRATA_TRIT_SFPU"] = str(args.mode)
+    k, slots, _ = MODELS[args.model]
+    layer = 8 if args.model == "ling" else 3
+    prefix = args.store / "experts" / f"layer_{layer:02d}.mckp"
+    image = trit.read_image(prefix)
+    owner, _, local, remote, mixed = route_plan(image.arrays, image.sidecar, k, 0)
+    H, intermediate, chips = image.sidecar["H"], image.sidecar["I"], 4
+    region = (24 if args.model == "ling" else 96) << 20
+    dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=region)
+    dev.enable_program_cache()
+    args.out.mkdir(parents=True, exist_ok=False)
+    base_read = cd.read_head
+    engine = None
+    try:
+        P = trit.upload_image(dev, image)
+        layout = require_layout(P, args.model, layer, args.mode)
+        os.environ["STRATA_TRIT_SFPU"] = str(1 - args.mode)
+        h128 = moe.fwht128_matrix(dev)
+        gen = torch.Generator().manual_seed(47)
+        positions = [510, 511, 512, 513, 1023, 1024, 1025, 1026, 512, 513]
+        cases = [local[:n] + remote[:k-n] for n in (0, 1, 2, 4, k)] + [mixed, mixed[::-1]]
+        samples, words, programs = [], {}, []
+        recorded_routes = {}
+
+        def work(inp):
+            xrot = moe.fwht128(inp.x, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
+            hidden = trit.gate_up(xrot, P, inp.ids, inp.route_weights, k, exp_cpb=slots, swiglu_limit=0.11)
+            ttnn.deallocate(xrot)
+            hrot = moe.fwht128(hidden, h128, memory_config=ttnn.L1_MEMORY_CONFIG)
+            out = trit.down(hrot, P, inp.ids, k)
+            ttnn.deallocate(hrot)
+            return hidden, out
+
+        def write(inp, index, pos):
+            info = cases[index % len(cases)]
+            ids = torch.full((1, 1, 1, 32), 65535, dtype=torch.int32)
+            ids[0, 0, 0, :k] = torch.tensor(info, dtype=torch.int32)
+            w = torch.arange(1, 33, dtype=torch.float32).reshape(1, 1, 1, 32).div_(32).bfloat16()
+            x = torch.randn(1, 1, 1, H, generator=gen).bfloat16()
+            for name, host, dtype, layout in (
+                ("ids", ids, ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT),
+                ("route_weights", w, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+                ("x", x, ttnn.bfloat16, ttnn.TILE_LAYOUT),
+            ):
+                device_tensor = getattr(inp, name, None)
+                if device_tensor is None:
+                    value = upload(dev, host, chips, dtype=dtype, tiled=layout == ttnn.TILE_LAYOUT, l1=True)
+                    setattr(inp, name, value)
+                else:
+                    host_tensor = ttnn.from_torch(host, dtype=dtype, layout=layout,
+                                                  mesh_mapper=ttnn.ReplicateTensorToMesh(dev))
+                    ttnn.copy_host_to_device_tensor(host_tensor, device_tensor, cq_id=0)
+
+        def download(_host, hidden, out):
+            h_words = tensor_words(hidden, chips, expert_slots=((k, intermediate), places))
+            y_words = tensor_words(out, chips)
+            for rank, (ids, g, y) in enumerate(zip(places, h_words, y_words)):
+                if not ids:
+                    assert not np.any(y & 0x7fff)
+                words[f"step-{step}-rank-{rank}-gu"] = g
+                words[f"step-{step}-rank-{rank}-dn"] = y
+            return 1
+
+        host = SimpleNamespace(dev=dev, TRACE_NAME=f"{args.model} MoE replay fixture",
+                               chips=chips, use_trace=True, _write_decode_token=write, _decode_body=work,
+                               _release_decode=lambda: None)
+        rates = {1: 2048, 2: 1024} if args.model == "ds" else {}
+        engine = cd.CompressedDecode(host, window=128, width=512, rates=rates)
+        cd.read_head = download
+        for pos in positions:
+            key = engine.key(pos)
+            if key not in engine.inputs:
+                engine.inputs[key] = cd.DecodeInputs(dev, chips, 128, 512, key, 0)
+        with observe_programs(dev, programs, False):
+            for step, pos in enumerate(positions):
+                if step == 8:
+                    engine.begin_prompt()
+                    recorded_routes.clear()
+                route = cases[step % len(cases)]
+                places = [np.flatnonzero(owner[route] == rank).tolist() for rank in range(chips)]
+                past = engine._trace_replays
+                assert engine.step(step, pos, None) == 1
+                caps = engine.key(pos)
+                replay = engine._trace_replays > past
+                changed = replay and route != recorded_routes[caps]
+                if not replay:
+                    recorded_routes[caps] = route
+                row = dict(pos=pos, route=route, local=list(map(len, places)), caps=caps,
+                           replay=replay, changed_experts=changed, memory=replay_memory(dev))
+                print(json.dumps(row), flush=True)
+                samples.append(row)
+        assert not engine._trace_failed and engine._trace_replays >= 4
+        assert sum(s["changed_experts"] for s in samples) >= 4
+        require_program_mode(programs, parts=layout["parts"])
+        np.savez(args.out / "words.npz", **words)
+        record = dict(model=args.model, mode=args.mode, layout=layout, samples=samples, programs=programs)
+        (args.out / "trace.json").write_text(json.dumps(record, indent=2) + "\n")
+    finally:
+        cd.read_head = base_read
+        if engine is not None:
+            for inp in engine.inputs.values():
+                for name in ("ids", "route_weights", "x"):
+                    if hasattr(inp, name):
+                        inp.buffers[name] = getattr(inp, name)
+            engine.release()
+        ttnn.close_mesh_device(dev)
+
+
+def compare_replay(args):
+    old, new = args.old, args.new
+    a, b = [json.loads((p / "trace.json").read_text()) for p in (old, new)]
+    assert a["model"] == b["model"] and (a["mode"], b["mode"]) == (0, 1)
+    for record in (a, b):
+        layout = record["layout"]
+        layer = 8 if record["model"] == "ling" else 3
+        pack = {"trit_parts": layout["parts"], "trit_native": layout["native"], "trit_fallback": layout["stock"]}
+        require_layout(pack, record["model"], layer, record["mode"])
+        require_program_mode(record["programs"], parts=layout["parts"])
+        assert sum(s["changed_experts"] for s in record["samples"]) >= 4
+
+    def steps(receipt):
+        return [{key: value for key, value in s.items() if key != "memory"}
+                for s in receipt["samples"]]
+
+    assert steps(a) == steps(b)
+    with np.load(old / "words.npz") as ref, np.load(new / "words.npz") as actual:
+        assert ref.files and set(ref.files) == set(actual.files)
+        expected = {f"step-{s}-rank-{rank}-{part}" for s in range(len(a["samples"]))
+                    for rank in range(4) for part in ("gu", "dn")}
+        assert set(ref.files) == expected
+        for key in ref.files:
+            if not np.array_equal(ref[key], actual[key]):
+                raise RuntimeError(f"{key}: BF16 words differ")
+        print(f"{len(ref.files)} outputs, {sum(ref[k].size for k in ref.files):,} BF16 words identical")
 
 
 def main():
@@ -605,8 +761,18 @@ def main():
     p = sub.add_parser("compare")
     p.add_argument("--old", nargs="+", required=True, type=Path)
     p.add_argument("--new", nargs="+", required=True, type=Path)
-    p.add_argument("--gate", choices=("decode", "full"))
+    p.add_argument("--gate", choices=("decode", "row-b", "full"))
     p.set_defaults(callback=compare)
+    p = sub.add_parser("replay")
+    p.add_argument("model", choices=MODELS)
+    p.add_argument("store", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--mode", type=int, choices=(0, 1), required=True)
+    p.set_defaults(callback=capture_replay)
+    p = sub.add_parser("compare-replay")
+    p.add_argument("old", type=Path)
+    p.add_argument("new", type=Path)
+    p.set_defaults(callback=compare_replay)
     args = parser.parse_args()
     args.callback(args)
 
