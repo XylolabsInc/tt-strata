@@ -1,0 +1,615 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""Run the five-trit equality and timing gate with released expert weights."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import struct
+from collections import defaultdict
+from contextlib import contextmanager
+from pathlib import Path
+from statistics import median
+from time import perf_counter_ns
+
+from tt_strata.kernels.v2 import trit
+
+import numpy as np
+import torch
+
+MODELS = {"ling": (8, 8, 4), "ds": (6, 10, 3)}
+SAMPLES = {"ling": (8, 5, 4), "ds": (3,)}
+
+
+
+CLOCK_SOURCE = r"""
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    volatile tt_reg_ptr uint32_t* lo_reg =
+        reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    volatile tt_reg_ptr uint32_t* hi_reg =
+        reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_H);
+    uint32_t hi, lo, hi_after;
+    do {
+        hi = *hi_reg;
+        lo = *lo_reg;
+        hi_after = *hi_reg;
+    } while (hi != hi_after);
+
+    cb_reserve_back(0, 1);
+    auto start = get_write_ptr(0);
+    auto ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(start);
+    ptr[0] = lo;
+    ptr[1] = hi;
+    for (uint32_t i = 2; i < 16; ++i) ptr[i] = 0;
+
+    asm volatile("fence" ::: "memory");
+    constexpr auto args = TensorAccessorArgs<0>();
+    const auto out = TensorAccessor(args, get_common_arg_val<uint32_t>(0), 64);
+    noc_async_write_page(get_common_arg_val<uint32_t>(1), out, start);
+    noc_async_write_barrier();
+}
+"""
+
+
+
+class DeviceClock:
+    """One-chip device clocks around a trace, with six marker-only controls."""
+
+    def __init__(self, dev):
+        import ttnn
+        self.dev = dev
+        core = ttnn.CoreCoord(0, 0)
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
+        self.input = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.output = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([14, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.program = ttnn.ProgramDescriptor(
+            kernels=[ttnn.KernelDescriptor(
+                kernel_source=CLOCK_SOURCE,
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=cores,
+                compile_time_args=ttnn.TensorAccessorArgs(self.output).get_compile_time_args(),
+                common_runtime_args=[self.output.buffer_address(), 0],
+                config=ttnn.ReaderConfigDescriptor(),
+            )],
+            cbs=[ttnn.CBDescriptor(total_size=64, core_ranges=cores, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=64),
+            ])],
+            semaphores=[],
+        )
+        for slot in range(12):
+            self.mark(slot)
+        ticks = self.read()
+        self.control = median(ticks[i+1] - ticks[i] for i in range(0, 12, 2))
+
+    def mark(self, slot):
+        import ttnn
+        self.program.kernels[0].common_runtime_args = [self.output.buffer_address(), slot]
+        ttnn.generic_op([self.input, self.output], self.program)
+
+    def read(self):
+        import ttnn
+        return [(hi << 32) | lo for lo, hi, *_ in ttnn.to_torch(self.output).tolist()]
+
+    def close(self):
+        import ttnn
+        ttnn.deallocate(self.input)
+        ttnn.deallocate(self.output)
+
+
+def upload(dev, data, chips, *, tiled=False, l1=False, dtype=None):
+    import ttnn
+    kwargs = {"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if chips > 1 else {}
+    return ttnn.from_torch(data, device=dev, dtype=dtype or ttnn.bfloat16, **kwargs,
+                           layout=ttnn.TILE_LAYOUT if tiled else ttnn.ROW_MAJOR_LAYOUT,
+                           memory_config=ttnn.L1_MEMORY_CONFIG if l1 else ttnn.DRAM_MEMORY_CONFIG)
+
+
+def shards(t, chips):
+    import ttnn
+    return [ttnn.to_torch(shard) for shard in (ttnn.get_device_tensors(t) if chips > 1 else (t,))]
+
+
+def tensor_words(t, chips, *, rows=None, expert_slots=None):
+    values = []
+    for index, shard in enumerate(shards(t, chips)):
+        if rows is not None:
+            shard = shard.reshape(-1, shard.shape[-1])[:rows[index]]
+        if expert_slots is not None:
+            shape, slots = expert_slots
+            shard = shard.reshape(shape)[slots[index]]
+        values.append(shard.contiguous().view(torch.uint16).numpy().copy())
+    return values
+
+
+def route_plan(arrays, ep, k, rank):
+    codec = [arr.reshape(4, ep["E"], 8, 64).view("<u4")[:, :, 0, 0] for arr in arrays[1::2]]
+    owner = np.argmax(codec[0] != 255, axis=0)
+    pairs = [tuple(int(a[r, e]) for a in codec) for e, r in enumerate(owner)]
+    local = [int(e) for e in np.flatnonzero(owner == rank)]
+    remote = [int(e) for e in np.flatnonzero(owner != rank)]
+    trits = [e for e in local if pairs[e] == (4, 4)]
+    wings = [e for e in local if pairs[e] != (4, 4)]
+    choices = (trits + wings) if trits else local
+    mixed = []
+    covered_gu, covered_dn = set(), set()
+    for _ in range(k):
+        e = max((e for e in local if e not in mixed),
+                key=lambda e: int(pairs[e][0] not in covered_gu) + int(pairs[e][1] not in covered_dn))
+        mixed.append(e)
+        covered_gu.add(pairs[e][0])
+        covered_dn.add(pairs[e][1])
+    return owner, pairs, choices, remote, mixed
+
+
+LING_STOCK_LAYERS = frozenset((4, 71))
+LING_GU_ONLY_LAYERS = frozenset((5, 6, 7, 68, 69, 70))
+EXPERT_PROGRAM_PARTS = {
+    "STRATA_GU_READER": "gu",
+    "STRATA_BMGU_READER": "gu",
+    "STRATA_DN_READER": "dn",
+    "STRATA_BMDN_READER": "dn",
+}
+
+
+def require_layout(pack, model, layer, mode):
+    stock_layer = model == "ling" and layer in LING_STOCK_LAYERS
+    expected = ()
+    if mode and not stock_layer:
+        expected = ("gu",) if model == "ling" and layer in LING_GU_ONLY_LAYERS else ("gu", "dn")
+    actual = tuple(pack.get("trit_parts", ()))
+    reason = pack.get("trit_fallback")
+    if actual != expected or reason != ("no five-trit experts" if mode and stock_layer else None):
+        raise RuntimeError(f"{model} layer {layer}: expected {expected}, got {actual}, stock reason {reason!r}")
+    if expected and not pack.get("trit_native"):
+        raise RuntimeError(f"{model} layer {layer}: qualification requires the checked native converter")
+    return {"parts": list(actual), "stock": reason, "native": bool(pack.get("trit_native"))}
+
+
+def program_shapes(records):
+    return {(row["role"], row["trits"], row["cb_bytes"], tuple(map(tuple, row["compile_args"]))) for row in records}
+
+
+def require_program_mode(records, *, parts):
+    if not records:
+        raise RuntimeError("no expert programs were recorded")
+    for record in records:
+        role = record["role"]
+        expected = EXPERT_PROGRAM_PARTS[role] in parts
+        if record["trits"] != expected:
+            raise RuntimeError(f"{role}: incompatible program layout (expected five-trit={expected})")
+
+
+def case_plan(k, picks, remote, mixed, stage, abbreviated=False):
+    if stage != "prefill":
+        for n in ((2, k) if abbreviated else (0, 1, 2, 4, k)):
+            ids = picks[:n] + remote[:k-n]
+            yield f"d{n}", [ids], 0.11
+        yield "d-mixed", [mixed[::2] + mixed[1::2]], 10.0
+        if not abbreviated:
+            yield "d-mixed-reverse", [mixed[::-1]], 0.11
+    if stage != "decode":
+        for T, visits in ((1, 1), (32, 31), (32, 32), (128, 33), (512, 33)):
+            assignments = [picks[:2] + remote[:k-2] if row < visits else picks[1:3] + remote[:k-2] for row in range(T)]
+            yield f"p{T}-v{visits}", assignments, 0.11
+        yield "p8-v7", [picks[:1] + remote[:k-1] if row < 7 else picks[1:2] + remote[:k-1]
+                         for row in range(8)], 0.11
+        yield "p8-mixed", [mixed[row % k:] + mixed[:row % k] for row in range(8)], 10.0
+        yield "p33-v33", [picks[:2] + remote[:k-2]] * 33, 0.11
+        yield "p63-v31", [picks[:2] + remote[:k-2] if row < 31 else picks[1:3] + remote[:k-2]
+                          for row in range(63)], 0.11
+        # Hit the last real row as well as the first 32. Keep this case sparse
+        # on the selected rank so a long partial prompt is practical in ttsim.
+        yield "p500-v33", [
+            picks[:1] + remote[:k-1] if row < 32 or row == 499 else remote[:k] for row in range(500)
+        ], 0.11
+        yield "p33-empty", [remote[:k]] * 33, 0.11
+        if not abbreviated:
+            yield "p32-mixed", [mixed[i % k:] + mixed[:i % k] for i in range(32)], 10.0
+
+
+def host_buckets(routes, weight, owner, ranks):
+    by_rank = {rank: defaultdict(list) for rank in ranks}
+    for row, ids in enumerate(routes):
+        for j, eid in enumerate(ids):
+            rank = owner[eid]
+            if rank in by_rank:
+                by_rank[rank][eid].append((row, int(weight[row, j])))
+    return [[(eid, hits[start:start+32]) for eid, hits in sorted(by_rank[rank].items())
+             for start in range(0, len(hits), 32)] for rank in ranks]
+
+
+def assert_buckets(hdr, desc, bw, expected, chips):
+    for header, descs, bws, ref in zip(shards(hdr, chips), shards(desc, chips), shards(bw, chips), expected):
+        assert int(header.reshape(-1)[0]) == len(ref)
+        descs = descs.reshape(-1, 64)
+        bws = bws.reshape(-1, 32).view(torch.uint16)
+        for b, (eid, hits) in enumerate(ref):
+            ids, weights = zip(*hits)
+            pad = 32 - len(hits)
+            vals = descs[b].tolist()
+            assert vals[:2] == [eid, len(hits)]
+            assert vals[32:] == list(ids) + [65535] * pad
+            assert bws[b].tolist() == list(weights) + [0] * pad
+
+
+CONFIG_LIMIT = 70_688
+WATCHER_MIN_HEADROOM = 2_048
+RISCS = ("ncrisc", "brisc", "trisc0", "trisc1", "trisc2")
+
+
+def _load_bytes(path):
+    image = path.read_bytes()
+    if image[:7] != b"\x7fELF\x01\x01\x01":
+        raise ValueError(f"expected a 32-bit little-endian ELF in {path}")
+    offset = struct.unpack_from("<I", image, 28)[0]
+    stride, count = struct.unpack_from("<HH", image, 42)
+    loads = [
+        length for kind, _, _, _, length, _, _, _ in
+        (struct.unpack_from("<8I", image, offset + index * stride) for index in range(count))
+        if kind == 1
+    ]
+    if not loads:
+        raise ValueError(f"no TT-Metal load segments in {path}")
+    return sum(loads)
+
+
+def _align_config(count):
+    return (count + 15) // 16 * 16
+
+
+def _runtime_words(kernel):
+    args = kernel.runtime_args
+    maximum = 0
+    for span in kernel.core_ranges.ranges():
+        for x in range(span.start.x, span.end.x + 1):
+            for y in range(span.start.y, span.end.y + 1):
+                try:
+                    maximum = max(maximum, len(args[x][y]))
+                except IndexError:
+                    continue
+    return maximum + len(kernel.common_runtime_args)
+
+
+def watcher_config(program, role, cache):
+    """Read the linked XIP segments and the local descriptor sizes for this workload."""
+    prefix = role.removesuffix("_READER")
+    images = defaultdict(list)
+    for case in cache.glob("tt-metal-cache*/kernels/Kernel_Source_Code/*"):
+        for name in ("kernel_includes.hpp", "chlkc_math.cpp"):
+            path = case / name
+            if not path.is_file():
+                continue
+            text = path.read_text()[:4096]
+            if "#define STRATA_TRIT_SFPU 1" not in text:
+                continue
+            if not any(f"#define {prefix}_{suffix} 1" in text for suffix in ("READER", "WRITER", "COMPUTE")):
+                continue
+            for risc in RISCS:
+                elf = case / risc / f"{risc}.elf.xip.elf"
+                if elf.is_file():
+                    images[risc].append(_load_bytes(elf))
+    if set(images) != set(RISCS) or any(len(values) != 1 for values in images.values()):
+        raise RuntimeError(f"{role}: expected one Watcher link per RISC in a fresh per-model cache")
+    cb_indices = [f.buffer_index for c in program.cbs for f in c.format_descriptors]
+    cb_config = 16 * (max(cb_indices) + 1)
+    runtime = _align_config(4 * sum(_runtime_words(kernel) for kernel in program.kernels))
+    binaries = {risc: size[0] for risc, size in images.items()}
+    size = runtime + cb_config + sum(map(_align_config, binaries.values()))
+    budget = dict(config_bytes=size, headroom_bytes=CONFIG_LIMIT - size, limit_bytes=CONFIG_LIMIT,
+                  xip_bytes=binaries, rta_bytes=runtime, cb_config_bytes=cb_config)
+    print(f"{role} Watcher config {size:,}/{CONFIG_LIMIT:,} B, {CONFIG_LIMIT - size:,} B spare", flush=True)
+    if CONFIG_LIMIT - size < WATCHER_MIN_HEADROOM:
+        raise RuntimeError(f"{role}: Watcher config has less than 2 KiB headroom")
+    return budget
+
+
+@contextmanager
+def observe_programs(dev, records, link_only, watcher_size=False):
+    import ttnn
+    generic = ttnn.generic_op
+    seen = set()
+
+    def run(tensors, program, *args, **kwargs):
+        role = str(program.kernels[0].kernel_source).splitlines()[0].split()
+        tag = role[1] if len(role) == 3 and role[0] == "#define" else ""
+        if tag in EXPERT_PROGRAM_PARTS:
+            trits = "#define STRATA_TRIT_SFPU 1" in str(program.kernels[2].kernel_source)
+            cbs = sum(cb.total_size for cb in program.cbs)
+            ctas = [list(k.compile_time_args) for k in program.kernels]
+            key = (tag, trits, cbs, tuple(map(tuple, ctas)))
+            first = key not in seen
+            if first:
+                seen.add(key)
+                view = ttnn.get_memory_view(dev, ttnn.BufferType.L1)
+                row = dict(role=tag, trits=trits, cb_bytes=cbs, compile_args=ctas,
+                           l1_total=view.total_bytes_per_bank, l1_live=view.total_bytes_allocated_per_bank,
+                           l1_free=view.largest_contiguous_bytes_free_per_bank)
+                records.append(row)
+                print(json.dumps(row), flush=True)
+            if link_only:
+                ttnn.experimental.prepare_generic_op(tensors, program)
+                if watcher_size and first and trits:
+                    records[-1]["watcher_config"] = watcher_config(program, tag, Path(os.environ["TT_METAL_CACHE"]))
+                return None
+        return generic(tensors, program, *args, **kwargs)
+
+    ttnn.generic_op = run
+    try:
+        yield
+    finally:
+        ttnn.generic_op = generic
+
+
+def run_case(dev, P, h128, cfg, args, name, routes, limit, owner, *, link_only=False, clock=None):
+    import ttnn
+
+    from tt_strata.kernels import strata_moe as moe
+    from tt_strata.kernels import strata_moe_prefill as pre
+    k, dec_slots, pp_slots = cfg
+    H, intermediate = P["H"], P["I"]
+    chips = args.chips
+    ranks = list(range(4)) if chips == 4 else [args.rank]
+    is_decode = name[0] == "d"
+    T = len(routes)
+    pad = 1 if is_decode else (T + 31) // 32 * 32
+    gen = torch.Generator().manual_seed(1412 + T)
+    x = torch.randn(1, 1, pad, H, generator=gen).mul_(0.3).bfloat16()
+    ids = torch.full((1, 1, pad, 32), 65535, dtype=torch.int32)
+    weights = torch.zeros(1, 1, pad, 32, dtype=torch.bfloat16)
+    ids[0, 0, :T, :k] = torch.tensor(routes)
+    weights[0, 0, :T, :k] = torch.arange(1, k+1).bfloat16().div_(k*(k+1)/2)
+    dx = upload(dev, x, chips, tiled=True, l1=is_decode)
+    di = upload(dev, ids, chips, l1=is_decode, dtype=ttnn.uint16)
+    dw = upload(dev, weights, chips, l1=is_decode)
+    live = [dx, di, dw]
+    arrays, times = {}, {}
+
+    def run(label, op, words=None):
+        ttnn.synchronize_device(dev)
+        t = perf_counter_ns()
+        output = op()
+        ttnn.synchronize_device(dev)
+        eager_us = (perf_counter_ns() - t) / 1000
+        live.append(output)
+        times[label] = {"eager_us": eager_us}
+        if words is not None and not link_only:
+            result = words(output)
+            arrays.update({f"{label}-{i}": a for i, a in enumerate(result)})
+        if args.replays and not link_only and label not in ("scatter", "reduce"):
+            for _ in range(args.warmups - 1):
+                warm = op()
+                ttnn.deallocate(warm)
+            ttnn.synchronize_device(dev)
+            tid = ttnn.begin_trace_capture(dev, cq_id=0)
+            captured = None
+            try:
+                try:
+                    if clock is not None:
+                        clock.mark(12)
+                    captured = op()
+                    if clock is not None:
+                        clock.mark(13)
+                finally:
+                    ttnn.end_trace_capture(dev, tid, cq_id=0)
+                samples, ticks = [], []
+                for _ in range(args.replays):
+                    t = perf_counter_ns()
+                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
+                    samples.append((perf_counter_ns() - t) / 1000)
+                    if clock is not None:
+                        before, after = clock.read()[12:]
+                        if after <= before:
+                            raise RuntimeError(f"{name} {label}: device clock marks did not advance")
+                        ticks.append(after - before)
+                times[label].update(replay_us=median(samples), samples_us=samples)
+                if ticks:
+                    times[label].update(device_ticks=median(ticks) - clock.control,
+                                        ticks_raw=ticks, marker_ticks=clock.control)
+                if words is not None:
+                    for i, (old, after) in enumerate(zip(result, words(captured))):
+                        if not np.array_equal(old, after):
+                            raise RuntimeError(f"{name} {label} rank {i}: eager and replay differ")
+            finally:
+                ttnn.release_trace(dev, tid)
+                if captured is not None:
+                    ttnn.deallocate(captured)
+        return output
+
+    if is_decode:
+        placements = [np.flatnonzero(owner[routes[0]] == rank).tolist() for rank in ranks]
+        x_rot = run("fwht_in", lambda: moe.fwht128(dx, h128, memory_config=ttnn.L1_MEMORY_CONFIG))
+        h = run("gu", lambda: trit.gate_up(x_rot, P, di, dw, k, exp_cpb=dec_slots, swiglu_limit=limit,
+                                         clamp_after_silu=args.late_clamp),
+                lambda t: tensor_words(t, chips, expert_slots=((k, intermediate), placements)))
+        h_rot = run("fwht_out", lambda: moe.fwht128(h, h128, memory_config=ttnn.L1_MEMORY_CONFIG))
+        y = run("dn", lambda: trit.down(h_rot, P, di, k), lambda t: tensor_words(t, chips))
+        for i, owned in enumerate(placements):
+            if not owned and not link_only:
+                assert not np.any(arrays[f"dn-{i}"] & 0x7fff), (name, ranks[i], "nonowner output")
+        if chips == 4 and args.reduce:
+            run("reduce", lambda: moe.reduce_sum_mesh(y, chips), lambda t: tensor_words(t, chips))
+        details = {"local": [len(p) for p in placements]}
+    else:
+        cap = pre.mckp_bucket_capacity(P["E_loc"], k, pad)
+        hdr, desc, bw = pre.bucket_local_experts(di, dw, P, T=T, k=k, max_buckets=cap)
+        live.extend((hdr, desc, bw))
+        expected = host_buckets(routes, weights.reshape(pad, 32).view(torch.uint16), owner, ranks)
+        assert_buckets(hdr, desc, bw, expected, chips)
+        rows = [32 * len(entries) for entries in expected]
+        x_rot = run("fwht_in", lambda: pre._fwht128_batched_tile(dx, h128, rows_pad=pad, dim=H))
+        h = run("gub", lambda: trit.gate_up_batch(x_rot, P, hdr, desc, max_buckets=cap,
+                                                       exp_cpb=pp_slots, swiglu_limit=limit),
+                lambda t: tensor_words(t, chips, rows=rows))
+        h_rot = run("fwht_out", lambda: pre._fwht128_batched_tile(h, h128, rows_pad=cap * 32, dim=intermediate, tiled_output=True))
+        y = run("dnb", lambda: trit.down_batch(h_rot, P, hdr, desc, max_buckets=cap),
+                lambda t: tensor_words(t, chips, rows=rows))
+        if not link_only:
+            run("scatter", lambda: pre._scatter_add_buckets(y, hdr, desc, bw, T=T, t_pad=pad, H=H, max_buckets=cap),
+                lambda t: tensor_words(t, chips, rows=[T] * chips))
+        if not link_only:
+            for index, entries in enumerate(expected):
+                if not entries and np.any(arrays[f"scatter-{index}"] & 0x7fff):
+                    raise RuntimeError(f"{name}: empty rank {ranks[index]} scattered a nonzero value")
+        details = dict(capacity=cap, buckets=[[(eid, len(rows)) for eid, rows in b] for b in expected])
+    for t in reversed(live):
+        ttnn.deallocate(t)
+    return dict(times=times, **details), arrays
+
+
+def capture(args):
+    simulator = Path(os.environ.get("TT_METAL_SIMULATOR", "")).name
+    if simulator not in ("libttsim_bh.so", "libttsim_bh_x4.so") and not args.silicon:
+        raise RuntimeError("select the pinned Blackhole simulator or explicitly authorize this silicon run")
+    import ttnn
+
+    from tt_strata.kernels import strata_moe as moe
+    from tt_strata.runners import bh_tp4_ops as tp4
+    os.environ["STRATA_TRIT_SFPU"] = str(args.mode)
+    if args.watcher_size and (not args.link_only or args.mode != 1 or not os.environ.get("TT_METAL_WATCHER")
+                              or os.environ.get("TT_METAL_WATCHER_NOINLINE")
+                              or os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO")):
+        raise ValueError("Watcher sizing needs link-only mode 1 with Watcher and hardware code generation")
+    if args.clock_ticks and (args.chips != 1 or args.replays == 0 or args.link_only):
+        raise ValueError("device-clock timing needs one chip and trace replays")
+    if args.mode and args.layer not in SAMPLES[args.model]:
+        raise ValueError("choose one of the preflight layers")
+    prefix = args.store / "experts" / f"layer_{args.layer:02d}.mckp"
+    image = trit.read_image(prefix)
+    cfg = MODELS[args.model]
+    owner, codecs, picks, remote, mixed = route_plan(image.arrays, image.sidecar, cfg[0], args.rank)
+    args.out.mkdir(parents=True, exist_ok=False)
+    region = ((24 if args.model == "ling" else 96) << 20) if args.replays or args.reduce else 0
+    if args.reduce:
+        dev = tp4.open_mesh(chips=4, trace_region_size=region)
+    elif args.chips == 1:
+        dev = ttnn.open_device(device_id=0, l1_small_size=24576, trace_region_size=region)
+    else:
+        dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=region)
+    dev.enable_program_cache()
+    clock = None
+    try:
+        P = trit.upload_image(dev, image, rank=args.rank if args.chips == 1 else None)
+        layout = require_layout(P, args.model, args.layer, args.mode)
+        h128 = moe.fwht128_matrix(dev)
+        if args.clock_ticks:
+            clock = DeviceClock(dev)
+        programs = []
+        cases = {}
+        with observe_programs(dev, programs, args.link_only, args.watcher_size):
+            for name, routes, limit in case_plan(cfg[0], picks, remote, mixed, args.stage, args.quick):
+                if args.case and name not in args.case:
+                    continue
+                print(name, tuple(codecs[e] for e in routes[0]), flush=True)
+                summary, arrays = run_case(dev, P, h128, cfg, args, name, routes, limit, owner,
+                                           link_only=args.link_only, clock=clock)
+                print(json.dumps(summary["times"]), flush=True)
+                np.savez(args.out / f"{name}.npz", **arrays)
+                cases[name] = summary
+        require_program_mode(programs, parts=layout["parts"])
+        (args.out / "receipt.json").write_text(json.dumps(
+            dict(model=args.model, layer=args.layer, mode=args.mode, ranks=args.chips,
+                 layout=layout, programs=programs, cases=cases),
+            indent=2) + "\n")
+        for key in ("gu", "dn", "gu_meta", "dn_meta"):
+            ttnn.deallocate(P[key])
+    finally:
+        if clock is not None:
+            clock.close()
+        if args.chips == 1:
+            ttnn.close_device(dev)
+        else:
+            ttnn.close_mesh_device(dev)
+
+
+def compare(args):
+    paths = args.old + args.new
+    receipts = [json.loads((p / "receipt.json").read_text()) for p in paths]
+    first = receipts[0]
+    names = set(first["cases"])
+    if not names or any(set(row["cases"]) != names or (row["model"], row["layer"], row["ranks"]) !=
+                        (first["model"], first["layer"], first["ranks"]) for row in receipts):
+        raise ValueError("incompatible receipts")
+    assert [r["mode"] for r in receipts] == [0] * len(args.old) + [1] * len(args.new)
+    for receipt in receipts:
+        layout = receipt["layout"]
+        checked = require_layout(dict(trit_parts=layout["parts"], trit_native=layout["native"],
+                                      trit_fallback=layout["stock"]),
+                                 receipt["model"], receipt["layer"], receipt["mode"])
+        require_program_mode(receipt["programs"], parts=checked["parts"])
+    for arms in (receipts[:len(args.old)], receipts[len(args.old):]):
+        if any(program_shapes(r["programs"]) != program_shapes(arms[0]["programs"]) for r in arms[1:]):
+            raise RuntimeError("expert program descriptors changed between repeats of one arm")
+    improvements = {}
+    for name in sorted(names):
+        with np.load(paths[0] / f"{name}.npz") as ref:
+            assert ref.files, f"{name}: no words to compare"
+            for p in paths[1:]:
+                with np.load(p / f"{name}.npz") as actual:
+                    assert set(ref.files) == set(actual.files)
+                    for stage in ref.files:
+                        if not np.array_equal(ref[stage], actual[stage]):
+                            delta = np.count_nonzero(ref[stage] != actual[stage])
+                            raise RuntimeError(f"{name} {stage} {p}: {delta} BF16 words differ")
+        projections = ("gu", "dn") if name.startswith("d") else ("gub", "dnb")
+        marked = all("device_ticks" in r["cases"][name]["times"][op] for r in receipts for op in projections)
+        field = "device_ticks" if marked else "replay_us"
+        unit = "ticks" if marked else "us"
+        arm = []
+        for mode in (0, 1):
+            arm.append(sum(median(
+                receipt["cases"][name]["times"][op].get(field, receipt["cases"][name]["times"][op]["eager_us"])
+                for receipt in receipts if receipt["mode"] == mode) for op in projections))
+        if min(arm) <= 0:
+            raise RuntimeError(f"{name}: projection timings did not exceed the marker overhead")
+        improvements[name] = arm[0] / arm[1]
+        print(f"{name} word-equal  GU+DN {arm[0]:.1f} -> {arm[1]:.1f} {unit}  ({improvements[name]:.3f}x)")
+    if args.gate:
+        for name in (("d2",) if args.gate == "decode" else ("d2", "p32-v32", "p512-v33")):
+            minimum = 1/1.02 if first["layer"] == 4 else (1.25 if name == "d2" else 2.0)
+            if improvements[name] < minimum:
+                raise SystemExit(f"{name} missed {minimum:.3f}x gate")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    p = sub.add_parser("capture")
+    p.add_argument("model", choices=MODELS)
+    p.add_argument("store", type=Path)
+    p.add_argument("layer", type=int)
+    p.add_argument("out", type=Path)
+    p.add_argument("--mode", type=int, choices=(0, 1), required=True)
+    p.add_argument("--chips", type=int, choices=(1, 4), default=1)
+    p.add_argument("--rank", type=int, choices=range(4), default=0)
+    p.add_argument("--warmups", type=int, default=4)
+    p.add_argument("--replays", type=int, default=32)
+    p.add_argument("--stage", choices=("decode", "prefill", "all"), default="all")
+    p.add_argument("--case", action="append")
+    p.add_argument("--quick", action="store_true")
+    p.add_argument("--late-clamp", action="store_true")
+    p.add_argument("--clock-ticks", action="store_true")
+    p.add_argument("--reduce", action="store_true")
+    p.add_argument("--link-only", action="store_true")
+    p.add_argument("--silicon", action="store_true")
+    p.add_argument("--watcher-size", action="store_true")
+    p.set_defaults(callback=capture)
+    p = sub.add_parser("compare")
+    p.add_argument("--old", nargs="+", required=True, type=Path)
+    p.add_argument("--new", nargs="+", required=True, type=Path)
+    p.add_argument("--gate", choices=("decode", "full"))
+    p.set_defaults(callback=compare)
+    args = parser.parse_args()
+    args.callback(args)
+
+
+if __name__ == "__main__":
+    main()

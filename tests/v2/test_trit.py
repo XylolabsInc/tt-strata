@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+import ctypes
+import os
+import shlex
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tt_strata.kernels.v2 import trit
+
+
+@pytest.fixture(scope="session")
+def native_library(tmp_path_factory):
+    path = tmp_path_factory.mktemp("native-trit") / "libstrata_test.so"
+    source = Path(__file__).resolve().parents[2] / "tt_strata/kernels/cpp/v2/trit_gu.cpp"
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    subprocess.run([*cc, "-std=c11", "-O2", "-shared", "-fPIC", "-DSTRATA_TRIT_HOST", "-x", "c",
+                    "-o", str(path), str(source)],
+                   check=True, timeout=90)
+    assert trit._native(str(path)) is not None, "missing checked native transpose ABI"
+    return path
+
+
+def source_tiles(kt, cols, seed=0):
+    raw = np.zeros((kt, cols, 208), dtype=np.uint8)
+    raw[:, :, :205] = (np.arange(kt * cols * 205, dtype=np.uint32).reshape(kt, cols, 205) + seed) % 243
+    raw[:, :, 204] = raw[:, :, 204] % 81 + 81
+    return raw
+
+
+def reference_pages(raw):
+    """Assemble the page families from source digits without the production indexing helpers."""
+    kt, cols, _ = raw.shape
+    base = 3 ** np.arange(5)
+    trits = ((raw[..., :205, None] // base) % 3).reshape(kt, cols, 1025)[..., :1024]
+    full_tiles = (kt // 20) * 20
+
+    def pack5(tiles):
+        return np.einsum("k,kcl->cl", base[:len(tiles)], tiles)
+
+    pages = []
+    for k0 in range(0, full_tiles, 20):
+        words = np.stack([pack5(trits[k:k + 5]) for k in range(k0, k0 + 20, 5)], axis=-1)
+        pages.extend(words)
+    tail = trits[full_tiles:]
+    if len(tail):
+        pairs = np.zeros(((cols + 1) // 2, 1024, 4), dtype=np.uint8)
+        for c in range(cols):
+            for b, tiles in enumerate((tail[:5], tail[5:10])):
+                pairs[c // 2, :, 2 * (c % 2) + b] = pack5(tiles)[c]
+        pages.extend(pairs)
+    if len(tail) == 12:
+        groups = np.zeros(((cols + 3) // 4, 1024, 4), dtype=np.uint8)
+        for c, packed in enumerate(pack5(tail[10:])):
+            groups[c // 4, :, c % 4] = packed
+        pages.extend(groups)
+    return np.array(pages, dtype=np.uint8)
+
+
+@pytest.mark.parametrize("kt,cols,slices", [(128, 10, (6, 4)), (160, 18, (6, 6, 6)), (40, 16, (2,) * 8),
+                                           (72, 20, (2,) * 10), (72, 5, (1, 2, 2))])
+@pytest.mark.parametrize("use_native", [False, True])
+def test_transpose_pages_match_reference_and_inverse(kt, cols, slices, use_native, native_library):
+    source = source_tiles(kt, cols)
+    assert np.unique(source).size == 243
+    expected = reference_pages(source)
+    actual = np.zeros_like(expected)
+    native = trit._native(str(native_library)) if use_native else None
+    first = 0
+    for width in slices:
+        chunk = np.ascontiguousarray(source[:, first:first + width])
+        trit._transpose_slice(chunk, actual, cols, first, native)
+        first += width
+    assert first == cols
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(trit.inverse(kt, cols, actual), source)
+
+
+@pytest.mark.parametrize("use_native", [False, True])
+@pytest.mark.parametrize("byte,value", [(51, 243), (204, 80), (204, 162), (205, 1), (207, 81)])
+def test_refuse_bad_code_and_padding(byte, value, use_native, native_library):
+    raw = source_tiles(40, 1)
+    raw[3, 0, byte] = value
+    output = np.zeros((trit.page_count(40, 1), 1024, 4), dtype=np.uint8)
+    native = trit._native(str(native_library)) if use_native else None
+    with pytest.raises(ValueError, match="five-trit"):
+        trit._transpose_slice(raw, output, 1, 0, native)
+
+
+def test_native_rejects_invalid_geometry_and_buffer_sizes(native_library):
+    native = trit._native(str(native_library))
+    raw = source_tiles(40, 2)
+    dst = np.zeros((trit.page_count(40, 2), 1024, 4), dtype=np.uint8)
+    max_size = ctypes.c_size_t(-1).value
+    src, lut, pages = raw.nbytes, trit._LUT.nbytes, dst.nbytes
+    for kt, bank_cols, col0, width, src_bytes, dst_bytes, lut_bytes in (
+        (36, 2, 1, 1, src, pages, lut),
+        (40, 2, 1, 2, src, pages, lut),
+        (40, 2, max_size, 1, src, pages, lut),
+        (40, max_size, 0, 1, src, pages, lut),
+        (40, max_size, 0, max_size, src, pages, lut),
+        (max_size, 2, 0, 2, src, pages, lut),
+        (40, 2, 0, max_size, src, pages, lut),
+        (40, 2, 0, 2, src - 1, pages, lut),
+        (40, 2, 0, 2, src, pages - 1, lut),
+        (40, 2, 0, 2, src, pages, lut - 1),
+    ):
+        dst.fill(239)
+        assert native(raw.ctypes.data, src_bytes, dst.ctypes.data, dst_bytes, trit._LUT.ctypes.data, lut_bytes,
+                      kt, bank_cols, col0, width) != 0
+        assert np.all(dst == 239)
+
+
+def test_split_offsets_and_overlap_validation():
+    # Asymmetric columns cover all eight rotations and empty splits.
+    ep = dict(H=128, I=352, E=8, chips=4, banks=8, gu_ps=2, gu_wrow=20000, gu_r=1)
+    raw = np.zeros((4, 1, 160000), dtype=np.uint8)
+    meta = np.zeros((4, 64, 64), dtype=np.uint8)
+    table = meta.reshape(4, 8, 8, 64).view("<u4")
+    table[..., 0] = trit.SKIP
+    for rank in range(4):
+        for bank in range(8):
+            cursor = 0
+            for e in (rank, rank + 4):
+                cols = 2 * (1 + int((bank - e) % 8 < 3))
+                weight, scale, _ = trit.bank_blob_lengths(4, cols, trit.CODEC_S2K, 4)
+                table[rank, e, bank, :4] = [trit.CODEC_S2K, cursor, cursor + weight, 0]
+                cursor += weight + scale
+    plan = trit._plan("gu", raw, meta, ep, ())
+    assert not plan.enabled
+    assert plan.records[0, 0][0].slices == (2, 2)
+    assert plan.records[0, 0][1].slices == (2,)
+    table[0, 4, 0, 1] = 0
+    with pytest.raises(ValueError, match="overlapping"):
+        trit._plan("gu", raw, meta, ep, ())
+    table[0, 4, 0, 1] = 20000
+    with pytest.raises(ValueError, match="outside bank"):
+        trit._plan("gu", raw, meta, ep, ())
+
+
+@pytest.fixture
+def expert_image(monkeypatch):
+    monkeypatch.setenv("STRATA_TRIT_SFPU", "1")
+    revision = "test-ep4"
+    monkeypatch.setitem(trit.SCHEMAS, (1280, 1280, 4, 2, 4), revision)
+    ep = dict(H=1280, I=1280, E=4, gu_ps=2, dn_cpb=4, banks=8, act_mode="swiglu",
+              pack_version=revision, group_size=128)
+    manifest = dict(pack_version=revision, group_size=128)
+    arrays = []
+    for part, splits in (("gu", (6, 4)), ("dn", (2, 3))):
+        cols = sum(splits)
+        weight, scale, _ = trit.bank_blob_lengths(40, cols, trit.CODEC_S15_5TRIT, 4)
+        rows = (weight + scale + 4095) // 4096
+        ep.update({f"{part}_r": rows, f"{part}_wrow": 4096})
+        data = np.zeros((4, rows, 8, 4096), dtype=np.uint8)
+        meta = np.zeros((4, 32, 64), dtype=np.uint8)
+        table = meta.reshape(4, 4, 8, 64).view("<u4")
+        table[..., 0] = trit.SKIP
+        for rank in range(4):
+            for bank in range(8):
+                table[rank, rank, bank, :4] = [trit.CODEC_S15_5TRIT, 0, weight, 0]
+                tiles = source_tiles(40, cols, seed=rank + 3 * bank)
+                order = np.split(tiles, [splits[0]], axis=1)
+                bank_bytes = np.concatenate([*(x.reshape(-1) for x in order),
+                                             np.full(scale, 13 + bank, dtype=np.uint8)])
+                padded = np.zeros(rows * 4096, dtype=np.uint8)
+                padded[:len(bank_bytes)] = bank_bytes
+                data[rank, :, bank] = padded.reshape(rows, 4096)
+        arrays.extend((data.reshape(4, rows, -1), meta))
+    core_slices = tuple((b, start, width, 0) for b in range(8) for start, width in ((0, 2), (2, 3)))
+    return manifest, ep, tuple(arrays), core_slices
+
+
+def test_prepare_converts_both_projections_without_opening_files(tmp_path, expert_image, native_library, monkeypatch):
+    manifest, ep, arrays, core_slices = expert_image
+    monkeypatch.setenv("STRATA_TRIT_HOST_LIB", str(native_library))
+    converted, status = trit.prepare(tmp_path / "absent.mckp", manifest, ep, arrays, core_slices,
+                                     dn_cpb=4, appended=False)
+    assert status["trit_parts"] == ("gu", "dn")
+    assert status["trit_native"]
+    for index, cols in ((0, 10), (2, 5)):
+        for rank in range(4):
+            for bank in range(8):
+                weight_pages = trit.page_count(40, cols)
+                real = converted[index].reshape(4, -1, 8, 4096)[rank, :weight_pages, bank].copy()
+                np.testing.assert_array_equal(real.reshape(-1, 1024, 4),
+                                              reference_pages(source_tiles(40, cols, rank + 3 * bank)))
+                old_weight, scale_bytes, _ = trit.bank_blob_lengths(40, cols, trit.CODEC_S15_5TRIT, 4)
+                record = converted[index + 1].reshape(4, 4, 8, 64).view("<u4")[rank, rank, bank, :4]
+                _, weight_at, scale_at, high_at = map(int, record)
+                assert (weight_at, scale_at, high_at) == (0, weight_pages * 4096, 0)
+                old_bank = arrays[index].reshape(4, -1, 8, 4096)[rank, :, bank].flatten()
+                new_bank = converted[index].reshape(4, -1, 8, 4096)[rank, :, bank].flatten()
+                np.testing.assert_array_equal(new_bank[scale_at:scale_at + scale_bytes],
+                                              old_bank[old_weight:old_weight + scale_bytes])
+
+
+@pytest.mark.parametrize("error", (OverflowError, IndexError))
+def test_prepare_falls_back_as_one_layer_if_down_fails(tmp_path, expert_image, monkeypatch, error):
+    manifest, ep, arrays, core_slices = expert_image
+    real_convert = trit.Matrix.convert
+
+    def fail_down(self, *args):
+        if self.name == "dn":
+            raise error("fixture down converter failure")
+        return real_convert(self, *args)
+
+    monkeypatch.setattr(trit.Matrix, "convert", fail_down)
+    monkeypatch.setattr(trit, "_native", lambda _: None)
+    result, status = trit.prepare(tmp_path / "absent.mckp", manifest, ep, arrays, core_slices,
+                                  dn_cpb=4, appended=False)
+    assert all(a is b for a, b in zip(arrays, result))
+    assert status == {"trit_fallback": "fixture down converter failure"}
+
+
+def test_prepare_falls_back_for_offsets_or_declarations(tmp_path, expert_image):
+    manifest, ep, arrays, core_slices = expert_image
+    table = arrays[1].reshape(4, 4, 8, 64).view("<u4")
+    table[0, 0, 0, 1] = (1 << 32) - 64
+    for issue, reason in ((None, "blob outside bank"), ("down codec list disagrees", "down codec list disagrees")):
+        result, status = trit.prepare(tmp_path / "absent.mckp", manifest, ep, arrays, core_slices,
+                                      dn_cpb=4, appended=False, codec_issue=issue)
+        assert all(a is b for a, b in zip(arrays, result))
+        assert reason in status["trit_fallback"]
+
+
+def test_numpy_converter_warns_once(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("STRATA_TRIT_HOST_LIB", str(tmp_path / "missing.so"))
+    trit._warn_numpy.cache_clear()
+    for _ in range(2):
+        trit.transpose(source_tiles(40, 1))
+    assert caplog.text.count("Using the slower NumPy converter.") == 1
+    trit._warn_numpy.cache_clear()
+
+
+def test_audit_rejects_partial_conversion_and_unexpected_fallback():
+    from test_trit_device import require_layout
+
+    for invalid in (("gu",), ("dn",), ()):
+        with pytest.raises(RuntimeError, match="expected"):
+            require_layout({"trit_parts": invalid, "trit_fallback": "failed"}, "ds", 3, 1)
+    with pytest.raises(RuntimeError, match="requires the checked native"):
+        require_layout({"trit_parts": ("gu", "dn")}, "ling", 8, 1)
+    with pytest.raises(RuntimeError, match="expected"):
+        require_layout({"trit_fallback": "validation failure"}, "ling", 4, 1)
+    assert require_layout({"trit_fallback": "no five-trit experts"}, "ling", 4, 1)["parts"] == []
+
+
+
+def test_prepare_keeps_a_legitimate_stock_projection(tmp_path, expert_image, native_library, monkeypatch):
+    from test_trit_device import require_layout, require_program_mode
+
+    manifest, ep, (gu, gum, _, dnm), core_slices = expert_image
+    weight, scale, _ = trit.bank_blob_lengths(40, 5, trit.CODEC_S2K, 4)
+    rows = (weight + scale + 4095) // 4096
+    ep["dn_r"] = rows
+    dn = np.zeros((4, rows, 8 * 4096), dtype=np.uint8)
+    table = dnm.reshape(4, 4, 8, 64).view("<u4")
+    for rank in range(4):
+        table[rank, rank, :, :4] = [trit.CODEC_S2K, 0, weight, 0]
+    monkeypatch.setenv("STRATA_TRIT_HOST_LIB", str(native_library))
+    converted, status = trit.prepare(tmp_path / "absent.mckp", manifest, ep, (gu, gum, dn, dnm),
+                                     core_slices, dn_cpb=4, appended=False)
+    assert converted[2] is dn and converted[3] is dnm
+    assert require_layout(status, "ling", 5, 1)["parts"] == ["gu"]
+    programs = [{"role": "STRATA_GU_READER", "trits": True}, {"role": "STRATA_DN_READER", "trits": False}]
+    require_program_mode(programs, parts=status["trit_parts"])
+    with pytest.raises(RuntimeError, match="incompatible program layout"):
+        require_program_mode(programs, parts=("gu", "dn"))
+
+
+def test_switch_off_does_not_inspect_a_released_image(monkeypatch, expert_image):
+    manifest, ep, arrays, slices = expert_image
+    monkeypatch.delenv("STRATA_TRIT_SFPU")
+    assert not trit.requested()
+    bad_manifest = dict(manifest, pack_version=None)
+    packed, metadata = trit.prepare("missing", bad_manifest, ep, arrays, slices,
+                                    dn_cpb=4, appended=False, codec_issue="malformed counts")
+    assert packed is arrays and metadata == {}
+
+
+def test_codec_declarations_allow_zero_counts_lists_and_require_down(expert_image, tmp_path):
+    manifest, ep, arrays, _ = expert_image
+    ep["codecs"] = {"gu": {"4": 4, "2": 0}, "dn": [4] * 4}
+    image = trit.LayerImage(tmp_path / "test", manifest, ep, arrays)
+    trit._validate_declarations(image)
+    ep["codecs_dn"] = [2] * 4
+    with pytest.raises(ValueError, match="dn codec declaration"):
+        trit._validate_declarations(image)
+    del ep["codecs_dn"]
+    manifest["records"] = [dict(e=e, codec=2) for e in range(4)]
+    with pytest.raises(ValueError, match="dn codec declaration"):
+        trit._validate_declarations(image)
+
+
+def test_compose_all_four_v2_sources():
+    for family, stem in trit._OPERATIONS:
+        for role in ("READER", "WRITER", "COMPUTE"):
+            source = trit.kernel_source(f"strata_moe_{family}.cpp", f"{stem}_{role}")
+            assert source.startswith(f"#define {stem}_{role} 1\n#define STRATA_TRIT_SFPU 1\n")
+            assert "strata_trit::" in source and "// @trit" not in source
+        if stem.endswith("GU"):
+            assert "static_assert(KT % 20u != 12u," in source
