@@ -872,40 +872,46 @@ def guarded_prefill(dev, pack, args, owner, codecs, picks, remote, mixed):
 
     trace = None
     captured = None
+    scratch = []
     summaries = []
     try:
         with observe_programs(dev, records, False, output_hook=guard.observe):
             for step, route in enumerate(routes):
                 expected = write(route, step)
                 assert all(len(entries) <= cap for entries in expected)
-                guard.seed = True
                 eager = build(expected)
-                actual = read(eager, expected)
+                words.append(read(eager, expected))
                 free(eager)
-                if not args.eager_only:
-                    if trace is None:
-                        ttnn.synchronize_device(dev)
-                        guard.seed = False
-                        trace = ttnn.begin_trace_capture(dev, cq_id=0)
-                        try:
-                            captured = build(expected)
-                        finally:
-                            ttnn.end_trace_capture(dev, trace, cq_id=0)
+                summaries.append([[(e, len(rows)) for e, rows in entries] for entries in expected])
+
+            if not args.eager_only:
+                expected = write(routes[0], 0)
+                ttnn.synchronize_device(dev)
+                guard.seed = False
+                trace = ttnn.begin_trace_capture(dev, cq_id=0)
+                try:
+                    # Keep FWHT scratch live through replay so its addresses
+                    # cannot alias the DN pages seeded outside the trace.
+                    with patch.object(ttnn, "deallocate", side_effect=scratch.append):
+                        captured = build(expected)
+                finally:
+                    ttnn.end_trace_capture(dev, trace, cq_id=0)
+                for step, (route, eager) in enumerate(zip(routes, words, strict=True)):
+                    expected = write(route, step)
                     guard.fill(captured[3])
                     guard.fill(captured[5])
                     ttnn.execute_trace(dev, trace, cq_id=0, blocking=True)
                     replayed = read(captured, expected)
-                    for key, value in actual.items():
+                    for key, value in eager.items():
                         np.testing.assert_array_equal(value, replayed[key], err_msg=f"replay {step} {key}")
-                    actual = replayed
-                words.append(actual)
-                summaries.append([[(e, len(rows)) for e, rows in entries] for entries in expected])
+                    words[step] = replayed
         assert len({json.dumps(value) for value in summaries}) == len(routes)
     finally:
         if trace is not None:
             ttnn.release_trace(dev, trace)
         if captured is not None:
             free(captured)
+        free(scratch)
         for tensor in (x_rot, h128, dw, di, x):
             ttnn.deallocate(tensor)
     return records, {f"p{i}-{key}": value for i, row in enumerate(words) for key, value in row.items()}, summaries
