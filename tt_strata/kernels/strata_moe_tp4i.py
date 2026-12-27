@@ -1677,13 +1677,11 @@ def upload_packed_layer(
 
     decode_only = int(m.get("mckp_decode_only", 0))
     gu_declared = m.get("codecs")
-    bfp4_only = validate_banked_codecs(
+    routed_codecs = validate_banked_codecs(
         packed["gu_meta"], packed["dn_meta"], label=f"Strata {sharding} image",
         experts=E, banks=banks, chips=chips, decode_only=decode_only, sharding=sharding,
         gu_declared=gu_declared, dn_declared=m.get("codecs_dn", gu_declared),
     )
-    if bfp4_only and act_mode != "swiglu":
-        raise ValueError(f"Strata {sharding} image: BFP4_R batched prefill requires SwiGLU")
 
     import ttnn
 
@@ -1761,7 +1759,8 @@ def upload_packed_layer(
         "dn_meta": dn_meta_dev,
         "inv_sxd": inv_sxd_dev,
         "inv_sxd_unit": True,
-        "is_bfp4_only": bfp4_only,
+        "is_bfp4_only": routed_codecs == {CODEC_BFP4_R},
+        "routed_codecs": routed_codecs,
         "mckp_decode_only": decode_only,
         "act_mode": act_mode,
         "gu_pair_tail": False,

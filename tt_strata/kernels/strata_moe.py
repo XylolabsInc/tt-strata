@@ -1441,7 +1441,9 @@ def pack_layer_from_bfp4_store(
             gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
             from tt_strata.format.mckp_metadata import validate_banked_codecs
 
-            if not validate_banked_codecs(gum_arr, dnm_arr, label=str(bfp4_ep_bin), experts=E, banks=banks, chips=chips):
+            routed_codecs = validate_banked_codecs(gum_arr, dnm_arr, label=str(bfp4_ep_bin), experts=E,
+                                                  banks=banks, chips=chips)
+            if routed_codecs != {CODEC_BFP4_R}:
                 raise ValueError(f"{bfp4_ep_bin}: expected a BFP4_R-only image")
             E_tot = E
             if extra_bfp4_experts:
@@ -1469,7 +1471,7 @@ def pack_layer_from_bfp4_store(
                 "E": E_tot, "E_loc": E // chips, "chips": chips, "H": H, "I": I, "banks": banks,
                 "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
                 "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
-                "inv_sxd": inv_sxd_dev, "is_bfp4_only": True, "inv_sxd_unit": True,
+                "inv_sxd": inv_sxd_dev, "is_bfp4_only": True, "inv_sxd_unit": True, "routed_codecs": routed_codecs,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
     mm = np.memmap(str(bfp4_bin_path), dtype=np.uint8, mode="r", shape=(E, exp_b))
@@ -1622,6 +1624,7 @@ def pack_layer_from_bfp4_store(
         "dn_meta": dn_meta_dev,
         "inv_sxd": inv_sxd_dev,
         "is_bfp4_only": True,
+        "routed_codecs": frozenset({CODEC_BFP4_R}),
         "inv_sxd_unit": True,
         "per_chip_bytes": per_chip_bytes,
         "total_bytes": per_chip_bytes * chips,
@@ -1920,12 +1923,10 @@ def pack_layer_from_mixed_store(
             gu_declared = epm.get("codecs")
             if gu_declared is None:
                 gu_declared = record_codec_declaration(records, E, label=str(meta_path))
-            bfp4_only = validate_banked_codecs(
+            routed_codecs = validate_banked_codecs(
                 gum_arr, dnm_arr, label=str(bh_ep_bin), experts=E, banks=banks, chips=chips,
                 gu_declared=gu_declared, dn_declared=epm.get("codecs_dn", gu_declared),
             )
-            if bfp4_only and mode != "swiglu":
-                raise ValueError(f"{bh_ep_bin}: BFP4_R batched prefill requires SwiGLU")
             E_tot = E
             if extra_bfp4_experts:
                 gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
@@ -1968,7 +1969,8 @@ def pack_layer_from_mixed_store(
                 "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
                 "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
                 "inv_sxd": inv_sxd_dev, "inv_sxd_unit": True, "act_mode": mode,
-                "is_bfp4_only": bfp4_only, "mckp_decode_only": E_tot - E,
+                "is_bfp4_only": routed_codecs == {CODEC_BFP4_R}, "routed_codecs": routed_codecs,
+                "mckp_decode_only": E_tot - E,
                 "gu_pair_tail": bool(pair_tail),
                 "group_size": int(epm.get("group_size", 64)), "gt": int(epm.get("group_size", 64)) // TILE,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
@@ -1994,6 +1996,7 @@ def pack_layer_from_mixed_store(
     recs_by_e = {int(r["e"]): r for r in records}
     if recs_by_e.keys() != set(range(E)):
         raise ValueError(f"{meta_path}: expected one record for each of the {E} experts")
+    routed_codecs = set()
     for eid, entry in recs_by_e.items():
         try:
             codec = int(entry["codec"])
@@ -2004,6 +2007,7 @@ def pack_layer_from_mixed_store(
         if codec not in (CODEC_S2K, CODEC_S3K):
             raise ValueError(f"{meta_path}: expert {eid} uses codec {entry['codec']!r} without a compatible EP image. "
                              "The raw MCKP loader supports S2_K and S3_K.")
+        routed_codecs.add(codec)
 
     def _unbitpack(buf: memoryview, n_elems: int, codec: int) -> torch.Tensor:
         if codec == CODEC_S2K:
@@ -2251,6 +2255,7 @@ def pack_layer_from_mixed_store(
         "inv_sxd": inv_sxd_dev,
         "inv_sxd_unit": True,
         "is_bfp4_only": False,
+        "routed_codecs": frozenset(routed_codecs),
         "mckp_decode_only": E_tot - E,
         "gu_pair_tail": H == 768 and not extra_bfp4_experts and all(
             int(r["codec"]) in (CODEC_S2K, CODEC_S3K) for r in recs_by_e.values()

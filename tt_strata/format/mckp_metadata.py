@@ -9,7 +9,7 @@ import numpy as np
 from .tensix_format import CODEC_BFP4_R, CODEC_NAME, CODEC_S15_5TRIT, CODEC_S2K, CODEC_S3K
 
 SKIP = 255
-BATCHED_MCKP_CODECS = (CODEC_S2K, CODEC_S3K, CODEC_S15_5TRIT)
+BATCHED_MCKP_CODECS = frozenset((CODEC_S2K, CODEC_S3K, CODEC_S15_5TRIT))
 _CODEC_IDS = frozenset(map(str, CODEC_NAME))
 _LOG = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ def _check_declaration(codes, declared, *, label, part, sharding):
 
 def validate_banked_codecs(gu, dn, *, label, experts, banks, chips, decode_only=0, sharding="ep",
                            gu_declared=None, dn_declared=None):
-    """Read just the metadata, including codec words from every rank and bank."""
+    """Read each bank's codec words and return the codecs of the routed experts."""
     if not 0 <= decode_only < experts:
         raise ValueError(f"{label}: invalid decode-only expert count {decode_only}")
     kinds = []
@@ -94,9 +94,4 @@ def validate_banked_codecs(gu, dn, *, label, experts, banks, chips, decode_only=
         extra = set(int(n) for n in np.unique(np.stack((gate[:, first_extra:], down[:, first_extra:])))) - {SKIP}
         if extra != {CODEC_BFP4_R}:
             raise ValueError(f"{label}: appended decode-only experts must use BFP4_R")
-    if routed == {CODEC_BFP4_R}:
-        return True
-    if not routed or not routed.issubset(BATCHED_MCKP_CODECS):
-        names = ", ".join(CODEC_NAME[n] for n in sorted(routed)) or "none"
-        raise ValueError(f"{label}: unsupported routed codecs for batched prefill ({names})")
-    return False
+    return frozenset(routed)

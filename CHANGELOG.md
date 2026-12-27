@@ -13,9 +13,11 @@
 - Add opt-in fast S2_K and S3_K unpack for four-chip EP on GLM-5.3-Flash,
   hydra-1-flash and INTELLECT-4. Select a fitting program per loaded shape and
   retry a capture after warming a smaller program. The default remains off.
-- Reject incompatible expert codecs before uploading packed expert weights.
+- Reject invalid codec words before uploading packed expert weights.
 - Read codec counts in DeepSeek and Ling expert sidecars. Warn when a manifest
   disagrees with the packed bank codecs.
+- Load Wave 2 expert images with BFP4_R anchors and MCKP experts. Check codec
+  support on the expert view used for the batched dispatch.
 
 ## v0.1.5
 

@@ -20,6 +20,8 @@ import struct
 import sys
 import ttnn
 
+from tt_strata.format.mckp_metadata import BATCHED_MCKP_CODECS
+from tt_strata.format.tensix_format import CODEC_NAME
 from tt_strata.kernels import mckp_dispatch
 from tt_strata.kernels import strata_moe as sm
 from tt_strata.kernels.strata_moe_tp4i import mckp_bucket_capacity
@@ -696,6 +698,10 @@ def moe_prefill_mckp_ep(
             x_tile, P, ids_rm, w_rm, T=T, k=k, h128=h128,
             gu_exp_cpb=gu_exp_cpb, swiglu_limit=swiglu_limit, reduce=reduce,
         )
+    routed_codecs = P.get("routed_codecs")
+    if routed_codecs is not None and not routed_codecs.issubset(BATCHED_MCKP_CODECS):
+        names = ", ".join(CODEC_NAME[c] for c in sorted(routed_codecs - BATCHED_MCKP_CODECS))
+        raise ValueError(f"Mixed-codec batched prefill cannot dispatch {names} from this expert view")
     dev = x_tile.device()
     H, I = int(P["H"]), int(P["I"])
     E_loc = int(P["E_loc"])

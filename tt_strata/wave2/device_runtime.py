@@ -621,7 +621,9 @@ class StrataMoE:
                 st.root / st.manifest["experts"][f"0:{layer}"]["header"]
             ).with_suffix(".bin")
             for bfp4 in (False, True):
-                view = dict(self.P, is_bfp4_only=bfp4)
+                included = (sm.CODEC_BFP4_R,) if bfp4 else (sm.CODEC_S2K, sm.CODEC_S3K)
+                routed_codecs = self.P["routed_codecs"].intersection(included)
+                view = dict(self.P, is_bfp4_only=bfp4, routed_codecs=routed_codecs)
                 any_local = False
                 for part in ("gu_meta", "dn_meta"):
                     descriptor = header["tensors"][part]
@@ -632,7 +634,7 @@ class StrataMoE:
                             .copy()
                             .reshape(4, s.experts * 8, 16)
                         )
-                    keep = (raw[..., 0] == 0) if bfp4 else np.isin(raw[..., 0], [2, 3])
+                    keep = (raw[..., 0] == included[0]) if bfp4 else np.isin(raw[..., 0], included)
                     any_local |= bool(keep.any())
                     raw[..., 0] = np.where(keep, raw[..., 0], 255)
                     tensor = torch.from_numpy(

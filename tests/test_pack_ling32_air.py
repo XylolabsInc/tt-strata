@@ -12,6 +12,7 @@ import torch
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import load_file, save_file
 
+from tests.test_wave2_cpu import upstream_loader
 from tt_strata.format.tensix_format import bfp4_tiles_bytes, fwht128
 from tt_strata.packers import pack_ling32_air as air
 from tt_strata.packers.prepack_bfp4_bh_ep4 import prepack_one
@@ -125,6 +126,12 @@ def test_pack_local_shards_and_prepack(snapshot, tmp_path):
     arrays = {}
     for name, t in sidecar["tensors"].items():
         arrays[name] = images[t["off"]:t["off"] + t["nbytes"]].reshape(t["shape"])
+    with upstream_loader() as (loader, device, _):
+        packed = loader.pack_layer_from_bfp4_store(device, path, H=layout.h, I=layout.i, E=layout.e, chips=4,
+                                                  gu_ps=3, dn_cpb=10, expected_pack_id=sidecar["pack_id"])
+    assert packed["is_bfp4_only"] and packed["routed_codecs"] == {0}
+    for part in ("gu_meta", "dn_meta"):
+        np.testing.assert_array_equal(packed[part].numpy(), arrays[part])
     gu_meta = arrays["gu_meta"].view("<u4").reshape(4, layout.e, 8, 16)
     dn_meta = arrays["dn_meta"].view("<u4").reshape(4, layout.e, 8, 16)
     for expert in range(layout.e):

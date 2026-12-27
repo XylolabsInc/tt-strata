@@ -12,6 +12,14 @@ import torch
 from tt_strata.format.tensix_format import get_h128
 
 
+@pytest.mark.parametrize("routed_codecs", [{0, 2, 3}, {1, 2}])
+def test_batched_mckp_rejects_unsupported_expert_view_before_dispatch(monkeypatch, routed_codecs):
+    monkeypatch.setitem(sys.modules, "ttnn", MagicMock())
+    mod = importlib.import_module("tt_strata.kernels.strata_moe_prefill")
+    with pytest.raises(ValueError, match="Mixed-codec batched prefill cannot dispatch"):
+        mod.moe_prefill_mckp_ep(None, {"routed_codecs": routed_codecs}, None, None, T=128, k=6)
+
+
 def _tile_view(tensor, shape):
     # An alias preserves tile order and the order of values inside a tile.
     *_, rows, cols = tensor.shape
