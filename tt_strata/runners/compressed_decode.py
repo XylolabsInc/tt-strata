@@ -399,18 +399,29 @@ class CompressedDecode:
             for caps, pos in reps.items():
                 inputs = self.inputs[caps] = DecodeInputs(dev, host.chips, self.window, self.width, caps, self.overlap)
                 self._write(1, pos, inputs)
-            for caps, inputs in self.inputs.items():
+            for caps, pos in reps.items():
+                inputs = self.inputs[caps]
                 for _ in range(_MCKP_CAPTURE_ATTEMPTS):
                     out = host._decode_body(inputs)
                     try:
                         if out[0] is not None:
                             ttnn.deallocate(full_argmax(host, out[0]))
+                        if record:
+                            expected_token = read_head(host, *out)
                     finally:
                         free_head(out)
                     if not record:
                         ttnn.synchronize_device(dev, cq_id=0)
                         break
                     if self._record_or_retry(caps):
+                        before = self._trace_replays
+                        # Replay the same token and position. The fixed step
+                        # overwrites the same cache rows with the same values.
+                        replayed_token = self.replay(1, pos)
+                        if self._trace_replays != before + 1:
+                            raise RuntimeError(f"decode did not replay its trace at warm-up for {caps}")
+                        if replayed_token != expected_token:
+                            raise RuntimeError(f"replay disagrees with eager decode at warm-up for {caps}")
                         self.forget()
                         break
                 else:
