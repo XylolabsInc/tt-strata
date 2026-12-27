@@ -140,6 +140,14 @@ For GGUF or MLX, select `chat_template.jinja` as the runtime's chat template.
 The wheel ships it at `tt_strata/runners/templates/intellect4/chat_template.jinja`.
 [Source template](chat_template.jinja)
 
+Before rendering standalone Jinja, decode any JSON strings in historical
+`tool_calls[].function.arguments` to objects. Use `tojson` with Unicode and input
+key order. Use the native tt-strata renderer for literal reserved tokens in
+messages or tool definitions.
+
+For chat requests, `reasoning_effort` takes precedence over `chat_template_kwargs.depth`
+after both values pass validation. `medium` maps to `high`. The default is `max`.
+
 ### NemoChonk request limits
 
 The Tekken v15 chat endpoint is text-only. End the history with a user message.

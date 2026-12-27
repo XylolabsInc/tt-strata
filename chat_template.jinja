@@ -187,7 +187,7 @@
             {%- set args = function.get('arguments') -%}
             {%- if args is none or args == '' -%}{%- set args = {} -%}{%- endif -%}
             {%- if args is not mapping -%}
-                {{- raise_exception('INTELLECT-4 template requires tool call arguments as JSON objects') -}}
+                {{- raise_exception('INTELLECT-4 tool call arguments must be objects. Decode JSON strings before rendering.') -}}
             {%- endif -%}
             {{- '<｜tool｜>' ~ field('name', function.name) ~ '<｜content｜>' -}}
             {%- for key, value in args.items() -%}

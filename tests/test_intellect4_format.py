@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tt_strata.runners.chat_requests import normalize_tool_history
 from tt_strata.runners.intellect4_format import BOS, EOS, RETURN, Intellect4Format
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -232,6 +233,22 @@ def test_standalone_template_rejects_a_literal_tag_joined_from_text_parts(small_
     assert small_chat.return_id not in small_chat.render(messages)
     with pytest.raises(TemplateError, match="native INTELLECT-4 renderer"):
         standalone_template.render(messages=messages)
+
+
+def test_standalone_template_accepts_normalized_wire_tool_history(small_chat, standalone_template):
+    from jinja2 import TemplateError
+
+    messages = [
+        {"role": "user", "content": "Check the orchard."},
+        {"role": "assistant", "tool_calls": [{"function": {
+            "name": "orchard", "arguments": '{"row":3,"tags":["서울"],"filter":{"ripe":true}}',
+        }}]},
+    ]
+    with pytest.raises(TemplateError, match="Decode JSON strings before rendering"):
+        standalone_template.render(messages=messages)
+
+    rendered = standalone_template.render(messages=normalize_tool_history(messages))
+    assert small_chat.tokenizer.encode(rendered) == small_chat.render(messages)
 
 
 @pytest.mark.parametrize("result_ids", [("second", None), (None, "first")])
