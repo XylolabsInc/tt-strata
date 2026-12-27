@@ -5,21 +5,48 @@
 import os
 from pathlib import Path
 import re
+from threading import Lock
 
 CPP_DIR = Path(__file__).parent / "cpp"
 _CACHE: dict[tuple[str, str], str] = {}
 _CB_FLAG = re.compile(r"^#if (STRATA_CB_[A-Z0-9_]+)$", re.MULTILINE)
+_CB_DEFAULT = re.compile(r"^#ifndef (STRATA_CB_[A-Z0-9_]+)\n#define \1 ([01])\n#endif$", re.MULTILINE)
+_CB_LOCK = Lock()
+_CB_OVERRIDES: dict[str, str] | None = None
+
+
+def _cb_config() -> dict[str, str]:
+    global _CB_OVERRIDES
+    with _CB_LOCK:
+        if _CB_OVERRIDES is not None:
+            return _CB_OVERRIDES
+
+        force_all = os.environ.get("STRATA_CB_ALL", "0")
+        if force_all not in {"0", "1"}:
+            raise ValueError("STRATA_CB_ALL must be 0 or 1")
+        defaults = _CB_DEFAULT.findall((CPP_DIR / "strata_cb_order.h").read_text())
+        overrides = {}
+        enabled = 0
+        for flag, default in defaults:
+            value = os.environ.get(flag, default)
+            if value not in {"0", "1"}:
+                raise ValueError(f"{flag} must be 0 or 1")
+            if force_all == "1":
+                value = "1"
+            enabled += value == "1"
+            if value != default:
+                overrides[flag] = value
+        print(f"[tt-strata] CB read-backs enabled {enabled}/{len(defaults)}", flush=True)
+        _CB_OVERRIDES = overrides
+        return overrides
 
 
 def _cb_overrides(source: str) -> str:
-    defines = []
-    for flag in sorted(set(_CB_FLAG.findall(source))):
-        value = os.environ.get(flag)
-        if value is not None:
-            if value not in {"0", "1"}:
-                raise ValueError(f"{flag} must be 0 or 1")
-            defines.append(f"#define {flag} {value}\n")
-    return "".join(defines)
+    overrides = _cb_config()
+    return "".join(
+        f"#define {flag} {overrides[flag]}\n"
+        for flag in sorted(set(_CB_FLAG.findall(source)) & overrides.keys())
+    )
 
 
 def load_cpp(name: str, role_define: str | None = None) -> str:

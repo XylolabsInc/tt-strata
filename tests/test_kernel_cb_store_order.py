@@ -3,7 +3,12 @@
 """Check same-tile handovers with every independently selectable read-back enabled."""
 
 from collections import Counter
+from contextlib import redirect_stdout
+from io import StringIO
+import os
 import re
+import runpy
+from unittest.mock import patch
 
 from test_kernel_noc_store_order import COMMENTS, CPP, compact, kernel_paths
 
@@ -566,3 +571,22 @@ def test_cb_publications_are_ordered_when_enabled():
     if switches != defaults or any(count != 1 for count in switches.values()):
         failures.append(f"each handover needs one policy definition and one site: {dict(switches - defaults)} {dict(defaults - switches)}")
     assert not failures, "\n".join(failures)
+
+
+def test_cb_loader_switches():
+    defaults = {name for name, _ in DEFAULT.findall(POLICY.read_text())}
+    assert len(defaults) == 56
+    kernels = [path for path in kernel_paths() if SWITCH.search(path.read_text())]
+    individual = "STRATA_CB_WIDE_FACTORS"
+    for env, enabled in (
+        ({}, set()),
+        ({"STRATA_CB_ALL": "0", individual: "1"}, {individual}),
+        ({"STRATA_CB_ALL": "1", individual: "0"}, defaults),
+    ):
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(StringIO()) as log:
+            load_cpp = runpy.run_path(str(CPP.parent / "_source.py"))["load_cpp"]
+            sources = [load_cpp(path.relative_to(CPP).as_posix()) for path in kernels]
+            assert load_cpp(kernels[0].relative_to(CPP).as_posix(), "TEST_ROLE").startswith("#define TEST_ROLE 1\n")
+        overrides = set(re.findall(r"(?m)^#define (STRATA_CB_[A-Z0-9_]+) 1\n", "".join(sources)))
+        assert overrides == enabled
+        assert log.getvalue().splitlines() == [f"[tt-strata] CB read-backs enabled {len(enabled)}/56"]
