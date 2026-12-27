@@ -134,6 +134,33 @@ def test_linked_configuration_fallback_and_unrelated_error(monkeypatch, calls):
     assert calls.launches == [0, 0]
 
 
+@pytest.mark.parametrize("stock_error", [L1_ERROR, "stock enqueue failed"], ids=["capacity", "runtime"])
+def test_failed_eager_stock_enqueue_discards_choice(monkeypatch, calls, capsys, stock_error):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    packed = dict(EP4)
+    selector = configure(packed, "glm53")
+    calls.pre_fail = {3: CONFIG_ERROR, 1: L1_ERROR}
+    calls.launch_fail[0] = stock_error
+
+    with pytest.raises(RuntimeError, match=stock_error) as exc:
+        dispatch.launch(packed, SHAPE, 128, [DeviceTensor(), DeviceTensor()], build)
+    if stock_error == L1_ERROR:
+        assert "mode 0: contiguous worker L1" in str(exc.value)
+    assert SHAPE not in selector.choices
+    assert capsys.readouterr().out == ""
+
+    calls.launch_fail.clear()
+    tensors = [DeviceTensor(), DeviceTensor()]
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    dispatch.launch(packed, SHAPE, 128, tensors, build)
+    assert calls.prepares == [3, 1, 3, 1] and calls.launches == [0, 0]
+    choice = selector.choices[SHAPE]
+    assert choice.mode == 0 and choice.checked
+    assert len(choice.refusals) == 2
+    log = capsys.readouterr().out
+    assert log.count("mode=0 (stock)") == 1 and "mode 0:" not in log
+
+
 def test_capture_defers_downgrade_until_eager(monkeypatch, calls, capsys):
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
     packed = dict(EP4)

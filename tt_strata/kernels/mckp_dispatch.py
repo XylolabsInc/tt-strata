@@ -146,12 +146,16 @@ def launch(packed, shape, reduction_tiles, tensors, build_program, *, batched=Fa
             if topology is not None:
                 output.update_tensor_topology(topology)
             reason = _capacity_failure(error)
+            if choice.mode == STOCK and not ttnn.is_trace_capture_active(device):
+                # A failed eager stock launch leaves no usable choice for this shape.
+                selector.choices.pop(shape, None)
             if reason is None:
                 raise
-            choice.refusals.append(f"mode {choice.mode}: {reason}")
+            refusal = f"mode {choice.mode}: {reason}"
             if choice.mode == STOCK:
-                detail = " | ".join(choice.refusals)
+                detail = " | ".join((*choice.refusals, refusal))
                 raise RuntimeError(f"Strata {operation} cannot fit on the mesh before launch. {detail}") from error
+            choice.refusals.append(refusal)
             choice.mode = _NEXT_MODE[choice.mode]
             choice.checked = False
         else:
