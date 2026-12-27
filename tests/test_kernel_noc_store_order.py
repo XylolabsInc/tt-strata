@@ -8,7 +8,6 @@ import os
 import re
 
 CPP = Path(__file__).resolve().parents[1] / "tt_strata" / "kernels" / "cpp"
-SKIP_KERNELS = {"bh_kda_1pass_compute.cpp", "bh_kda_1pass_reader.cpp", "bh_kda_1pass_writer.cpp"}
 CALL = re.compile(
     r"\b(strata::store_done|noc_async_write\w*|noc_semaphore_(?:inc|set)\w*)"
     r"\s*(?:<[^;(){}]+>)?\s*\("
@@ -60,6 +59,15 @@ ORDERED_SENDS = {
     "bh_kda_step_reader.cpp": (
         """
         strata::store_done(l_cs + 8u * 256u + 128u + 23u * sizeof(uint32_t));
+        auto write_rows03_slim = [&](uint32_t tid, uint32_t src256) {
+            uint64_t na = cstate_acc.get_noc_addr(tid);
+            noc_async_write(src256, na, 128u);
+            noc_async_write(src256 + 128u, na + 512u, 128u);
+        """,
+    ),
+    "bh_kda_1pass_reader.cpp": (
+        """
+        strata::store_done(l_cs + 11u * 256u + 128u + 23u * sizeof(uint32_t));
         auto write_rows03_slim = [&](uint32_t tid, uint32_t src256) {
             uint64_t na = cstate_acc.get_noc_addr(tid);
             noc_async_write(src256, na, 128u);
@@ -143,6 +151,12 @@ EXCEPTIONS = {
     "bh_kda_fscale_concat.cpp": (
         (NOC_READ, (
             "noc_async_write_page(t,out_acc,buf_l1)",
+        )),
+    ),
+    "bh_kda_1pass_writer.cpp": (
+        (PACKER, (
+            "noc_async_write_page(base+kt*4u,state_acc,src+kt*FP32_TILE)",
+            "noc_async_write_page(h*4u+t,y_acc,yp+t*BF_TILE)",
         )),
     ),
     "bh_kda_gnorm_writer.cpp": (
@@ -254,7 +268,7 @@ def kernel_paths():
         dirs[:] = sorted(set(dirs) - {"candidate"})
         for file in sorted(files):
             path = Path(directory, file)
-            if path.suffix in {".cpp", ".cc", ".h", ".hpp"} and file not in SKIP_KERNELS:
+            if path.suffix in {".cpp", ".cc", ".h", ".hpp"}:
                 yield path
 
 

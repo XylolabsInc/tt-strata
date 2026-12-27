@@ -4,6 +4,7 @@
 // 1 core per head (4x less NOC traffic than 4-cores/head, zero duplicated Q/K/F/B reads!).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 inline void zero_l1_bytes(uint32_t dst, uint32_t nbytes) {
@@ -188,6 +189,7 @@ void kernel_main() {
     cb_push_back(cb_ow, 4);
 
     // Async slim writeback of all 12 updated conv_state tiles while TRISC computes!
+    strata::store_done(l_cs + 11u * 256u + 128u + 23u * sizeof(uint32_t));
     auto write_rows03_slim = [&](uint32_t tid, uint32_t src256) {
         uint64_t na = cstate_acc.get_noc_addr(tid);
         noc_async_write(src256, na, 128u);
