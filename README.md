@@ -53,46 +53,28 @@ The report includes these lines, and `plan.json` holds the choice for every expe
 On a QuietBox 2, the quickest way to a running model is a ready-made bundle. Install Tenstorrent's [tt-model](https://github.com/tenstorrent/tt-model-manager), then:
 
 ```sh
-tt-model pull Xylolabs/Ling-3.2-air-Strata-tt-model
-tt-model serve Xylolabs/Ling-3.2-air-Strata-tt-model --port 20000
+tt-model pull Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model
+tt-model serve Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model --port 20000
 tt-model check "Say hello in one sentence."
 ```
 
-`pull` gets the scripts. The first `serve` downloads the model and packs it; the packed copy takes about 260 GB of disk space. The [Models](#models) table lists the other bundles and, if you want to do these steps yourself, the packers and runners. Each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
+`pull` gets the scripts. The first `serve` downloads the packed weights (151 GB). The [Models](#models) table lists the other bundles and, if you want to do these steps yourself, the packers and runners. Each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
 
 Changes per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Results
 
-TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the first six rows prefill a short prompt and move the position forward; the last ten prefill all 4,096 tokens. Energy comes from the chips' `hwmon` power sensors, summed over all four and read at 4 Hz (10 Hz for the last ten rows), at the stock 125 W per-chip limit unless the row names another. The two NemoChonk rows and Devstral-2 ran with the [decode options](#decode-options) below.
+TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the run prefills a short prompt and moves the position forward. Energy comes from the chips' `hwmon` power sensors, summed over all four and read at 4 Hz, at the stock 125 W per-chip limit unless the row names another. Both rows ran with the [decode options](#decode-options) below.
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|
-| Ling-3.2-air | 100B+ | BFP4_R | 17.50 | 578.46 | 86.45 | 84.52 | 2.19 |
-| Qwen3.8-Flash-Next | 185B | BFP4_R, INT4 PLE | 25.39 | 444.76 | 61.34 | 60.07 | 3.20 |
-| GLM-5.3-Flash | 320B | MCKP 2.60 | 28.19 | 220.23 | 27.18 | 26.64 | 7.22 |
-| hydra-1-flash | 321B | MCKP 2.87 | 30.25 | 216.26 | 25.65 | 25.51 | 7.78 |
 | NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8, lossless from MXFP4 | 24.96 | 552.17 | 33.33 | 28.06 | 5.06 |
-| NemoChonk-Flash-422B-A24B-Preview, 180 W per chip | 422B | S2_K, split over the chips | 31.35 | 221.20 | 18.00 | 15.62 | 10.24 |
-| Qwen3.5-122B-A10B | 122B | BFP4_R | 17.12 | 457.86 | 34.89 | 34.66 | 4.95 |
-| Solar-Open-100B | 100B | BFP4_R | 14.68 | 419.29 | 32.35 | 31.12 | 5.47 |
-| GLM-4.5-Air | 106B | BFP4_R | 15.29 | 464.80 | 31.84 | 30.36 | 5.49 |
-| Step-3.7-Flash | 196B | MCKP 3.25 | 20.00 | 280.87 | 18.72 | 18.71 | 9.16 |
-| Solar-Open2-250B | 250B | MCKP 3.10 | 24.50 | 221.35 | 17.00 | 16.94 | 10.17 |
-| NVIDIA-Nemotron-3-Super-120B-A12B | 120B | BFP4_R | 17.70 | 328.51 | 14.65 | 14.57 | 11.98 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B (text) | 120B | BFP4_R | 17.70 | 325.02 | 14.62 | 14.58 | 11.63 |
-| Devstral-2-123B-Instruct-2512 (dense, TP4) | 123B | BFP4 | 17.61 | 671.33 | 13.34 | 12.81 | 18.90 |
-| Qwen3-235B-A22B-Instruct-2507 | 235B | MCKP 3.25 | 24.11 | 140.80 | 10.96 | 10.65 | 15.36 |
-| K-EXAONE-236B-A23B | 236B | MCKP 3.25 | 23.99 | 197.73 | 7.01 | 7.05 | 24.33 |
+| NemoChonk-Flash-422B-A24B-Preview, 180 W per chip | 422B | S2_K, S3_K, calibrated, split over the chips | 31.31 | 217.76 | 17.69 | 15.53 | 10.18 |
 
-In MCKP rows each expert gets its own codec (S3_K, S2_K or BFP4_R), chosen to fit a DRAM budget; the number is the average expert bit width. The last ten rows use the generic runner with `max_seq` 8192.
-
-Three more models, measured with v0.1.4 at 180 W per chip on English prose, host CPU Ryzen 9 9950X with boost off (4.3 GHz). Decode generates 128 tokens behind a prompt of 512:
+DeepSeek-V4.1-Flash-1214, measured with v0.1.4 at 180 W per chip on English prose, host CPU Ryzen 9 9950X with boost off (4.3 GHz). Decode generates 128 tokens behind a prompt of 512:
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode (tok/s) | J/token |
 |---|---:|---|---:|---:|---:|---:|
-| Muse-Glimmer-1.5-30B (dense) | 30B | S3_K | 6.12 | 202.4 | 16.30 | 11.69 |
-| Ling-3.2-flash | 560B | S2_K, S15_5TRIT | 31.57 | 29.5 | 10.40 | 14.79 |
 | DeepSeek-V4.1-Flash-1214 | 763B | S3_K, S2_K, S15_5TRIT | 31.41 | 41.0 | 7.27 | 20.50 |
 
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
@@ -118,18 +100,18 @@ NemoChonk-Flash splits every expert over the four chips, so all four work on eac
 
 | Model | Packer (`tt_strata.packers`) | Runner (`tt_strata.runners`) | Hugging Face |
 |---|---|---|---|
-| Ling-3.2-air | `transcode_ling32_strata` | `ling32_runner` | [bundle](https://huggingface.co/Xylolabs/Ling-3.2-air-Strata-tt-model) |
-| Ling-3.2-flash | `pack_ling32_flash` | `ling32_flash_runner` | [bundle](https://huggingface.co/Xylolabs/Ling-3.2-flash-Strata-tt-model), [store](https://huggingface.co/Xylolabs/Ling-3.2-flash-Strata) |
-| Qwen3.8-Flash-Next | `pack_qwen38_full` | `qwen38_runner` | [bundle](https://huggingface.co/Xylolabs/Qwen3.8-Flash-Next-Strata-tt-model) |
-| GLM-5.3-Flash, hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | [GLM bundle](https://huggingface.co/Xylolabs/GLM-5.3-Flash-Strata-tt-model), [hydra bundle](https://huggingface.co/Xylolabs/hydra-1-flash-Strata-tt-model) |
-| Mistral 5 Flash Preview (NemoChonk-Flash-422B-A24B-Preview) | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile gdp_bfp8` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
+| Ling-3.2-air | `transcode_ling32_strata` | `ling32_runner` | none |
+| Ling-3.2-flash | `pack_ling32_flash` | `ling32_flash_runner` | none |
+| Qwen3.8-Flash-Next | `pack_qwen38_full` | `qwen38_runner` | none |
+| GLM-5.3-Flash, hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | none |
+| Mistral 5 Flash Preview (NemoChonk-Flash-422B-A24B-Preview) | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile balanced` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
 | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview) | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Strata-tt-model) |
 | DeepSeek-V4.1-Flash-1214 | `pack_deepseek_v41` | `deepseek_v41_runner` | [bundle](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Strata-tt-model), [store](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Strata) |
-| INTELLECT-4 | `pack_intellect4` | `intellect4_runner` | [bundle](https://huggingface.co/Xylolabs/INTELLECT-4-Strata-tt-model) |
-| Muse-Glimmer-1.5-30B | `pack_muse_glimmer` | `glimmer_runner` | [bundle](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-Strata-tt-model) |
-| The last ten rows of the results table | `tt-strata-wave2-pack --model NAME` | `tt-strata-wave2-run --model NAME` | none |
+| INTELLECT-4 | `pack_intellect4` | `intellect4_runner` | none |
+| Muse-Glimmer-1.5-30B | `pack_muse_glimmer` | `glimmer_runner` | [4-bit bundle](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-tt-model) for `tensix-runner` |
+| Ten more models | `tt-strata-wave2-pack --model NAME` | `tt-strata-wave2-run --model NAME` | none |
 
-Each bundle ships `install.sh` and `run.sh`. For the generic runner, `--help` lists the ten model names.
+Each bundle ships `install.sh` and `run.sh`. For the last row, `--help` lists the ten model names.
 
 The NemoChonk-Flash packer requires `--rtn` to pack experts from upstream weights or `--calib-codes DIR` to use
 calibrated experts. [Calibration guide](docs/calibration.md)
