@@ -112,11 +112,15 @@ def _sections(kt, cols, col):
         yield groups * cols + (cols + 1) // 2 + col // 4, col % 4, groups * 20 + 10, 2
 
 
+class InvalidBankCode(ValueError):
+    """A released bank contains an invalid codec or five-trit payload."""
+
+
 def _check_tiles(tiles):
     if (np.any(tiles[..., :205] >= 243)
             or np.any((tiles[..., 204] < 81) | (tiles[..., 204] >= 162))
             or np.any(tiles[..., 205:])):
-        raise ValueError("invalid five-trit bytes or padding (expected consecutive 205-byte tiles)")
+        raise InvalidBankCode("invalid five-trit bytes or padding (expected consecutive 205-byte tiles)")
 
 
 def _unpack_numpy(pages, kt, cols, first_col, width):
@@ -176,7 +180,9 @@ def _transpose_slice(tiles, pages, cols, col0, native):
             raise ValueError("five-trit native buffers must be contiguous")
         if native(tiles.ctypes.data, tiles.nbytes, pages.ctypes.data, pages.nbytes,
                   _LUT.ctypes.data, _LUT.nbytes, kt, cols, col0, width):
-            raise ValueError("invalid five-trit buffer, code bytes, padding, or inverse transpose")
+            # Older native libraries share a failure code. Inspect only failed inputs.
+            _check_tiles(tiles)
+            raise ValueError("invalid five-trit buffer or inverse transpose")
         return
     _check_tiles(tiles)
     for c in range(width):
@@ -222,7 +228,7 @@ class Matrix:
 
     def convert(self, pool, native):
         if not self.enabled:
-            return self.source, self.meta, ()
+            return self.source, self.meta
         image = np.empty((self.source.shape[0], self.pages, self.banks, PAGE_BYTES), dtype=np.uint8)
         raw = self.source.reshape(self.source.shape[0], self.rows, self.banks, self.width)
         def bank(item):
@@ -239,7 +245,10 @@ class Matrix:
                     for width in entry.slices:
                         length = self.kt * width * TILE_BYTES
                         tiles = old[start:start + length].reshape(self.kt, width, TILE_BYTES)
-                        _transpose_slice(tiles, pages, cols, col, native)
+                        try:
+                            _transpose_slice(tiles, pages, cols, col, native)
+                        except InvalidBankCode as exc:
+                            raise InvalidBankCode(f"{self.name} rank {rank} bank {b}: {exc}") from exc
                         start += length
                         col += width
                 for idx in range(int(entry.trits), len(entry.source)):
@@ -249,9 +258,11 @@ class Matrix:
                     if not np.array_equal(dest[at:at + length], old[start:start + length]):
                         raise ValueError("expert blob differs after copying")
             image[rank, :, b] = dest.reshape(self.pages, PAGE_BYTES)
-            return hashlib.sha256(old).digest()
-        digests = tuple(pool.map(bank, self.records.items()))
-        return image.reshape(self.source.shape[0], self.pages, -1), self.meta, digests
+
+        # Drain the iterator so a failed bank is reported before either projection is uploaded.
+        for _ in pool.map(bank, self.records.items()):
+            pass
+        return image.reshape(self.source.shape[0], self.pages, -1), self.meta
 
 
 def _plan(name, data, metadata, ep, core_slices):
@@ -316,6 +327,16 @@ def _plan(name, data, metadata, ep, core_slices):
     return Matrix(data, rebuilt, name, kt, rows, width, banks, plan, (max_size + PAGE_BYTES - 1) // PAGE_BYTES, enabled)
 
 
+def _check_geometry(manifest, ep, arrays, dn_cpb, appended):
+    geometry = (ep["H"], ep["I"], ep["E"], ep["gu_ps"], dn_cpb)
+    revision = SCHEMAS.get(geometry)
+    if (not revision or manifest.get("pack_version") != revision or ep.get("pack_version") != revision
+            or ep.get("act_mode", "swiglu") != "swiglu" or int(ep.get("chips", arrays[0].shape[0])) != 4
+            or ep.get("banks") != 8 or ep.get("group_size") != 128 or manifest.get("group_size") != 128
+            or ep.get("dn_cpb") != dn_cpb or appended or ep.get("sharding", "ep") != "ep"):
+        raise ValueError("outside the validated G128 Ling/DeepSeek EP4 layouts")
+
+
 def prepare(prefix, manifest, ep, arrays, core_slices, *, dn_cpb, appended, codec_issue=None):
     """Validate and build a single EP4 layer before uploading either projection."""
     if not requested():
@@ -324,14 +345,7 @@ def prepare(prefix, manifest, ep, arrays, core_slices, *, dn_cpb, appended, code
     try:
         if codec_issue:
             raise ValueError(f"unverified expert metadata: {codec_issue}")
-        geometry = (ep["H"], ep["I"], ep["E"], ep["gu_ps"], dn_cpb)
-        revision = SCHEMAS.get(geometry)
-        if (not revision or manifest.get("pack_version") != revision or ep.get("pack_version") != revision
-                or ep.get("act_mode", "swiglu") != "swiglu" or int(ep.get("chips", arrays[0].shape[0])) != 4
-                or ep.get("banks") != 8
-                or ep.get("group_size") != 128 or manifest.get("group_size") != 128
-                or ep.get("dn_cpb") != dn_cpb or appended or ep.get("sharding", "ep") != "ep"):
-            raise ValueError("outside the validated G128 Ling/DeepSeek EP4 layouts")
+        _check_geometry(manifest, ep, arrays, dn_cpb, appended)
         if not any(np.any(meta.view("<u4")[..., 0] == CODEC_S15_5TRIT) for meta in arrays[1::2]):
             raise ValueError("no five-trit experts")
         gu = _plan("gu", *arrays[:2], ep, core_slices)
@@ -345,25 +359,18 @@ def prepare(prefix, manifest, ep, arrays, core_slices, *, dn_cpb, appended, code
         cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=min(16, cores)) as pool:
             converted = tuple(p.convert(pool, native) for p in parts)
-        digest = hashlib.sha256(json.dumps([S15_5TRIT_T_LAYOUT, ep], sort_keys=True).encode())
-        for matrix, (_, _, bank_digests), original_meta in zip(parts, converted, arrays[1::2]):
-            digest.update(original_meta)
-            if bank_digests:
-                for bank_digest in bank_digests:
-                    digest.update(bank_digest)
-            else:
-                digest.update(matrix.source)
+    except InvalidBankCode as exc:
+        raise InvalidBankCode(f"{prefix}.bh_ep4.bin: {exc}") from exc
     except (IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
         return arrays, {"trit_fallback": str(exc)}
     schema = {
         "trit_parts": tuple(p.name for p in parts if p.enabled),
         "trit_layout": S15_5TRIT_T_LAYOUT,
         "trit_native": native is not None,
-        "trit_source_digest": digest.hexdigest(),
     }
     print(f"[strata trit] {Path(prefix).name}: {S15_5TRIT_T_LAYOUT} in {perf_counter() - start:.3f}s "
           f"({8 * old_bytes:,} -> {8 * new_bytes:,} weight bytes/chip)", flush=True)
-    return (*converted[0][:2], *converted[1][:2]), schema
+    return (*converted[0], *converted[1]), schema
 
 
 _CPP = Path(__file__).resolve().parents[1] / "cpp"
@@ -577,6 +584,9 @@ def _validate_declarations(image):
         dn = raw if dn is None else dn
     for part, table, declared in zip(("gu", "dn"), image.arrays[1::2], (gu, dn), strict=True):
         codes = table.reshape(4, experts, banks, 64).view("<u4")[..., 0]
+        invalid = codes[~np.isin(codes, (*CODEC_NAME, SKIP))]
+        if invalid.size:
+            raise InvalidBankCode(f"{image.prefix}.bh_ep4.bin: invalid {part} codec {int(invalid[0])}")
         if not np.all(codes == codes[..., :1]):
             raise ValueError(f"{part} expert codec differs across its banks")
         _assert_declared(codes[..., 0], declared, part)
@@ -586,6 +596,8 @@ def try_upload_image(device, image, **options):
     """Try the converted EP4 upload. The stock loader retains the same mapping."""
     try:
         return upload_image(device, image, require_conversion=True, **options), {}
+    except InvalidBankCode:
+        raise
     except Exception as exc:
         return None, stock_notice(image.prefix, str(exc))
 
@@ -614,9 +626,12 @@ def upload_image(device, image, *, rank=None, alloc_inv_sxd=False, max_banks=Non
         try:
             if device.arch() != ttnn.Arch.BLACKHOLE:
                 raise ValueError("requires Blackhole")
+            _check_geometry(image.manifest, meta, arrays, dn_cpb, appended=False)
             _validate_declarations(image)
             for family, _ in _OPERATIONS:
                 _overlay(family)
+        except InvalidBankCode:
+            raise
         except (AttributeError, IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
             schema = {"trit_fallback": str(exc)}
         else:
