@@ -82,8 +82,8 @@ def check_device_pages(tensor, pages, banks):
 
 def page_count(kt, cols):
     groups, tail = divmod(kt, 20)
-    if tail not in (0, 8, 12):
-        raise ValueError(f"unsupported five-trit K={kt}")
+    if kt <= 0 or cols <= 0 or tail not in (0, 8, 12):
+        raise ValueError(f"unsupported five-trit geometry K={kt}, columns={cols}")
     return groups * cols + ((cols + 1) // 2 if tail else 0) + ((cols + 3) // 4 if tail == 12 else 0)
 
 
@@ -629,3 +629,41 @@ def upload_image(device, image, *, rank=None, alloc_inv_sxd=False):
             ttnn.deallocate(tensor)
         raise
     return dict(pack, per_chip_bytes=weight_bytes, total_bytes=weight_bytes * chips)
+
+
+def runner_bindings():
+    """Explicit entry points for an isolated Ling/DeepSeek benchmark process."""
+    from tt_strata.kernels import strata_moe as moe
+    from tt_strata.kernels import strata_moe_prefill as pre
+
+    stock_load = moe.pack_layer_from_mixed_store
+
+    def load(device, prefix, **options):
+        if not requested():
+            return stock_load(device, prefix, **options)
+        dimensions = tuple(options.get(name) for name in ("H", "I", "E", "gu_ps", "dn_cpb"))
+        dn_cpb = int(os.environ.get("STRATA_DN_CPB", dimensions[-1] or 10))
+        geometry = (*dimensions[:-1], dn_cpb)
+        if (geometry not in SCHEMAS or options.get("chips") != 4 or options.get("extra_bfp4_experts")
+                or not options.get("use_ep_sidecar", True) or options.get("max_banks") not in (None, 8)
+                or options.get("act_mode") not in (None, "swiglu")):
+            stock_notice(prefix, "outside the validated G128 Ling/DeepSeek EP4 layouts")
+            return stock_load(device, prefix, **options)
+        try:
+            image = read_image(prefix)
+            if tuple(image.geometry.values()) != geometry or image.sidecar.get("pack_version") != SCHEMAS[geometry]:
+                raise ValueError("released sidecar geometry or version differs")
+        except (IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
+            stock_notice(prefix, str(exc))
+            return stock_load(device, prefix, **options)
+        return upload_image(device, image, alloc_inv_sxd=options.get("alloc_inv_sxd", True))
+
+    decode = _bind(moe.moe_layer, gate_up=gate_up, down=down)
+    ep_decode = _bind(moe.moe_layer_ep, moe_layer=decode)
+    prefill = _bind(pre.moe_prefill_mckp_ep, _gate_up_mckp_batch=gate_up_batch, _down_mckp_batch=down_batch)
+    return (
+        (moe, "pack_layer_from_mixed_store", load),
+        (moe, "moe_layer", decode),
+        (moe, "moe_layer_ep", ep_decode),
+        (pre, "moe_prefill_mckp_ep", prefill),
+    )

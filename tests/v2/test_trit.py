@@ -305,3 +305,18 @@ def test_compose_all_four_v2_sources():
             assert "strata_trit::" in source and "// @trit" not in source
         if stem.endswith("GU"):
             assert "static_assert(KT % 20u != 12u," in source
+
+
+@pytest.mark.parametrize(("kt", "cols"), [(0, 2), (36, 2), (40, 0)])
+def test_reject_invalid_page_geometry(kt, cols):
+    with pytest.raises(ValueError, match="unsupported five-trit geometry"):
+        trit.page_count(kt, cols)
+
+
+def test_reject_wrong_pack_revision_without_opening_it(expert_image):
+    manifest, ep, arrays, slices = expert_image
+    ep["pack_version"] = "old-four-runs"
+    packed, metadata = trit.prepare("unused.mckp", manifest, ep, arrays, slices,
+                                    dn_cpb=4, appended=False)
+    assert packed is arrays
+    assert metadata == {"trit_fallback": "outside the validated G128 Ling/DeepSeek EP4 layouts"}
