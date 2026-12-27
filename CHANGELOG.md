@@ -18,6 +18,9 @@
   a template use the packaged copy, and new stores include it.
 - DeepSeek-V4.1-Flash-1214 and Ling-3.2-flash support tool calls and explicit
   thinking. Thinking remains off by default.
+- Native chat orders tool results by call ID before rendering and returns
+  HTTP 400 for IDs outside the preceding assistant turn. Results without an ID
+  keep their positions.
 - Malformed chat requests and prompts that leave no room for an answer return
   HTTP 400. Native chat responses report `length` when generation hits its cap.
 

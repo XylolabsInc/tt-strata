@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 import json
+import os
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,10 @@ import pytest
 
 @pytest.fixture(params=["intellect4", "deepseek", "ling", "glimmer", "nemochonk"])
 def chat_http(request, monkeypatch):
+    return _chat_http(request.param, monkeypatch)
+
+
+def _chat_http(model, monkeypatch, tokenizer=None):
     pytest.importorskip("jinja2")
     from tt_strata.runners import (
         deepseek_v41_runner,
@@ -40,27 +45,38 @@ def chat_http(request, monkeypatch):
     def prompt_ids(*args, **kwargs):
         return [42] * host.prompt_tokens
 
-    tok = Mock(eos_token_id=1, eos_id=2, decode=Mock(return_value="answer"))
+    if tokenizer is None:
+        tok = Mock(eos_token_id=1, eos_id=2, decode=Mock(return_value="answer"))
+        tok.parse_chat.return_value = {"role": "assistant", "content": "answer", "reasoning_content": None}
+        tok.convert_tokens_to_ids.return_value = [200022, 200023, 200007]
+        tok.apply_chat_template.side_effect = tok.encode_messages.side_effect = prompt_ids
+        stop = 1
+        output = [42]
+    else:
+        tok = tokenizer
+        host.max_seq = 4096
+        stop = tok.eos_id if model == "nemochonk" else tok.eos_token_id
+        output = [stop]
     server.tokenizer = tok
-    tok.parse_chat.return_value = {"role": "assistant", "content": "answer", "reasoning_content": None}
-    tok.convert_tokens_to_ids.return_value = [200022, 200023, 200007]
-    tok.apply_chat_template.side_effect = tok.encode_messages.side_effect = prompt_ids
-    chat = Mock(render=Mock(side_effect=prompt_ids), parse=Mock(return_value=({"content": "answer"}, "length")))
-    host.generate.side_effect = lambda ids, **kwargs: ([42], {"prompt_tokens": len(ids), "gen_tokens": 1})
-    if request.param == "intellect4":
+    host.generate.side_effect = lambda ids, **kwargs: (output, {"prompt_tokens": len(ids), "gen_tokens": 1})
+    if model == "intellect4":
+        if tokenizer is None:
+            chat = Mock(render=Mock(side_effect=prompt_ids), parse=Mock(return_value=({"content": "answer"}, "length")))
+        else:
+            chat = intellect4_runner.Intellect4Format(tok)
         args = SimpleNamespace(host="localhost", port=0, max_new_tokens=128, model_id="model")
-        intellect4_runner.run_server(host, chat, {1}, args)
-    elif request.param == "deepseek":
+        intellect4_runner.run_server(host, chat, {stop}, args)
+    elif model == "deepseek":
         deepseek_v41_runner._serve_openai(host, tok, "model", "localhost", 0)
-    elif request.param == "ling":
+    elif model == "ling":
         def generate(_host, ids, max_new, eos):
             tokens, _ = host.generate(ids, max_new_tokens=max_new, eos_ids=eos)
             return tokens, [], 0.0
 
         monkeypatch.setattr(ling32_flash_runner, "_generate", generate)
-        ling32_flash_runner._serve_openai(host, tok, {1}, "model", "localhost", 0)
-    elif request.param == "glimmer":
-        glimmer_runner.run_server(host, tok, {1}, "model", "localhost", 0)
+        ling32_flash_runner._serve_openai(host, tok, {stop}, "model", "localhost", 0)
+    elif model == "glimmer":
+        glimmer_runner.run_server(host, tok, {stop}, "model", "localhost", 0)
     else:
         nemochonk_runner.run_server(host, tok, "model", "localhost", 0)
 
@@ -79,6 +95,90 @@ def chat_http(request, monkeypatch):
         return *statuses[0], json.loads(handler.wfile.getvalue())
 
     return send, host, server
+
+
+@pytest.fixture(scope="module", params=[
+    ("intellect4", "INTELLECT4_ASSETS"), ("deepseek", "DEEPSEEK_V41_ASSETS"), ("ling", "LING32_FLASH_ASSETS"),
+    ("glimmer", "GLIMMER_ASSETS"), ("nemochonk", "NEMOCHONK_TOKENIZER"),
+], ids=lambda item: item[0])
+def published_chat_tokenizer(request):
+    model, env = request.param
+    assets = os.environ.get(env)
+    if not assets:
+        pytest.skip(f"Set {env} to the published tokenizer assets")
+    if model == "nemochonk":
+        from tt_strata.runners.nemochonk_runner import TekkenV15Tokenizer
+
+        return model, TekkenV15Tokenizer(assets)
+    transformers = pytest.importorskip("transformers")
+    return model, transformers.AutoTokenizer.from_pretrained(assets, local_files_only=True, trust_remote_code=False)
+
+
+WEATHER_TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
+}}}]
+
+
+def _weather_turn(cities):
+    calls, results = [], []
+    for city, temperature in cities:
+        call_id = f"call_{city.lower()}"
+        calls.append({"id": call_id, "type": "function", "function": {
+            "name": "get_weather", "arguments": json.dumps({"city": city}),
+        }})
+        results.append({"role": "tool", "tool_call_id": call_id, "content": f"{city}: {temperature} C"})
+    messages = [{"role": "user", "content": "Check the weather."}, {"role": "assistant", "tool_calls": calls}]
+    return messages, results
+
+
+def test_tool_result_order_leaves_an_unlinked_result_in_its_slot():
+    from tt_strata.runners.chat_requests import order_tool_results
+
+    messages, (seoul, osaka, oslo) = _weather_turn([("Seoul", 22), ("Osaka", 11), ("Oslo", -3)])
+    del osaka["tool_call_id"]
+    history = [*messages, oslo, osaka, seoul]
+    assert order_tool_results(history) == [*messages, seoul, osaka, oslo]
+    assert history[-3:] == [oslo, osaka, seoul]
+
+
+@pytest.mark.chat_reference
+@pytest.mark.parametrize("idless", [None, "missing", "null"], ids=["all-ids", "missing-id", "null-id"])
+def test_published_native_formats_restore_tool_call_order(published_chat_tokenizer, monkeypatch, idless):
+    model, tokenizer = published_chat_tokenizer
+    send, host, _ = _chat_http(model, monkeypatch, tokenizer)
+    cities = [("Seoul", 22), ("Oslo", -3)]
+    if idless:
+        cities.append(("Tokyo", 11))
+    messages, results = _weather_turn(cities)
+    if idless:
+        results[-1]["name"] = "get_weather"
+        if idless == "missing":
+            del results[-1]["tool_call_id"]
+        else:
+            results[-1]["tool_call_id"] = None
+
+    code, _, body = send({"messages": [*messages, results[1], results[0], *results[2:]], "tools": WEATHER_TOOLS})
+    assert code == 200, body
+    prompt_ids = host.generate.call_args.args[0]
+    rendered = tokenizer.decode(prompt_ids)
+    positions = [rendered.index(result["content"]) for result in results]
+    assert positions == sorted(positions)
+    assert send({"messages": [*messages, *results], "tools": WEATHER_TOOLS})[0] == 200
+    assert host.generate.call_args.args[0] == prompt_ids
+
+
+@pytest.mark.chat_reference
+@pytest.mark.parametrize("wrong_id", ["unregistered", "call_seoul"])
+def test_published_native_formats_reject_ids_outside_the_turn(published_chat_tokenizer, monkeypatch, wrong_id):
+    model, tokenizer = published_chat_tokenizer
+    send, host, _ = _chat_http(model, monkeypatch, tokenizer)
+    first, results = _weather_turn([("Seoul", 22)])
+    second, (result,) = _weather_turn([("Oslo", -3)])
+    history = [*first, *results, *second, {**result, "tool_call_id": wrong_id}]
+    code, locked, body = send({"messages": history, "tools": WEATHER_TOOLS})
+    assert code == 400 and not locked
+    assert wrong_id in body["error"] and "preceding assistant turn" in body["error"]
+    host.generate.assert_not_called()
 
 
 @pytest.mark.parametrize(("payload", "field"), [

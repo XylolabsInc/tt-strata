@@ -189,6 +189,16 @@ def _result_turns():
     ]
 
 
+def test_nemochonk_orders_results_for_grouped_assistant_messages(tekken):
+    tok = TekkenV15Tokenizer(tekken)
+    turn = _tool_turn()
+    first, second = turn["tool_calls"]
+    messages = [{"role": "user", "content": "Check both."},
+                {**turn, "tool_calls": [first]}, {"role": "assistant", "tool_calls": [second]}, *_result_turns()]
+    prompt = tok.decode(tok.encode_messages(messages, tools=TOOLS))
+    assert prompt.endswith('[TOOL_RESULTS]Open at 09:00[/TOOL_RESULTS][TOOL_RESULTS]{"early":true}[/TOOL_RESULTS]')
+
+
 def test_nemochonk_tool_round_trip_uses_wire_ids_but_encodes_results_in_call_order(nemo_http):
     send, tok, host = nemo_http
     user = {"role": "user", "content": "Check both."}

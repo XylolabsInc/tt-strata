@@ -36,8 +36,8 @@ from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
-    REQUEST_ERRORS, TEXT_PARTS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
-    template_options, tool_arguments, validate_tools,
+    REQUEST_ERRORS, TEXT_PARTS, completion_budget, order_tool_results, read_request, request_effort, request_max_tokens,
+    request_messages, template_options, tool_arguments, validate_tools,
 )
 from .decode_options import enable_measured
 from .nemochonk_memory import (
@@ -265,12 +265,12 @@ class TekkenV15Tokenizer:
         return ids, call_ids
 
     def _encode_tool_results(self, messages: list[dict], call_ids: list[str]) -> list[int]:
-        results = {message.get("tool_call_id"): message for message in messages}
-        if set(results) != set(call_ids) or len(results) != len(messages):
+        result_ids = [message["tool_call_id"] for message in messages if message.get("tool_call_id") is not None]
+        if len(messages) != len(call_ids) or len(set(result_ids)) != len(result_ids):
             raise ValueError("NemoChonk requires one tool result for each preceding tool call ID")
         ids = []
-        for call_id in call_ids:
-            ids.extend([self.special_str_to_id["[TOOL_RESULTS]"], *self._encode_chat_group([results[call_id]]),
+        for message in messages:
+            ids.extend([self.special_str_to_id["[TOOL_RESULTS]"], *self._encode_chat_group([message]),
                         self.special_str_to_id["[/TOOL_RESULTS]"]])
         return ids
 
@@ -283,6 +283,7 @@ class TekkenV15Tokenizer:
             raise ValueError(f"Unsupported NemoChonk reasoning_effort {effort!r}")
         functions = validate_tools(tools)
         self._validate_roles(messages)
+        messages = order_tool_results(messages, group_assistants=True)
         ids = [self.bos_id]
         first_user = True
         pending_calls = []

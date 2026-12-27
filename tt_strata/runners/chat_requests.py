@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from itertools import groupby
 
 REQUEST_ERRORS = (TypeError, ValueError, KeyError, OverflowError, RecursionError)
 CHAT_ROLES = ("system", "developer", "user", "assistant", "tool")
@@ -109,6 +110,41 @@ def tool_arguments(value, path: str) -> dict:
     return value
 
 
+def order_tool_results(
+    messages: list[dict], *, group_assistants: bool = False, omit_mixed_result_ids: bool = False,
+) -> list[dict]:
+    ordered = []
+    call_order = {}
+    for role, items in groupby(messages, key=lambda message: message.get("role")):
+        group = list(items)
+        if role == "tool":
+            slots = []
+            for index, result in enumerate(group):
+                call_id = result.get("tool_call_id")
+                if call_id is None:
+                    continue
+                if call_id not in call_order:
+                    raise ValueError(
+                        f"Tool result tool_call_id {call_id!r} does not match a call in the preceding assistant turn"
+                    )
+                slots.append(index)
+            # Results without IDs keep their original positions.
+            results = sorted((group[index] for index in slots), key=lambda result: call_order[result["tool_call_id"]])
+            omit_ids = omit_mixed_result_ids and len(slots) != len(group)
+            for index, result in zip(slots, results, strict=True):
+                if omit_ids:
+                    result = {key: value for key, value in result.items() if key != "tool_call_id"}
+                group[index] = result
+        call_order = {}
+        if role == "assistant":
+            for assistant in group if group_assistants else group[-1:]:
+                for call in assistant.get("tool_calls") or []:
+                    if call_id := call.get("id"):
+                        call_order.setdefault(call_id, len(call_order))
+        ordered.extend(group)
+    return ordered
+
+
 def normalize_tool_history(messages: list[dict]) -> list[dict]:
     normalized = []
     for i, message in enumerate(messages):
@@ -124,9 +160,12 @@ def normalize_tool_history(messages: list[dict]) -> list[dict]:
     return normalized
 
 
-def template_ids(tokenizer, messages: list[dict], *, tools: list[dict] | None = None, **options) -> list[int]:
+def template_ids(
+    tokenizer, messages: list[dict], *, tools: list[dict] | None = None, omit_mixed_result_ids: bool = False, **options,
+) -> list[int]:
     if tools:
         options["tools"] = tools
+    messages = order_tool_results(messages, omit_mixed_result_ids=omit_mixed_result_ids)
     return tokenizer.apply_chat_template(
         normalize_tool_history(messages), tokenize=True, return_dict=False, add_generation_prompt=True, **options,
     )

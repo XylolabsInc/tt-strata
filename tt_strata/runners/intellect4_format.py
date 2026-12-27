@@ -12,7 +12,15 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
-from .chat_requests import JSON_TYPES, request_thinking, schema_types, template_options, tool_arguments, validate_tools
+from .chat_requests import (
+    JSON_TYPES,
+    order_tool_results,
+    request_thinking,
+    schema_types,
+    template_options,
+    tool_arguments,
+    validate_tools,
+)
 from .generation_config import load_stop_ids
 
 BOS = "<｜begin▁of▁sentence｜>"
@@ -140,6 +148,7 @@ class Intellect4Format:
         if not isinstance(messages, list) or not messages or any(not isinstance(m, Mapping) for m in messages):
             raise ValueError("Expected a nonempty array of message objects")
         validate_tools(tools)
+        messages = order_tool_results(messages)
         budget = _depth_budget(depth)
         ids = [self.bos]
 

@@ -71,8 +71,10 @@ ANS7 = [
 def _encode_chat(
     tok, msgs: list[dict], *, enable_thinking: bool = False, reasoning_effort=None, tools: list[dict] | None = None,
 ) -> list[int]:
+    # The maker's template sorts on IDs again and can move results without IDs.
     return template_ids(
-        tok, msgs, tools=tools, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
+        tok, msgs, tools=tools, omit_mixed_result_ids=True,
+        enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
     )
 
 

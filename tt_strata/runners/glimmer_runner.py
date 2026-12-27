@@ -34,6 +34,7 @@ from .chat_requests import (
     REQUEST_ERRORS,
     completion_budget,
     normalize_tool_history,
+    order_tool_results,
     read_request,
     request_effort,
     request_max_tokens,
@@ -123,7 +124,8 @@ class GlimmerStore:
 
 
 def _chat_ids(tok, msgs: list[dict], **options) -> list[int]:
-    out = tok.apply_chat_template(msgs, add_generation_prompt=True, **options)
+    msgs = order_tool_results(msgs)
+    out = tok.apply_chat_template(normalize_tool_history(msgs), add_generation_prompt=True, **options)
     if isinstance(out, list):
         return [int(x) for x in out]
     if hasattr(out, "input_ids"):
@@ -979,7 +981,7 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
                 check_tool_names(functions)
                 effort = request_effort(body, template_options(body), ("low", "medium", "high", "xhigh"))
                 options = {} if effort is None else {"reasoning_effort": effort}
-                pids = _chat_ids(tok, normalize_tool_history(msgs), tools=tools, **options)
+                pids = _chat_ids(tok, msgs, tools=tools, **options)
                 max_toks = completion_budget(len(pids), host.max_seq, max_toks)
             except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
