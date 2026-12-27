@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from tt_strata.format.mckp_metadata import MAX_PREFILL_BUCKETS, MAX_PREFILL_TOKENS, mckp_bucket_capacity
 from tt_strata.format.tensix_format import (
     CODEC_BFP4_R,
     CODEC_S2K,
@@ -51,16 +52,8 @@ S15_5TRIT_DB = 208
 
 BLACKHOLE_GRID_CORES = 110
 BLACKHOLE_WORKER_L1_BYTES = 1_530_976
-MAX_PREFILL_BUCKETS = 768
 MAX_PREFILL_EXPERTS = 576
-MAX_PREFILL_TOKENS = 512
 DN_SCALE_STG_BYTES = 6144
-
-
-def mckp_bucket_capacity(local_experts: int, k: int, padded_rows: int) -> int:
-    """Workspace shape shared by all prompts of the same padded length."""
-    need = local_experts + (padded_rows * k) // TILE + 8
-    return min(MAX_PREFILL_BUCKETS, ((need + 15) // 16) * 16)
 
 
 def align64(n: int) -> int:
@@ -1677,10 +1670,11 @@ def upload_packed_layer(
 
     decode_only = int(m.get("mckp_decode_only", 0))
     gu_declared = m.get("codecs")
-    routed_codecs = validate_banked_codecs(
+    routed_codecs, local_experts = validate_banked_codecs(
         packed["gu_meta"], packed["dn_meta"], label=f"Strata {sharding} image",
         experts=E, banks=banks, chips=chips, decode_only=decode_only, sharding=sharding,
         gu_declared=gu_declared, dn_declared=m.get("codecs_dn", gu_declared),
+        batched_prefill=os.environ.get("STRATA_BATCHED_PREFILL", "1") != "0",
     )
 
     import ttnn
@@ -1743,7 +1737,7 @@ def upload_packed_layer(
     return {
         "sharding": sharding,
         "E": E,
-        "E_loc": E if sharding == "tp4_i" else (E // chips),
+        "E_loc": E if sharding == "tp4_i" else local_experts,
         "chips": chips,
         "H": H,
         "I": I_loc,

@@ -1441,8 +1441,10 @@ def pack_layer_from_bfp4_store(
             gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
             from tt_strata.format.mckp_metadata import validate_banked_codecs
 
-            routed_codecs = validate_banked_codecs(gum_arr, dnm_arr, label=str(bfp4_ep_bin), experts=E,
-                                                  banks=banks, chips=chips)
+            routed_codecs, local_experts = validate_banked_codecs(
+                gum_arr, dnm_arr, label=str(bfp4_ep_bin), experts=E, banks=banks, chips=chips,
+                batched_prefill=os.environ.get("STRATA_BATCHED_PREFILL", "1") != "0",
+            )
             if routed_codecs != {CODEC_BFP4_R}:
                 raise ValueError(f"{bfp4_ep_bin}: expected a BFP4_R-only image")
             E_tot = E
@@ -1467,8 +1469,11 @@ def pack_layer_from_bfp4_store(
             ttnn.synchronize_device(device)
             del raw_ep, gum_arr, dnm_arr
             per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + E_tot * I * 2
+            if local_experts > E // chips:
+                # Preserve the bucket bound if a decode-only image is later used in prefill.
+                local_experts += E_tot - E
             return {
-                "E": E_tot, "E_loc": E // chips, "chips": chips, "H": H, "I": I, "banks": banks,
+                "E": E_tot, "E_loc": local_experts, "chips": chips, "H": H, "I": I, "banks": banks,
                 "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
                 "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
                 "inv_sxd": inv_sxd_dev, "is_bfp4_only": True, "inv_sxd_unit": True, "routed_codecs": routed_codecs,
@@ -1923,9 +1928,10 @@ def pack_layer_from_mixed_store(
             gu_declared = epm.get("codecs")
             if gu_declared is None:
                 gu_declared = record_codec_declaration(records, E, label=str(meta_path))
-            routed_codecs = validate_banked_codecs(
+            routed_codecs, local_experts = validate_banked_codecs(
                 gum_arr, dnm_arr, label=str(bh_ep_bin), experts=E, banks=banks, chips=chips,
                 gu_declared=gu_declared, dn_declared=epm.get("codecs_dn", gu_declared),
+                batched_prefill=os.environ.get("STRATA_BATCHED_PREFILL", "1") != "0",
             )
             E_tot = E
             if extra_bfp4_experts:
@@ -1965,7 +1971,7 @@ def pack_layer_from_mixed_store(
             del raw_ep, gum_arr, dnm_arr
             per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + (E_tot * I * 2 if alloc_inv_sxd else 0)
             return {
-                "E": E_tot, "E_loc": E // chips, "chips": chips, "H": H, "I": I, "banks": banks,
+                "E": E_tot, "E_loc": local_experts, "chips": chips, "H": H, "I": I, "banks": banks,
                 "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
                 "gu": gu_dev, "gu_meta": gu_meta_dev, "dn": dn_dev, "dn_meta": dn_meta_dev,
                 "inv_sxd": inv_sxd_dev, "inv_sxd_unit": True, "act_mode": mode,

@@ -64,9 +64,9 @@ def _bucket_upper_bound(P, assignments):
     global_experts = int(P["E"])
     chips = int(P.get("chips", 1))
     local = int(P.get("E_loc", global_experts))
-    # EP packs distribute base experts evenly. Appended experts can all land
-    # on one rank. TP4_I reports E_loc = E since all experts live on each rank.
-    local += max(0, global_experts - local * chips)
+    # Appended experts can all land on one rank, even for an uneven decode-only
+    # EP image whose E_loc records the actual largest routed expert count.
+    local += max(int(P.get("mckp_decode_only", 0)), global_experts - local * chips)
     active = min(local, global_experts, assignments)
     return active + (assignments - active) // TILE
 
@@ -430,9 +430,7 @@ def moe_prefill_bfp4_ep(
     if h128 is None:
         h128 = sm.fwht128_matrix(dev)
 
-    # Worst-case local buckets (every local expert gets >=1 bucket + ceiling overflow):
-    max_buckets = min(768, E_loc + (t_pad * k) // TILE + 8)  # from the padded length, because it sets kernel arguments
-    max_buckets = min(768, ((max_buckets + 15) // 16) * 16)
+    max_buckets = mckp_bucket_capacity(E_loc, k, t_pad)
 
     hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
     x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)

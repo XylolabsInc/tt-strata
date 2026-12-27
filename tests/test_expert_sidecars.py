@@ -279,6 +279,36 @@ def test_nemochonk_flash_projection_codec_sidecars(tmp_path, monkeypatch, caplog
     assert "gate/up codec list disagrees" in caplog.text
 
 
+def test_legacy_mixed_images_load_with_fast_unpack_off(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
+    monkeypatch.setenv("STRATA_BATCHED_PREFILL", "0")
+    monkeypatch.setenv("STRATA_DN_CPB", "1")
+    H, I = 512, 2048
+    gu_codecs = [0, 1, 2, 3, 4, 2, 3, 0]
+    dn_codecs = gu_codecs[1:] + gu_codecs[:1]
+
+    def projections(codecs, rows, cols):
+        return [dict(codec=codec, w=torch.full((rows, cols), 0.125)) if codec == 0 else
+                dict(codec=codec, q=torch.ones(rows, cols, dtype=torch.int8), scales=torch.ones(rows, cols // 64))
+                for codec in codecs]
+
+    gu = projections(gu_codecs, 2 * I, H)
+    dn = projections(dn_codecs, H, I)
+    kw = dict(H=H, I_full=I, dn_cpb=1, act_mode="swiglu", workers=1)
+    prefix = tmp_path / "legacy.mckp"
+    ep = tp4i.build_ep_slice_rank_buffers(gu, dn, n_slices=4, **kw)[0]
+    ep["meta"].pop("codecs_dn")  # Legacy manifests may describe only the gate/up projection.
+    binary, manifest = tp4i.write_tp4i_sidecar(prefix, ep)
+    binary.rename(Path(f"{prefix}.bh_ep4.bin"))
+    manifest.rename(Path(f"{prefix}.bh_ep4.json"))
+    assert assert_ep_load(prefix, read_header(prefix), group_size=64)["routed_codecs"] == set(gu_codecs)
+    assert "down codec list disagrees" in caplog.text
+
+    split = tp4i.build_tp4i_rank_buffers(gu, dn, **kw)
+    tp4i.write_tp4i_sidecar(prefix, split)
+    assert assert_tp4i_load(prefix, set(gu_codecs), monkeypatch)["codecs_dn"] == dn_codecs
+
+
 def test_nemochonk_nano_native_bfp8_sidecar(tmp_path, monkeypatch):
     h, i, e, layer = 256, 512, 4, 3
     source, root = tmp_path / "source", tmp_path / "store"
