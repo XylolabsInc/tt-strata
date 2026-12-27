@@ -90,6 +90,23 @@ def test_native_incomplete_tool_call_is_held_and_unregistered_tools_are_ignored(
     assert "tool_calls" not in reply
 
 
+def test_ling_generation_itself_reserves_a_context_position():
+    from unittest.mock import Mock
+
+    from tt_strata.runners.ling32_flash_runner import _generate
+
+    host = Mock(max_seq=4)
+    host.prefill.return_value = (19, None)
+    ids, _, _ = _generate(host, [4, 5, 6], 8, {STOP})
+    assert ids == [19]
+    host.decode.assert_not_called()
+
+    host.prefill.reset_mock()
+    with pytest.raises(ValueError, match="leaves no room"):
+        _generate(host, [4, 5, 6, 7], 8, {STOP})
+    host.prefill.assert_not_called()
+
+
 @pytest.mark.chat_reference
 @pytest.mark.parametrize(("model", "ling", "markup"), [("DEEPSEEK_V41", False, DSML), ("LING32_FLASH", True, LING)])
 def test_published_native_tokenizer_encodes_the_tool_round_trip(model, ling, markup):
@@ -99,7 +116,7 @@ def test_published_native_tokenizer_encodes_the_tool_round_trip(model, ling, mar
     from tt_strata.runners import deepseek_v41_runner, ling32_flash_runner
 
     transformers = pytest.importorskip("transformers")
-    tokenizer = transformers.AutoTokenizer.from_pretrained(Path(assets), local_files_only=True)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(Path(assets), local_files_only=True, trust_remote_code=False)
     tools = [{"type": "function", "function": {"name": name, **spec}} for name, spec in FUNCTIONS.items()]
     encode = ling32_flash_runner._encode_chat if ling else deepseek_v41_runner._encode_chat
     parser = NativeChatReply(tokenizer, ling=ling)

@@ -157,18 +157,67 @@ def test_native_template_gets_explicit_thinking_tools_and_wire_history(chat_http
     assert send({"messages": messages, "chat_template_kwargs": {"enable_thinking": "false"}})[0] == 400
 
 
+@pytest.mark.parametrize(("chat_http", "markup"), [
+    ("deepseek", (
+        '<｜DSML｜ calls><｜DSML｜ invoke name="weather">'
+        '<｜DSML｜ parameter name="city" string="true">서울</｜DSML｜ parameter>'
+        '</｜DSML｜ invoke></｜DSML｜ calls>'
+    )),
+    ("ling", "<tool_call>weather\n<arg_key>city</arg_key><arg_value>서울</arg_value></tool_call>"),
+], indirect=["chat_http"])
+def test_native_http_round_trips_the_returned_call_id_and_arguments(chat_http, markup):
+    send, host, server = chat_http
+    tok = server.tokenizer
+    begin, end, _ = tok.convert_tokens_to_ids.return_value
+    tok.decode.side_effect = lambda ids, **_: {51: "Check.", 52: markup, 53: "Rain."}[ids[0]]
+
+    def generate(ids, **_):
+        return emitted, {"prompt_tokens": len(ids), "gen_tokens": len(emitted)}
+
+    emitted = [begin, 51, end, 52, 1]
+    host.generate.side_effect = generate
+    tools = [{"type": "function", "function": {"name": "weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}},
+    }}}]
+    messages = [{"role": "user", "content": "Check the weather."}]
+    status, _, response = send({"messages": messages, "tools": tools, "enable_thinking": True})
+    assert status == 200
+    choice = response["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assistant = choice["message"]
+    assert assistant["reasoning_content"] == "Check." and assistant["content"] == ""
+    call, = assistant["tool_calls"]
+    assert call["function"]["name"] == "weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "서울"}
+
+    emitted = [53, 1]
+    result = {"role": "tool", "tool_call_id": call["id"], "content": "Rain."}
+    status, _, response = send({"messages": [*messages, assistant, result], "tools": tools})
+    assert status == 200 and response["choices"][0]["message"]["content"] == "Rain."
+    rendered_history = tok.apply_chat_template.call_args.args[0]
+    assert rendered_history[-1] == result
+    assert rendered_history[-2]["tool_calls"][0]["function"]["arguments"] == {"city": "서울"}
+
+
 @pytest.mark.parametrize("chat_http", ["deepseek", "ling", "glimmer"], indirect=True)
-@pytest.mark.parametrize("error_type", ["TypeError", "TemplateError"])
-def test_native_template_error_is_a_400_after_one_render(chat_http, error_type):
+@pytest.mark.parametrize("error", [TypeError, AttributeError, IndexError, "jinja"])
+def test_native_template_error_is_a_400_after_one_render(chat_http, error):
     from jinja2 import TemplateError
 
     send, host, server = chat_http
     template = server.tokenizer.apply_chat_template
-    template.side_effect = (TypeError if error_type == "TypeError" else TemplateError)("bad template")
+    template.side_effect = (TemplateError if error == "jinja" else error)("bad template")
     code, locked, body = send({"messages": [{"role": "user", "content": "Hi"}]})
     assert (code, locked, body) == (400, False, {"error": "bad template"})
     template.assert_called_once()
     host.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("chat_http", ["glimmer"], indirect=True)
+def test_muse_http_passes_low_effort_to_the_template(chat_http):
+    send, _, server = chat_http
+    assert send({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "low"})[0] == 200
+    assert server.tokenizer.apply_chat_template.call_args.kwargs["reasoning_effort"] == "low"
 
 
 @pytest.mark.parametrize("options", [
