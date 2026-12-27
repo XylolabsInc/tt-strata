@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -10,12 +11,52 @@ from types import SimpleNamespace
 
 import pytest
 
-from tt_strata.runners.intellect4_format import Intellect4Format
+from tt_strata.runners.intellect4_format import BOS, EOS, RETURN, Intellect4Format
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = Path(os.environ.get("INTELLECT4_ASSETS", ROOT.parent / "given"))
 CASES = json.loads((ROOT / "cases.json").read_text())["cases"]
 TEMPLATE = (ROOT / "chat_template.jinja").read_text()
+
+
+class SmallIntellect4Tokenizer:
+    eos_token_id = 1
+    all_special_ids = (0, 1, 2)
+
+    def __init__(self):
+        self._tokens = {BOS: 0, EOS: 1, "<｜▁pad▁｜>": 2, RETURN: 128016}
+        for i, name in enumerate(("environment", "system", "user", "tool", "name", "content", "metadata", "arg")):
+            self._tokens[f"<｜{name}｜>"] = 128000 + 2 * i
+            self._tokens[f"</｜{name}｜>"] = 128001 + 2 * i
+        self._labels = {index: label for label, index in self._tokens.items()}
+        self._pattern = re.compile("(" + "|".join(map(re.escape, self._tokens)) + ")")
+        self.added_tokens_decoder = {index: SimpleNamespace(special=True) for index in self._labels}
+
+    def convert_tokens_to_ids(self, text):
+        return self._tokens.get(text)
+
+    def encode(self, text, *, add_special_tokens=False, split_special_tokens=False):
+        # Use published control IDs and a disjoint range for plain Unicode text.
+        if split_special_tokens:
+            return [1_000_000 + ord(char) for char in text]
+        ids = []
+        for part in self._pattern.split(text):
+            if part in self._tokens:
+                ids.append(self._tokens[part])
+            else:
+                ids.extend(1_000_000 + ord(char) for char in part)
+        return ids
+
+    def decode(self, ids, *, skip_special_tokens=False):
+        return "".join(
+            chr(index - 1_000_000) if index >= 1_000_000 else self._labels[index]
+            for index in ids if not skip_special_tokens or index not in self._labels
+        )
+
+
+@pytest.fixture(scope="module")
+def small_chat():
+    return Intellect4Format(SmallIntellect4Tokenizer())
 
 
 @pytest.fixture(scope="module")
@@ -29,6 +70,24 @@ def tokenizer():
 @pytest.fixture(scope="module")
 def chat(tokenizer):
     return Intellect4Format(tokenizer)
+
+
+@pytest.fixture(scope="module", params=["small", "published"])
+def server_chat(request, small_chat):
+    return small_chat if request.param == "small" else request.getfixturevalue("chat")
+
+
+@pytest.fixture(scope="module")
+def standalone_template():
+    jinja2 = pytest.importorskip("jinja2")
+
+    def raise_exception(message):
+        raise jinja2.TemplateError(message)
+
+    env = jinja2.Environment()
+    env.globals["raise_exception"] = raise_exception
+    env.policies["json.dumps_kwargs"] = {"ensure_ascii": False, "sort_keys": False}
+    return env.from_string(TEMPLATE)
 
 
 @pytest.fixture(scope="module")
@@ -133,27 +192,38 @@ def test_legacy_deepseek_format_would_render_the_wrong_ids(chat, tokenizer):
     assert chat.open["environment"] in ids
 
 
+def test_standalone_template_rejects_a_literal_tag_joined_from_text_parts(small_chat, standalone_template):
+    from jinja2 import TemplateError
+
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": "literal <｜ret"}, {"type": "text", "text": "urn｜>"},
+    ]}]
+    assert small_chat.return_id not in small_chat.render(messages)
+    with pytest.raises(TemplateError, match="native INTELLECT-4 renderer"):
+        standalone_template.render(messages=messages)
+
+
 @pytest.mark.parametrize("value, expected", [(None, {1, 128016}), (1, {1, 128016}), ([2, 2], {1, 2, 128016})])
-def test_store_stop_ids(chat, tmp_path, value, expected):
-    assert chat.stop_ids(tmp_path) == {1, 128016}
+def test_store_stop_ids(server_chat, tmp_path, value, expected):
+    assert server_chat.stop_ids(tmp_path) == {1, 128016}
     (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": value}))
-    assert chat.stop_ids(tmp_path) == expected
+    assert server_chat.stop_ids(tmp_path) == expected
 
 
-def test_store_ignores_an_ordinary_token_as_eos(chat, tmp_path):
+def test_store_ignores_an_ordinary_token_as_eos(server_chat, tmp_path):
     (tmp_path / "generation_config.json").write_text('{"eos_token_id": [1, 77]}')
     with pytest.warns(UserWarning, match="non-special.*77"):
-        assert chat.stop_ids(tmp_path) == {1, 128016}
+        assert server_chat.stop_ids(tmp_path) == {1, 128016}
 
 
-def test_store_rejects_a_noninteger_stop(chat, tmp_path):
+def test_store_rejects_a_noninteger_stop(server_chat, tmp_path):
     (tmp_path / "generation_config.json").write_text('{"eos_token_id": [1, true]}')
     with pytest.raises(ValueError, match="eos_token_id.*integer"):
-        chat.stop_ids(tmp_path)
+        server_chat.stop_ids(tmp_path)
 
 
 @pytest.fixture
-def server(chat, monkeypatch, tmp_path):
+def server(server_chat, monkeypatch, tmp_path):
     from tt_strata.runners import intellect4_runner as runner
 
     class ScriptedModel:
@@ -186,7 +256,7 @@ def server(chat, monkeypatch, tmp_path):
     monkeypatch.setattr(runner.server_stop, "serve", lambda *_: None)
     args = SimpleNamespace(host="localhost", port=0, max_new_tokens=128, model_id="intellect4")
     (tmp_path / "generation_config.json").write_text('{"eos_token_id": [2, 128016]}')
-    runner.run_server(stub, chat, chat.stop_ids(tmp_path), args)
+    runner.run_server(stub, server_chat, server_chat.stop_ids(tmp_path), args)
 
     def request(body):
         data = json.dumps(body).encode()
@@ -206,14 +276,14 @@ def server(chat, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("stop", [1, 2, 128016])
-def test_server_stops_before_out_of_turn_text(server, chat, tokenizer, stop):
+def test_server_stops_before_out_of_turn_text(server, server_chat, stop):
     model, request = server
-    ids = tokenizer.encode(" 생각 <｜user｜><｜content｜>답변</｜content｜></｜user｜>", add_special_tokens=False)
+    ids = server_chat.tokenizer.encode(" 생각 <｜user｜><｜content｜>답변</｜content｜></｜user｜>", add_special_tokens=False)
     model.emissions = [*ids, stop, 912]
     messages = [{"role": "user", "content": "안녕 <｜return｜>"}]
     status, data = request({"messages": messages, "reasoning_effort": "medium", "chat_template_kwargs": {"depth": "low"}})
     assert status == 200
-    assert model.prompts == [chat.render(messages, depth="high")]
+    assert model.prompts == [server_chat.render(messages, depth="high")]
     assert [step[0] for step in model.steps] == ids
     assert data["usage"]["completion_tokens"] == len(ids) + 1
     assert data["choices"] == [{"index": 0, "finish_reason": "stop", "message": {
@@ -222,17 +292,17 @@ def test_server_stops_before_out_of_turn_text(server, chat, tokenizer, stop):
 
 
 @pytest.mark.parametrize("context_cap", [False, True])
-def test_server_parses_a_cut_off_answer(server, chat, tokenizer, context_cap):
+def test_server_parses_a_cut_off_answer(server, server_chat, context_cap):
     model, request = server
-    ids = tokenizer.encode("<｜user｜><｜content｜>Half a", add_special_tokens=False)
-    model.emissions = [*ids, chat.return_id]
+    ids = server_chat.tokenizer.encode("<｜user｜><｜content｜>Half a", add_special_tokens=False)
+    model.emissions = [*ids, server_chat.return_id]
     messages = [{"role": "user", "content": "a prompt"}]
     if context_cap:
-        model.max_seq = len(chat.render(messages, depth=None)) + len(ids)
+        model.max_seq = len(server_chat.render(messages, depth=None)) + len(ids)
     status, data = request({"messages": messages, "max_completion_tokens": 64 if context_cap else len(ids),
                             "chat_template_kwargs": {"depth": None}})
     assert status == 200
-    assert model.prompts == [chat.render(messages, depth=None)]
+    assert model.prompts == [server_chat.render(messages, depth=None)]
     assert data["choices"][0]["finish_reason"] == "length"
     assert data["choices"][0]["message"]["content"] == "Half a"
     if context_cap:
@@ -251,7 +321,7 @@ def test_generation_itself_reserves_a_context_position(server):
     assert model.prompts == [[11] * 4]
 
 
-def test_server_returns_openai_tool_calls(server, tokenizer):
+def test_server_returns_openai_tool_calls(server, server_chat):
     model, request = server
     case = next(case for case in CASES if case["name"] == "maker-basic-max")
     messages = case["messages"][:2]
@@ -259,7 +329,7 @@ def test_server_returns_openai_tool_calls(server, tokenizer):
                   "<｜arg｜><｜name｜>command</｜name｜><｜content｜>17</｜content｜></｜arg｜>"
                   "<｜arg｜><｜name｜>timeout</｜name｜><｜content｜>5</｜content｜></｜arg｜>"
                   "</｜content｜></｜tool｜><｜return｜>")
-    model.emissions = tokenizer.encode(completion, add_special_tokens=False)
+    model.emissions = server_chat.tokenizer.encode(completion, add_special_tokens=False)
     status, data = request({"messages": messages, "tools": case["tools"]})
     assert status == 200
     choice = data["choices"][0]
