@@ -8,22 +8,18 @@ Compatible 100% with gdn_conv conv_state_3d [1, 3, 3*ql] BF16 TILE and self.stat
 from __future__ import annotations
 
 import struct
-from pathlib import Path
 import torch
+
+from ._source import load_cpp
 
 TILE = 32
 BF_TILE = 2048
 FP32_TILE = 4096
-KDIR = Path(__file__).parent / "cpp"
-
-_SRCS: dict[str, str] = {}
 _PROGS: dict[tuple, object] = {}
 
 
 def _src(name: str) -> str:
-    if name not in _SRCS:
-        _SRCS[name] = (KDIR / name).read_text()
-    return _SRCS[name]
+    return load_cpp(name)
 
 
 def _f32_bits(v: float) -> int:

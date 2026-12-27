@@ -13,7 +13,7 @@ def load_cpp(name: str, role_define: str | None = None) -> str:
     key = (name, role_define or "")
     if key not in _CACHE:
         txt = (CPP_DIR / name).read_text()
-        for header in ("strata_compat.h", "dense_ops.h", "q8_embedding.h"):
+        for header in ("strata_compat.h", "dense_ops.h", "q8_embedding.h", "strata_gu_tail.h", "strata_store_done.h"):
             include = f'#include "{header}"'
             if include in txt:
                 txt = txt.replace(include, (CPP_DIR / header).read_text())

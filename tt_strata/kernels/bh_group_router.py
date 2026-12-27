@@ -5,12 +5,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import struct
 import ttnn
 
-KERNELS = Path(__file__).parent / "cpp"
-_KERNEL_SRC = (KERNELS / "bh_group_router.cpp").read_text()
+from ._source import load_cpp
+
+_KERNEL_SRC = load_cpp("bh_group_router.cpp")
 _PROGRAMS: dict = {}
 
 
@@ -128,15 +128,11 @@ def sigmoid_group_router_batched(
     return out_ids, out_w
 
 
-_GRL_SRC: dict[str, str] = {}
 _GRL_PROGS: dict = {}
 
 
 def _grl_src(role: str) -> str:
-    if role not in _GRL_SRC:
-        p = KERNELS / "bh_group_router_logits.cpp"
-        _GRL_SRC[role] = f"#define {role} 1\n" + p.read_text()
-    return _GRL_SRC[role]
+    return load_cpp("bh_group_router_logits.cpp", role)
 
 
 def pack_dense_bias_f32(dev, bias, chips: int = 1):

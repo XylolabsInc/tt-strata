@@ -19,11 +19,10 @@ All kernels have semaphores=[] and zero NOC multicast:
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import struct
 import sys
 
-KERNELS = Path(__file__).parent / "cpp"
+from ._source import load_cpp
 
 TILE = 32
 BF_TILE = 2048
@@ -34,9 +33,7 @@ _PROGRAMS: dict = {}
 
 
 def _src(name: str) -> str:
-    if name not in _SRCS:
-        _SRCS[name] = (KERNELS / name).read_text()
-    return _SRCS[name]
+    return load_cpp(name)
 
 
 def _wave4_src(name: str) -> str:

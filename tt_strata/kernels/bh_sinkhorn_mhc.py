@@ -5,11 +5,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import ttnn
 
-KERNELS = Path(__file__).parent / "cpp"
-_KERNEL_SRC = (KERNELS / "bh_sinkhorn_mhc.cpp").read_text()
+from ._source import load_cpp
+
+_KERNEL_SRC = load_cpp("bh_sinkhorn_mhc.cpp")
 _PROGRAMS: dict = {}
 
 
@@ -89,7 +89,7 @@ def sinkhorn_mhc_4x4_batch(proj_f32_tile, params_f32_rm, *, t_pad: int, iters: i
     """Multicore batched BRISC Sinkhorn-20 mHC for t_pad rows -> mhc_out [24, 1, t_pad, 1] BF16 TILE."""
     global _BATCH_SRC
     if _BATCH_SRC is None:
-        _BATCH_SRC = (KERNELS / "bh_sinkhorn_mhc_batch.cpp").read_text()
+        _BATCH_SRC = load_cpp("bh_sinkhorn_mhc_batch.cpp")
 
     assert t_pad % 32 == 0 and t_pad >= 32
     rt_total = t_pad // 32
@@ -149,24 +149,17 @@ def sinkhorn_mhc_4x4_batch(proj_f32_tile, params_f32_rm, *, t_pad: int, iters: i
     return out
 
 
-_FUSED_COL_SRC: dict[str, str] = {}
 _FUSED_INJ_SRC: str | None = None
 
 
 def _col_source(role_define: str) -> str:
-    if role_define not in _FUSED_COL_SRC:
-        txt = (KERNELS / "bh_glm53_mhc_collapse.cpp").read_text()
-        if '#include "strata_compat.h"' in txt:
-            compat = (KERNELS / "strata_compat.h").read_text()
-            txt = txt.replace('#include "strata_compat.h"', compat)
-        _FUSED_COL_SRC[role_define] = f"#define {role_define} 1\n{txt}"
-    return _FUSED_COL_SRC[role_define]
+    return load_cpp("bh_glm53_mhc_collapse.cpp", role_define)
 
 
 def _inj_source() -> str:
     global _FUSED_INJ_SRC
     if _FUSED_INJ_SRC is None:
-        _FUSED_INJ_SRC = (KERNELS / "bh_glm53_mhc_inject.cpp").read_text()
+        _FUSED_INJ_SRC = load_cpp("bh_glm53_mhc_inject.cpp")
     return _FUSED_INJ_SRC
 
 

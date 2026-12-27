@@ -5,20 +5,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import torch
 import ttnn
 
-KERNELS = Path(__file__).parent / "cpp"
-_SRC: str | None = None
+from ._source import load_cpp
+
 _PROGRAMS: dict = {}
 
 
 def _source() -> str:
-    global _SRC
-    if _SRC is None:
-        _SRC = (KERNELS / "bh_ep_remap_ids.cpp").read_text()
-    return _SRC
+    return load_cpp("bh_ep_remap_ids.cpp")
 
 
 def make_rank_tensor(dev, chips: int):

@@ -17,22 +17,19 @@ import struct
 import numpy as np
 import torch
 
-KERNELS = Path(__file__).parent / "cpp"
+from ._source import load_cpp
+
 HEADS_TOTAL = 16
 ROW_DIM = 160
 ROWS_PER_PAGE = 32
 PAGE_WORDS_INT4 = (ROWS_PER_PAGE * 80 + ROWS_PER_PAGE * 10) // 4  # 720 uint32 = 2880 B
 PAGE_WORDS_INT2 = (ROWS_PER_PAGE * 40 + ROWS_PER_PAGE * 10) // 4  # 400 uint32 = 1600 B
 
-_SRC_CACHE: str | None = None
 _PROGRAMS: dict = {}
 
 
 def _source() -> str:
-    global _SRC_CACHE
-    if _SRC_CACHE is None:
-        _SRC_CACHE = (KERNELS / "ple_gather_160.cpp").read_text()
-    return _SRC_CACHE
+    return load_cpp("ple_gather_160.cpp")
 
 
 def _ttnn():

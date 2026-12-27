@@ -20,6 +20,7 @@ import torch
 import ttnn
 
 from tt_strata.kernels import mckp_dispatch
+from tt_strata.kernels._source import load_cpp
 from tt_strata.format.tensix_format import (
     CODEC_BFP4_R,
     CODEC_S15,
@@ -51,12 +52,7 @@ _H128_DEV: Dict[int, object] = {}
 
 
 def _kernel_text(filename: str) -> str:
-    txt = (KERNELS / filename).read_text()
-    for header in ("strata_compat.h", "strata_gu_tail.h"):
-        include = f'#include "{header}"'
-        if include in txt:
-            txt = txt.replace(include, (KERNELS / header).read_text())
-    return txt
+    return load_cpp(filename)
 
 
 def _source(filename: str, role_define: str) -> str:

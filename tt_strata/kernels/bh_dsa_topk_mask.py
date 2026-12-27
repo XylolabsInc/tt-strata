@@ -6,20 +6,16 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import struct
 
+from ._source import load_cpp
+
 MAX_DSA_SEQ = 16384
-KERNELS = Path(__file__).parent / "cpp"
-_SRC: str | None = None
 _PROGRAMS: dict = {}
 
 
 def _source() -> str:
-    global _SRC
-    if _SRC is None:
-        _SRC = (KERNELS / "bh_dsa_topk_mask.cpp").read_text()
-    return _SRC
+    return load_cpp("bh_dsa_topk_mask.cpp")
 
 
 def dsa_topk_mask(iscore_f32_tile, cur_pos_i32_rm, *, max_seq: int, topk: int, neg_mask: float = -1e4):
