@@ -10,7 +10,7 @@ import pytest
 
 from tt_strata import kernels
 from tt_strata.kernels.mckp_dispatch import RetryMckpTrace
-from tt_strata.runners import glm53_runner, ling32_flash_runner, ling32_runner, nemochonk_runner, qwen38_runner
+from tt_strata.runners import compressed_decode, glm53_runner, ling32_flash_runner, ling32_runner, nemochonk_runner, qwen38_runner
 
 
 class Boom(RuntimeError):
@@ -135,6 +135,65 @@ def test_glm_step_synchronizes_and_recaptures_after_retry(monkeypatch):
     execute.assert_called_once_with(host.device, 2, cq_id=0, blocking=False)
     assert host._trace_replays == 1
     host.release_trace()
+
+
+@pytest.mark.parametrize("left_open", [False, True], ids=["closed-queue", "active-queue"])
+def test_glm_failed_capture_end_clears_trace_state(monkeypatch, left_open):
+    host = object.__new__(glm53_runner.Glm53StageHost)
+    host.device = object()
+    host.use_trace, host._trace_failed, host._trace_replays = True, False, 0
+    host._trace = host._trace_in = host._trace_out = None
+    host.layer_ids = [0]
+    recording = False
+    recorded_output = object()
+
+    def begin(dev, *, cq_id):
+        nonlocal recording
+        recording = True
+        return 1
+
+    def end(dev, tid, *, cq_id):
+        nonlocal recording
+        assert host._trace_out is recorded_output
+        recording = left_open
+        raise Boom("end_trace_capture failed")
+
+    def is_active(dev):
+        assert host._trace_failed
+        return recording
+
+    def sync(dev, *, cq_id):
+        assert host._trace_failed and not recording
+
+    tt = SimpleNamespace(begin_trace_capture=Mock(side_effect=begin), end_trace_capture=end,
+                         is_trace_capture_active=is_active, synchronize_device=Mock(side_effect=sync),
+                         release_trace=Mock(), deallocate=Mock())
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    host._decode_inputs = lambda token, pos, _, *, device: (token, pos)
+    host._decode_body = Mock(side_effect=lambda token, pos: recorded_output if recording else token + 1)
+    host._read_out = lambda token: token
+
+    if left_open:
+        with pytest.raises(compressed_decode.DecodeTraceError, match="did not finish recording") as exc:
+            host.step(5, 7, None)
+        assert isinstance(exc.value.__context__, Boom)
+        tt.synchronize_device.assert_not_called()
+        tt.release_trace.assert_not_called()
+        tt.deallocate.assert_called_once_with(6)
+        with pytest.raises(compressed_decode.DecodeTraceError, match="still recording"):
+            host.step(6, 8, None)
+        assert host._decode_body.call_count == 2
+    else:
+        assert host.step(5, 7, None) == (6, {})
+        tt.synchronize_device.assert_called_once_with(host.device, cq_id=0)
+        tt.release_trace.assert_called_once_with(host.device, 1)
+        assert [entry.args[0] for entry in tt.deallocate.call_args_list] == [6, 5, 7, recorded_output]
+        assert host.step(6, 8, None) == (7, {})
+        assert host._decode_body.call_count == 3
+
+    assert host._trace is host._trace_in is host._trace_out is None
+    assert host._trace_failed and not host._trace_replays
+    tt.begin_trace_capture.assert_called_once_with(host.device, cq_id=0)
 
 
 @pytest.mark.parametrize("stage", ["gate_up", "down"])

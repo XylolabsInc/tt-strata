@@ -31,6 +31,7 @@ import torch
 from tt_strata.kernels import mckp_dispatch
 
 from . import paths as _paths, server_stop
+from .compressed_decode import DecodeTraceError
 from .decode_options import enable_measured
 from .expert_sharding import expert_dims as _expert_dims, resolve_expert_sharding as _resolve_expert_sharding
 from .expert_sharding import mckp_tp4i_shape, pack_tp4i, tp4i_source as _tp4i_source
@@ -533,19 +534,22 @@ class Glm53StageHost:
 
     def release_trace(self):
         import ttnn
-        if self._trace is not None:
+
+        trace, inputs, output = self._trace, self._trace_in, self._trace_out
+        self._trace = self._trace_in = self._trace_out = None
+        if (trace is not None or self._trace_failed) and ttnn.is_trace_capture_active(self.device):
+            # The queue cannot run eager work or release the trace while it is recording.
+            raise DecodeTraceError("GLM decode trace did not finish recording")
+        if trace is not None:
             ttnn.synchronize_device(self.device, cq_id=0)
-            try: ttnn.release_trace(self.device, self._trace)
+            try: ttnn.release_trace(self.device, trace)
             except Exception: pass
-            self._trace = None
-        for t in (self._trace_in or []):
+        for t in (inputs or []):
             try: ttnn.deallocate(t)
             except Exception: pass
-        self._trace_in = None
-        if self._trace_out is not None:
-            try: ttnn.deallocate(self._trace_out)
+        if output is not None:
+            try: ttnn.deallocate(output)
             except Exception: pass
-            self._trace_out = None
 
     def reset_states(self):
         import ttnn
@@ -718,6 +722,8 @@ class Glm53StageHost:
 
     def step(self, token: int, pos: int, hyper_host_bf16: torch.Tensor | None, *, dump_layers: set[int] | None = None, ret_logits: bool = False):
         import ttnn
+        if self._trace_failed and ttnn.is_trace_capture_active(self.device):
+            raise DecodeTraceError("GLM decode trace is still recording")
         if dump_layers or ret_logits:
             dumps = {}
             ins = self._decode_inputs(token, pos, hyper_host_bf16, device=True)
@@ -737,17 +743,16 @@ class Glm53StageHost:
                     try: self._trace_out = self._decode_body(*self._trace_in)
                     finally: ttnn.end_trace_capture(self.device, tid, cq_id=0)
                     return res, {}
-                except mckp_dispatch.RetryMckpTrace:
-                    if ttnn.is_trace_capture_active(self.device):
-                        raise
+                except Exception as exc:
+                    self._trace_failed = True
                     self.release_trace()
-                    if "res" not in locals():
-                        raise
-                    return res, {}  # The next step warms the fallback before recapturing.
-                except Exception as e:
-                    print(f"  [GLM53 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
-                    self.release_trace(); self._trace_failed = True
-                    if "res" in locals(): return res, {}
+                    if isinstance(exc, mckp_dispatch.RetryMckpTrace):
+                        # The next step warms the fallback before recapturing.
+                        self._trace_failed = False
+                    else:
+                        print(f"  [GLM53 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {exc}", flush=True)
+                    if "res" in locals():
+                        return res, {}
                     raise  # A partial eager step may already have updated the cache.
             else:
                 # A trace retains the MCKP workload selected when captured.

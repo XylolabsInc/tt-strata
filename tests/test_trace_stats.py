@@ -15,6 +15,7 @@ from tt_strata.runners.trace_stats import trace_stats
 @pytest.fixture(params=[Glm53StageHost, Ling32StageHost, NemoChonkHost, Qwen38StageHost])
 def stage(request, monkeypatch):
     tt = MagicMock()
+    tt.is_trace_capture_active.return_value = False
     monkeypatch.setitem(sys.modules, "ttnn", tt)
     host = object.__new__(request.param)
     host.use_trace = True
