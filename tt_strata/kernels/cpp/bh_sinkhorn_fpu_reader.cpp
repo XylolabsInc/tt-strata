@@ -3,6 +3,7 @@
 // 0-semaphore 1-core Reader for FPU/SFPU Sinkhorn reduce: packs 16 partial rows + params into 5 FP32 tiles.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 static inline void zero_l1(uint64_t z, uint32_t dst, uint32_t bytes) {
     for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {
@@ -73,11 +74,17 @@ void kernel_main() {
             d1[c] = row[16u + c];
         }
     }
+#if STRATA_CB_SINKHORN_PART
+    if constexpr (N_PART > 0u) strata::store_done(dp1 + N_PART * 16u - 1u);
+#endif
     cb_push_back(cb_part, 1);
 
     // 2) cb_one: Face 0 row 0 cols 0..N_PART-1 = 1.0f
     volatile tt_l1_ptr uint32_t* do0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lo);
     for (uint32_t c = 0; c < N_PART; ++c) do0[c] = 0x3F800000u;
+#if STRATA_CB_SINKHORN_ONES
+    if constexpr (N_PART > 0u) strata::store_done(do0 + N_PART - 1u);
+#endif
     cb_push_back(cb_one, 1);
 
     // 3) cb_bcast: row 24 (Face 2 row 8 cols 0..15, Face 3 row 8 cols 0..7) = inv_n_bits
@@ -85,6 +92,9 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* db3 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lb + 3072u + 8u * 64u);
     for (uint32_t c = 0; c < 16u; ++c) db2[c] = inv_n_bits;
     for (uint32_t c = 0; c < 8u; ++c) db3[c] = inv_n_bits;
+#if STRATA_CB_SINKHORN_BCAST
+    strata::store_done(db3 + 7u);
+#endif
     cb_push_back(cb_bcast, 1);
 
     // 4) cb_scale & cb_bias from params_rm
@@ -96,11 +106,17 @@ void kernel_main() {
     for (uint32_t c = 4u; c < 8u; ++c) ds0[c] = post_s;
     for (uint32_t c = 8u; c < 16u; ++c) ds0[c] = comb_s;
     for (uint32_t c = 0; c < 8u; ++c) ds1[c] = comb_s;
+#if STRATA_CB_SINKHORN_SCALE
+    strata::store_done(ds1 + 7u);
+#endif
     cb_push_back(cb_scale, 1);
 
     volatile tt_l1_ptr uint32_t* dbi0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lbi);
     volatile tt_l1_ptr uint32_t* dbi1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lbi + 1024u);
     for (uint32_t c = 0; c < 16u; ++c) dbi0[c] = par[c];
     for (uint32_t c = 0; c < 8u; ++c) dbi1[c] = par[16u + c];
+#if STRATA_CB_SINKHORN_BIAS
+    strata::store_done(dbi1 + 7u);
+#endif
     cb_push_back(cb_bias, 1);
 }

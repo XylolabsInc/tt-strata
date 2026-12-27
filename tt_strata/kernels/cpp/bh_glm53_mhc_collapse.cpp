@@ -142,13 +142,21 @@ void kernel_main() {
             }
         }
     }
+#if STRATA_CB_MHC_COLLAPSE_X
+    strata::store_done(x_l1 + (K_PER_CORE - 1u) * BF_TILE + 540u);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_h, T_PER_CORE);
     cb_push_back(cb_x, K_PER_CORE);
 
     cb_reserve_back(cb_sq, 1);
     reinterpret_cast<volatile tt_l1_ptr float*>(get_write_ptr(cb_sq))[0] = part_sq;
+#if STRATA_CB_MHC_COLLAPSE_SQ
+    strata::store_done(get_write_ptr(cb_sq));
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_sq, 1);
 
     // Stream 32 tiles of fn_sh for this core into cb_fn

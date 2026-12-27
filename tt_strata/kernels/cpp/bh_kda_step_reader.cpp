@@ -166,7 +166,11 @@ void kernel_main() {
         build_win_and_shift_slim(l_cs + i * 256u, l_in + i * 128u, win_ptr + i * BF_TILE, shift_qk);
     }
     build_win_and_shift_slim(l_cs + 8u * 256u, l_in + 8u * 128u, win_ptr + 8u * BF_TILE, true);
+#if STRATA_CB_KDA_STEP_WINDOW
+    strata::store_done(l_cs + 8u * 256u + 128u + 23u * sizeof(uint32_t));
+#else
     asm volatile("fence" ::: "memory");
+#endif
 
     cb_push_back(cb_c, 3);
     cb_push_back(cb_win, 9);

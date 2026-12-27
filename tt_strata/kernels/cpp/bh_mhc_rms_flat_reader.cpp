@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace fmhc {
 
@@ -40,6 +41,9 @@ void kernel_main() {
     for (uint32_t i = 0; i < 512; ++i) {
         op[i] = 0x3F803F80u;
     }
+#if STRATA_CB_MHC_FLAT_ONES
+    strata::store_done(op + 511u);
+#endif
     cb_push_back(cb_one, 1);
 
     // 2. Reserve & zero cb_pack (NP) and cb_xown (n_own)
@@ -98,6 +102,17 @@ void kernel_main() {
         }
     }
 
+#if STRATA_CB_MHC_FLAT_PACK
+    if constexpr (HC * KT_H > 0u) {
+        constexpr uint32_t last = HC * KT_H - 1u;
+        if (last >= t0 && last - t0 < n_own) {
+            strata::store_done(lx + (last - t0) * fmhc::BF_TILE + 540u);
+        } else {
+            constexpr uint32_t right_face = (last & 31u) < 16u ? 1u : 3u;
+            strata::store_done(lp + (last >> 5) * fmhc::BF_TILE + right_face * 512u + (last & 15u) * 32u + 28u);
+        }
+    }
+#endif
     cb_push_back(cb_pack, NP);
     cb_push_back(cb_xown, n_own);
 }

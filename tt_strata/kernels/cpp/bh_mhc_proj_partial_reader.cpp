@@ -4,6 +4,7 @@
 // Supports K_PER = 8 (16 cores, 32 rows) or K_PER = 4 (32 cores, 16 rows + zero-pad rows 16..31).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 void kernel_main() {
     constexpr uint32_t KT_H = get_compile_time_arg_val(0);   // H / 32 (e.g. 128)
@@ -41,6 +42,9 @@ void kernel_main() {
     for (uint32_t i = 0; i < 512u; ++i) {
         op[i] = 0x3F803F80u;
     }
+#if STRATA_CB_MHC_PARTIAL_ONES
+    strata::store_done(op + 511u);
+#endif
     cb_push_back(cb_one, 1);
 
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
@@ -79,6 +83,13 @@ void kernel_main() {
             }
         }
     }
+#if STRATA_CB_MHC_PARTIAL_HPACK
+    if constexpr (HC * K_PER > 0u) {
+        constexpr uint32_t last_row = HC * K_PER - 1u;
+        constexpr uint32_t right_face = last_row < 16u ? 1u : 3u;
+        strata::store_done(lhp + right_face * 512u + (last_row & 15u) * 32u + 28u);
+    }
+#endif
     cb_push_back(cb_hpack, 1);
 
     // 4. Stream HC * K_PER tiles in batches of 4 into cb_h + cb_w (pipelined NOC reads!)
@@ -104,6 +115,9 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
+#if STRATA_CB_MHC_PARTIAL_H
+            strata::store_done(lh + 3u * BF_TILE + 540u);
+#endif
             cb_push_back(cb_h, 4);
             cb_push_back(cb_w, 4);
             slot += 4u;

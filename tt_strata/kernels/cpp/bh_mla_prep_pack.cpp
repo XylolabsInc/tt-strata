@@ -207,6 +207,7 @@ void kernel_main() {
 
 #elif defined(STRATA_MLA_KV_READER)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 inline void mla_zero_tile(uint64_t z, uint32_t dst) {
     for (uint32_t off = 0; off < BF_TILE; off += MEM_ZEROS_SIZE) {
@@ -249,7 +250,11 @@ void kernel_main() {
     cb_reserve_back(cb_one, 1);
     volatile tt_l1_ptr uint32_t* op = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
     for (uint32_t i = 0; i < 512; ++i) op[i] = 0x3F803F80u;
+#if STRATA_CB_MLA_KV_ONES
+    strata::store_done(op + 511u);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_one, 1);
 
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
@@ -299,10 +304,10 @@ void kernel_main() {
         const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u);
         const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u + 64u);
         const tt_l1_ptr uint32_t* sw = reinterpret_cast<const tt_l1_ptr uint32_t*>(lwscr + t * 64u);
-        tt_l1_ptr uint32_t* dpl = reinterpret_cast<tt_l1_ptr uint32_t*>(lp + off_l);
-        tt_l1_ptr uint32_t* dpr = reinterpret_cast<tt_l1_ptr uint32_t*>(lp + off_r);
-        tt_l1_ptr uint32_t* dwl = reinterpret_cast<tt_l1_ptr uint32_t*>(lw + off_l);
-        tt_l1_ptr uint32_t* dwr = reinterpret_cast<tt_l1_ptr uint32_t*>(lw + off_r);
+        auto* dpl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_MLA_KV_PACK, uint32_t>*>(lp + off_l);
+        auto* dpr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_MLA_KV_PACK, uint32_t>*>(lp + off_r);
+        auto* dwl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_MLA_KV_PACK, uint32_t>*>(lw + off_l);
+        auto* dwr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_MLA_KV_PACK, uint32_t>*>(lw + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dpl[q] = sl[q];
@@ -314,7 +319,15 @@ void kernel_main() {
     if constexpr (HAS_ROPE) {
         noc_async_read_barrier();
     }
+#if STRATA_CB_MLA_KV_PACK
+    if constexpr (L_TILES > 0u) {
+        constexpr uint32_t last_row = L_TILES - 1u;
+        constexpr uint32_t right_face = last_row < 16u ? 1u : 3u;
+        strata::store_done(lw + right_face * 512u + (last_row & 15u) * 32u + 28u);
+    }
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_pack, 1);
     cb_push_back(cb_w, 1);
     if constexpr (HAS_ROPE) {
