@@ -389,14 +389,18 @@ def test_upload_exception_returns_original_layout(monkeypatch, capsys, failure, 
 
 
 def test_model_summary_respects_switch(monkeypatch, capsys):
-    packs = ({"trit_parts": ("gu", "dn")}, {"trit_parts": ("gu",)}, {"trit_fallback": "no five-trit experts"})
+    packs = (
+        {"trit_parts": ("gu", "dn")}, {"trit_parts": ["gu"]},
+        {"trit_fallback": "no five-trit experts"}, {"trit_fallback": None},
+    )
     monkeypatch.setenv("STRATA_TRIT_SFPU", "0")
     trit.report_model("Ling", packs)
     assert capsys.readouterr().out == ""
     monkeypatch.setenv("STRATA_TRIT_SFPU", "1")
     trit.report_model("Ling", packs)
     assert capsys.readouterr().out.splitlines() == [
-        "[strata trit] Ling: converted 2/3 routed layers (1 GU, 1 GU+DN). Stock: no five-trit experts (1)."
+        "[strata trit] Ling: converted 2/4 routed layers (1 GU, 1 GU+DN). "
+        "Stock: no five-trit experts (1), no qualified expert image (1)."
     ]
 
 

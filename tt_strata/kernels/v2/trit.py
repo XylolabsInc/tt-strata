@@ -63,11 +63,11 @@ def report_model(name, packs):
     converted = Counter()
     stock = Counter()
     for pack in packs:
-        parts = pack.get("trit_parts", ())
+        parts = tuple(pack.get("trit_parts", ()))
         if parts:
             converted[parts] += 1
         else:
-            stock[pack.get("trit_fallback", "no qualified expert image")] += 1
+            stock[pack.get("trit_fallback") or "no qualified expert image"] += 1
     n = sum(converted.values())
     groups = ", ".join(f"{count} {'+'.join(parts).upper()}" for parts, count in sorted(converted.items()))
     reasons = ", ".join(f"{reason} ({count})" for reason, count in sorted(stock.items()))
