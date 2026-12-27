@@ -151,8 +151,10 @@ INTELLECT-4 uses its selected depth even when a client sends `enable_thinking: f
 
 ### NemoChonk request limits
 
-The Tekken v15 chat endpoint is text-only. End the history with a user message.
-Set `reasoning_effort` to `low`, `high` or `max`. The default is `high`.
+The Tekken v15 chat endpoint accepts text and function tools. Histories can end
+with a user message, a tool result or an assistant prefix. Set `continue_final_message`
+to continue the final assistant message. Set `reasoning_effort` to `low`, `high`
+or `max`. The default is `high`.
 
 The Nano and Flash DSA prefill takes 1 to 2,048 tokens, up to the configured `--max-seq`.
 The prompt count includes the chat template and any special tokens. Decode positions are zero-based and must

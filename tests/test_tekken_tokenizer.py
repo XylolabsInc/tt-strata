@@ -17,6 +17,12 @@ import pytest
 from tt_strata.runners.nemochonk_runner import TekkenV15Tokenizer
 
 NUM_SPECIAL = 40
+TOOLS = [
+    {"type": "function", "function": {"name": "hours", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+    }}},
+    {"type": "function", "function": {"name": "schedule", "description": "Book a time.", "strict": True}},
+]
 
 
 @pytest.fixture
@@ -34,6 +40,8 @@ def tekken(tmp_path):
                 "model_settings_builder": {"reasoning_effort": {"default": "high", "values": ["low", "high", "max"]}},
                 "special_tokens": [{"rank": i, "token_str": s} for i, s in (
                     (0, "<unk>"), (1, "<s>"), (2, "</s>"), (3, "[INST]"), (4, "[/INST]"),
+                    (5, "[AVAILABLE_TOOLS]"), (6, "[/AVAILABLE_TOOLS]"),
+                    (7, "[TOOL_RESULTS]"), (8, "[/TOOL_RESULTS]"), (9, "[TOOL_CALLS]"), (32, "[ARGS]"),
                     (17, "[SYSTEM_PROMPT]"), (18, "[/SYSTEM_PROMPT]"),
                     (34, "[THINK]"), (35, "[/THINK]"),
                     (36, "[MODEL_SETTINGS]"), (37, "[/MODEL_SETTINGS]"),
@@ -95,7 +103,7 @@ def nemo_http(tekken, monkeypatch):
     from tt_strata.runners import nemochonk_runner
 
     tok = TekkenV15Tokenizer(tekken)
-    host = SimpleNamespace(max_seq=256, generate=Mock())
+    host = SimpleNamespace(max_seq=2048, generate=Mock())
     response = Mock()
 
     def send(messages, emitted_ids=None, **options):
@@ -139,7 +147,7 @@ def test_nemochonk_keeps_one_wrapper_per_system_message(tekken):
 @pytest.mark.parametrize(("roles", "field"), [
     (["user", "assistant", "system", "user"], "system message cannot follow"),
     (["user", "assistant"], "end with a user"),
-    (["user", "tool", "user"], "Unsupported NemoChonk chat role"),
+    (["user", "tool", "user"], "tool results must follow"),
 ])
 def test_invalid_nemochonk_role_order_returns_400(nemo_http, roles, field):
     send, _, host = nemo_http
@@ -163,6 +171,117 @@ def test_nemochonk_accepts_thinking_only_assistant_history(tekken):
     messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "reasoning_content": "Wait."},
                 {"role": "user", "content": "Continue"}]
     assert "[THINK]Wait.[/THINK]</s>" in tok.decode(tok.encode_messages(messages))
+
+
+def _tool_turn():
+    return {"role": "assistant", "reasoning_content": "Check.", "tool_calls": [
+        {"id": "call_a", "function": {"name": "hours", "arguments": '{"city":"서울","days":2}'}},
+        {"id": "call_b", "function": {"name": "schedule", "arguments": {}}},
+    ]}
+
+
+def _result_turns():
+    return [
+        {"role": "tool", "tool_call_id": "call_b", "content": '{"early":true}'},
+        {"role": "tool", "tool_call_id": "call_a", "content": [
+            {"type": "text", "text": "Open at "}, {"type": "text", "text": "09:00"},
+        ]},
+    ]
+
+
+def test_nemochonk_tool_round_trip_uses_wire_ids_but_encodes_results_in_call_order(nemo_http):
+    send, tok, host = nemo_http
+    user = {"role": "user", "content": "Check both."}
+    markers = tok.special_str_to_id
+    output = [34, *tok.encode("Think."), 35,
+              markers["[TOOL_CALLS]"], *tok.encode("hours"), markers["[ARGS]"], *tok.encode('{"city":"서울","days":2}'),
+              markers["[TOOL_CALLS]"], *tok.encode("schedule"), markers["[ARGS]"], *tok.encode("{}")]
+    status, body = send([user], [*output, tok.eos_id], tools=TOOLS)
+    assert status == 200
+    choice = body["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assistant = choice["message"]
+    assert assistant["reasoning_content"] == "Think." and assistant["content"] == ""
+    assert [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in assistant["tool_calls"]] == [
+        ("hours", {"city": "서울", "days": 2}), ("schedule", {}),
+    ]
+    a, b = [call["id"] for call in assistant["tool_calls"]]
+    turns = [user, assistant, {"role": "tool", "tool_call_id": b, "content": "Booked."},
+             {"role": "tool", "tool_call_id": a, "content": "Open at 09:00."}]
+    assert send(turns, [tok.eos_id], tools=TOOLS)[0] == 200
+    prompt = tok.decode(host.generate.call_args.args[0])
+    assert "[AVAILABLE_TOOLS]" in prompt and "[/AVAILABLE_TOOLS][MODEL_SETTINGS]" in prompt
+    assert '"strict"' not in prompt
+    assert prompt.endswith("[TOOL_RESULTS]Open at 09:00.[/TOOL_RESULTS][TOOL_RESULTS]Booked.[/TOOL_RESULTS]")
+    assert a not in prompt and b not in prompt
+
+    cutoff = output[:-1]
+    status, body = send([user], cutoff, tools=TOOLS)
+    assert status == 200
+    choice = body["choices"][0]
+    assert choice["finish_reason"] == "length" and len(choice["message"]["tool_calls"]) == 1
+
+
+@pytest.mark.parametrize("results", [
+    [],
+    [{"role": "tool", "tool_call_id": "call_a", "content": "only one"}],
+    [{"role": "tool", "tool_call_id": "call_a", "content": "duplicate"}] * 2,
+    [{"role": "tool", "tool_call_id": "unknown", "content": "unlinked"}] + _result_turns(),
+])
+def test_nemochonk_rejects_unmatched_tool_results(nemo_http, results):
+    send, _, host = nemo_http
+    turns = [{"role": "user", "content": "Hi"}, _tool_turn(), *results, {"role": "user", "content": "Go on"}]
+    code, response = send(turns, [], tools=TOOLS)
+    assert code == 400 and "result" in response["error"]
+    host.generate.assert_not_called()
+
+
+def test_nemochonk_http_continues_plain_and_open_thinking_assistant_prefixes(nemo_http):
+    send, tok, host = nemo_http
+    user = {"role": "user", "content": "Hi"}
+    turns = [user, {"role": "assistant", "content": "The answer is   "}]
+    assert send(turns, [tok.eos_id], continue_final_message=True)[0] == 200
+    prompt = host.generate.call_args.args[0]
+    assert tok.decode(prompt).endswith("[/INST]The answer is")
+    assert prompt[-1] != tok.eos_id
+
+    turns = [user, {"role": "assistant", "prefix": True, "content": [
+        {"type": "thinking", "thinking": "Let's", "closed": False},
+    ]}]
+    ids = [*tok.encode(" check."), 35, *tok.encode("Yes."), tok.eos_id]
+    code, response = send(turns, ids)
+    assert code == 200
+    assert tok.decode(host.generate.call_args.args[0]).endswith("[THINK]Let's")
+    assert response["choices"][0]["message"] == {
+        "role": "assistant", "reasoning_content": " check.", "content": "Yes.",
+    }
+
+
+@pytest.mark.chat_reference
+@pytest.mark.parametrize("case", ["definitions", "results", "prefix", "thinking_prefix"])
+def test_nemochonk_v15_tools_and_prefix_match_the_live_maker(case):
+    asset = os.environ.get("NEMOCHONK_TOKENIZER")
+    if not asset:
+        pytest.skip("Set NEMOCHONK_TOKENIZER to the maker's tekken.json")
+    request = pytest.importorskip("mistral_common.protocol.instruct.request")
+    mistral = pytest.importorskip("mistral_common.tokens.tokenizers.mistral")
+    maker = mistral.MistralTokenizer.from_file(asset)
+    tok = TekkenV15Tokenizer(asset)
+    messages = [{"role": "system", "content": "Use metric."}, {"role": "system", "content": "Use commas."},
+                {"role": "user", "content": "Check both."}]
+    prefix = case in ("prefix", "thinking_prefix")
+    if case in ("results", "prefix"):
+        messages.extend([_tool_turn(), *_result_turns()])
+    if case == "prefix":
+        messages.append({"role": "assistant", "content": "The results are   "})
+    if case == "thinking_prefix":
+        messages.append({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Check", "closed": False},
+        ]})
+    chat = request.ChatCompletionRequest.from_openai(messages, tools=TOOLS, continue_final_message=prefix)
+    if prefix:
+        messages[-1]["prefix"] = True
+    assert tok.encode_messages(messages, tools=TOOLS) == maker.encode_chat_completion(chat).tokens
 
 
 @pytest.mark.chat_reference

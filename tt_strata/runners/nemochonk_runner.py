@@ -37,7 +37,7 @@ from safetensors import safe_open
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
     REQUEST_ERRORS, TEXT_PARTS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
-    template_options, validate_tools,
+    template_options, tool_arguments, validate_tools,
 )
 from .decode_options import enable_measured
 from .nemochonk_memory import (
@@ -50,6 +50,7 @@ from .nemochonk_memory import (
     validate_prompt_length,
     validate_strata_profile,
 )
+from .openai_chat import openai_tool_call
 from .prompt_pieces import PROMPT_LENGTHS, later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
@@ -104,6 +105,8 @@ class TekkenV15Tokenizer:
         self.sys_end = self.special_str_to_id.get("[/SYSTEM_PROMPT]", 18)
         self.think_start = self.special_str_to_id.get("[THINK]")
         self.think_end = self.special_str_to_id.get("[/THINK]")
+        self.tool_calls_start = self.special_str_to_id.get("[TOOL_CALLS]")
+        self.tool_args_start = self.special_str_to_id.get("[ARGS]")
         self.reasoning_settings = data.get("model_settings_builder", {}).get("reasoning_effort", {})
 
         # The standard `re` module cannot read this pattern (\p{L} classes), and any other split gives wrong tokens.
@@ -147,8 +150,6 @@ class TekkenV15Tokenizer:
 
     @staticmethod
     def _message_chunks(message: dict) -> list[tuple[str, str, bool]]:
-        if message.get("tool_calls"):
-            raise ValueError("NemoChonk chat in this runner supports text messages")
         content = message.get("content")
         role = message["role"]
         if isinstance(content, str):
@@ -178,19 +179,20 @@ class TekkenV15Tokenizer:
             if thought is not None and alias is not None and thought != alias:
                 raise ValueError("reasoning_content and reasoning must match when both are supplied")
             thought = alias if thought is None else thought
-            if thought is None and not message.get("content"):
-                raise ValueError("NemoChonk assistant history needs text or thinking")
+            if thought is None and not message.get("content") and not message.get("tool_calls"):
+                raise ValueError("NemoChonk assistant history needs text or thinking or tool calls")
             if thought is not None:
                 if any(kind == "thinking" for kind, _, _ in chunks):
                     raise ValueError("Use either reasoning_content or thinking parts for an assistant message")
                 chunks.insert(0, ("thinking", thought, True))
         return chunks
 
-    def _encode_chat_group(self, messages) -> list[int]:
+    def _encode_chat_group(self, messages, *, prefix: bool = False) -> list[int]:
         ids, pending = [], []
 
-        def flush_text():
-            ids.extend(self.encode("".join(pending)))
+        def flush_text(*, strip_spaces=False):
+            text = "".join(pending)
+            ids.extend(self.encode(text.rstrip(" ") if strip_spaces else text))
             pending.clear()
 
         for message in messages:
@@ -206,62 +208,155 @@ class TekkenV15Tokenizer:
                 elif value:
                     pending.append((separator if pending else "") + value)
                     separator = ""
-        flush_text()
+        flush_text(strip_spaces=prefix and not ids)
         return ids
 
-    def encode_messages(self, messages: list[dict], *, reasoning_effort: str | None = None) -> list[int]:
+    @staticmethod
+    def _validate_roles(messages: list[dict]) -> None:
+        if not any(m.get("role") == "user" for m in messages):
+            raise ValueError("NemoChonk chat needs a user message")
+        final = messages[-1]
+        if final.get("role") not in ("user", "tool") and not (final.get("role") == "assistant" and final.get("prefix")):
+            raise ValueError("NemoChonk chat must end with a user message, tool result or assistant prefix")
+        previous_role = None
+        for index, message in enumerate(messages):
+            role = message.get("role")
+            if role not in ("system", "user", "assistant", "tool"):
+                raise ValueError(f"Unsupported NemoChonk chat role {role!r}")
+            if role == "system" and previous_role in ("assistant", "tool"):
+                raise ValueError(f"A NemoChonk system message cannot follow an {previous_role} message")
+            if role == "tool" and previous_role not in ("assistant", "tool"):
+                raise ValueError("NemoChonk tool results must follow an assistant tool call")
+            if role != "assistant" and message.get("tool_calls"):
+                raise ValueError("Only a NemoChonk assistant message can contain tool calls")
+            prefix = message.get("prefix", False)
+            if type(prefix) is not bool:
+                raise ValueError("NemoChonk prefix must be a boolean")
+            if prefix and (role != "assistant" or index != len(messages) - 1):
+                raise ValueError("Only the final NemoChonk assistant message can be a prefix")
+            previous_role = role
+
+    def _tool_definitions(self, functions: dict[str, dict]) -> list[int]:
+        if not functions:
+            return []
+        definitions = [
+            {"type": "function", "function": {
+                "name": name, "description": function.get("description") or "",
+                "parameters": function.get("parameters") or {},
+            }}
+            for name, function in functions.items()
+        ]
+        return [self.special_str_to_id["[AVAILABLE_TOOLS]"],
+                *self.encode(json.dumps(definitions, ensure_ascii=False)),
+                self.special_str_to_id["[/AVAILABLE_TOOLS]"]]
+
+    def _encode_tool_calls(self, messages: list[dict]) -> tuple[list[int], list[str]]:
+        ids, call_ids = [], []
+        for message in messages:
+            for call in message.get("tool_calls") or []:
+                call_id = call.get("id")
+                if not isinstance(call_id, str) or not call_id or call_id == "null" or call_id in call_ids:
+                    raise ValueError("NemoChonk tool calls need distinct nonempty IDs")
+                function = call.get("function", call)
+                arguments = tool_arguments(function.get("arguments"), f"NemoChonk tool call {call_id!r} arguments")
+                ids.extend([self.special_str_to_id["[TOOL_CALLS]"], *self.encode(function["name"]),
+                            self.special_str_to_id["[ARGS]"], *self.encode(json.dumps(arguments, ensure_ascii=False))])
+                call_ids.append(call_id)
+        return ids, call_ids
+
+    def _encode_tool_results(self, messages: list[dict], call_ids: list[str]) -> list[int]:
+        results = {message.get("tool_call_id"): message for message in messages}
+        if set(results) != set(call_ids) or len(results) != len(messages):
+            raise ValueError("NemoChonk requires one tool result for each preceding tool call ID")
+        ids = []
+        for call_id in call_ids:
+            ids.extend([self.special_str_to_id["[TOOL_RESULTS]"], *self._encode_chat_group([results[call_id]]),
+                        self.special_str_to_id["[/TOOL_RESULTS]"]])
+        return ids
+
+    def encode_messages(
+        self, messages: list[dict], *, reasoning_effort: str | None = None, tools: list[dict] | None = None,
+    ) -> list[int]:
         settings = self.reasoning_settings
         effort = settings.get("default") if reasoning_effort is None else reasoning_effort
         if effort is not None and effort not in settings.get("values", ()):
             raise ValueError(f"Unsupported NemoChonk reasoning_effort {effort!r}")
-        if not any(m.get("role") == "user" for m in messages):
-            raise ValueError("NemoChonk chat needs a user message")
-        if messages[-1].get("role") != "user":
-            raise ValueError("NemoChonk text chat must end with a user message")
-        previous_role = None
-        for message in messages:
-            role = message.get("role")
-            if role not in ("system", "user", "assistant"):
-                raise ValueError(f"Unsupported NemoChonk chat role {role!r}")
-            if role == "system" and previous_role == "assistant":
-                raise ValueError("A NemoChonk system message cannot follow an assistant message")
-            if message.get("prefix", False) is not False:
-                raise ValueError("Assistant prefixes are unsupported in NemoChonk text chat")
-            previous_role = role
-
+        functions = validate_tools(tools)
+        self._validate_roles(messages)
         ids = [self.bos_id]
         first_user = True
-        for role, group in groupby(messages, key=lambda message: message.get("role")):
+        pending_calls = []
+        for role, items in groupby(messages, key=lambda message: message.get("role")):
+            group = list(items)
+            if role == "tool":
+                ids.extend(self._encode_tool_results(group, pending_calls))
+                pending_calls = []
+                continue
+            if pending_calls:
+                raise ValueError("NemoChonk tool calls must be followed by their results")
             if role == "system":
                 for message in group:
                     ids.extend([self.sys_start, *self._encode_chat_group([message]), self.sys_end])
                 continue
-            text = self._encode_chat_group(group)
             if role == "user":
-                if first_user and effort is not None:
-                    ids.append(self.special_str_to_id["[MODEL_SETTINGS]"])
-                    ids.extend(self.encode(json.dumps({"reasoning_effort": effort})))
-                    ids.append(self.special_str_to_id["[/MODEL_SETTINGS]"])
-                ids.extend([self.inst_start, *text, self.inst_end])
+                if first_user:
+                    ids.extend(self._tool_definitions(functions))
+                    if effort is not None:
+                        ids.extend([self.special_str_to_id["[MODEL_SETTINGS]"],
+                                    *self.encode(json.dumps({"reasoning_effort": effort})),
+                                    self.special_str_to_id["[/MODEL_SETTINGS]"]])
+                ids.extend([self.inst_start, *self._encode_chat_group(group), self.inst_end])
                 first_user = False
             else:
-                ids.extend([*text, self.eos_id])
+                prefix = group[-1].get("prefix", False)
+                ids.extend(self._encode_chat_group(group, prefix=prefix))
+                calls, pending_calls = self._encode_tool_calls(group)
+                ids.extend(calls)
+                if not prefix:
+                    ids.append(self.eos_id)
+        if pending_calls:
+            raise ValueError("NemoChonk tool calls must be followed by their results")
         return ids
 
-    def parse_chat(self, ids: list[int]) -> dict:
+    def _decode_tool_calls(self, ids: list[int], functions: dict[str, dict]) -> list[dict]:
+        offsets = [i for i, token in enumerate(ids) if token == self.tool_calls_start] + [len(ids)]
+        calls = []
+        for start, stop in zip(offsets, offsets[1:]):
+            block = ids[start + 1:stop]
+            if self.tool_args_start not in block:
+                continue
+            separator = block.index(self.tool_args_start)
+            name = self.decode(block[:separator])
+            raw = self.decode(block[separator + 1:])
+            if name not in functions or not raw.strip():
+                continue
+            try:
+                args = tool_arguments(raw, "NemoChonk tool arguments")
+            except REQUEST_ERRORS:
+                continue
+            calls.append(openai_tool_call(name, args))
+        return calls
+
+    def parse_chat(self, ids: list[int], *, functions: dict[str, dict] | None = None, thinking_open: bool = False) -> dict:
         reasoning, content = [], []
-        target = content
-        for token in ids:
-            if token == self.eos_id:
-                break
+        target = reasoning if thinking_open else content
+        calls = []
+        end = ids.index(self.eos_id) if self.eos_id in ids else len(ids)
+        for i, token in enumerate(ids[:end]):
             if token == self.think_start:
                 target = reasoning
             elif token == self.think_end:
                 target = content
+            elif token == self.tool_calls_start and target is content and functions:
+                calls = self._decode_tool_calls(ids[i:end], functions)
+                break
             else:
                 target.append(token)
-        return {"role": "assistant", "content": self.decode(content, skip_special=True),
-                "reasoning_content": self.decode(reasoning, skip_special=True) or None}
+        message = {"role": "assistant", "content": self.decode(content, skip_special=True),
+                   "reasoning_content": self.decode(reasoning, skip_special=True) or None}
+        if calls:
+            message["tool_calls"] = calls
+        return message
 
     def decode(self, ids: list[int], *, skip_special: bool = False) -> str:
         out = bytearray()
@@ -1215,17 +1310,25 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
                 max_toks = request_max_tokens(body, 128)
                 options = template_options(body)
                 tools = body.get("tools")
-                validate_tools(tools)
-                if tools:
-                    raise ValueError("NemoChonk chat in this runner supports text messages")
+                functions = validate_tools(tools)
                 effort = request_effort(body, options, ("low", "high", "max"))
                 if is_chat:
-                    if body.get("continue_final_message", False) is not False:
-                        raise ValueError("Assistant prefixes are unsupported in NemoChonk text chat")
-                    pids = tok.encode_messages(request_messages(body, thinking_parts=True), reasoning_effort=effort)
+                    messages = request_messages(body, thinking_parts=True)
+                    continue_final = body.get("continue_final_message", False)
+                    if type(continue_final) is not bool:
+                        raise ValueError("continue_final_message must be a boolean")
+                    if continue_final:
+                        if messages[-1]["role"] != "assistant":
+                            raise ValueError("continue_final_message requires a final assistant message")
+                        if "prefix" in messages[-1] and type(messages[-1]["prefix"]) is not bool:
+                            raise ValueError("NemoChonk prefix must be a boolean")
+                        messages = [*messages[:-1], {**messages[-1], "prefix": True}]
+                    pids = tok.encode_messages(messages, reasoning_effort=effort, tools=tools)
                 else:
                     if effort is not None:
                         raise ValueError("reasoning_effort requires /v1/chat/completions")
+                    if functions:
+                        raise ValueError("tools requires /v1/chat/completions")
                     pids = tok.encode(body.get("prompt", ""), add_bos=True)
                 max_toks = completion_budget(len(pids), host.max_seq, max_toks)
             except REQUEST_ERRORS as exc:
@@ -1236,12 +1339,18 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
             except ContextLimitError as exc:
                 self._send(400, {"error": str(exc)})
                 return
-            finish = "stop" if gids and gids[-1] == tok.eos_id else "length"
-            choice = {"index": 0, "finish_reason": finish}
+            ended = tok.eos_id in gids
             if is_chat:
-                choice["message"] = tok.parse_chat(gids)
+                last_boundary = next(
+                    (token for token in reversed(pids) if token in (tok.eos_id, tok.think_start, tok.think_end)),
+                    tok.eos_id,
+                )
+                message = tok.parse_chat(gids, functions=functions, thinking_open=last_boundary == tok.think_start)
+                finish = "length" if not ended else "tool_calls" if message.get("tool_calls") else "stop"
+                choice = {"index": 0, "message": message, "finish_reason": finish}
             else:
-                choice["text"] = tok.decode(gids, skip_special=True)
+                choice = {"index": 0, "text": tok.decode(gids, skip_special=True),
+                          "finish_reason": "stop" if ended else "length"}
             self._send(
                 200,
                 {
