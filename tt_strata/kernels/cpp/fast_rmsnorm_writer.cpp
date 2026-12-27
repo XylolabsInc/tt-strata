@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace frms_w {
 
@@ -54,8 +55,8 @@ void kernel_main() {
             const uint32_t off_r = dt * frms_w::FP32_TILE + (fl + 1u) * 1024u + fr * 64u;
             const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(rd + off_l);
             const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(rd + off_r);
-            tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(dst);
-            tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(dst + 1024u);
+            auto* dl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+            auto* dr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + 1024u);
 #pragma GCC unroll 8
             for (uint32_t q = 0; q < 16; ++q) {
                 dl[q] = sl[q];
@@ -66,15 +67,15 @@ void kernel_main() {
             const uint32_t off_r = dt * frms_w::BF_TILE + (fl + 1u) * 512u + fr * 32u;
             const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(rd + off_l);
             const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(rd + off_r);
-            tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(dst);
-            tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(dst + 512u);
+            auto* dl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+            auto* dr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + 512u);
 #pragma GCC unroll 8
             for (uint32_t q = 0; q < 8; ++q) {
                 dl[q] = sl[q];
                 dr[q] = sr[q];
             }
         }
-        asm volatile("fence" ::: "memory");
+        strata::store_done(dst + (OUT_FP32 ? 1084u : 540u));
         noc_async_write_page(t0 + i, y_acc, dst);
     }
     noc_async_write_barrier();

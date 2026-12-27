@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace rar2_w {
 
@@ -77,14 +78,14 @@ inline void unpack_write_l1(uint32_t rd, uint32_t lscr, uint32_t out_addr, uint3
         const uint32_t dst = lscr + i * BF_TILE;
         const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(rd + off_l);
         const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(rd + off_r);
-        tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(dst);
-        tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(dst + 512u);
+        auto* dl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+        auto* dr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + 512u);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sl[q];
             dr[q] = sr[q];
         }
-        asm volatile("fence" ::: "memory");
+        strata::store_done(dr + 7u);
         const uint64_t oa = next_l1_addr(out_addr, bank, boff);
         noc_async_write(dst, oa, BF_TILE);
     }

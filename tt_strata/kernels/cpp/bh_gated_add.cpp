@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 inline float u32_to_f32(uint32_t u) { union { float f; uint32_t u; } v; v.u = u; return v.f; }
@@ -100,13 +101,13 @@ void kernel_main() {
         const tt_l1_ptr uint16_t* s0 = reinterpret_cast<const tt_l1_ptr uint16_t*>(l_sh + i * 128u);
         const tt_l1_ptr uint16_t* s1 = reinterpret_cast<const tt_l1_ptr uint16_t*>(l_sh + i * 128u + 64u);
         const uint32_t dst = l_out + i * BF_TILE;
-        tt_l1_ptr uint16_t* d0 = reinterpret_cast<tt_l1_ptr uint16_t*>(dst);
-        tt_l1_ptr uint16_t* d1 = reinterpret_cast<tt_l1_ptr uint16_t*>(dst + 512u);
+        auto* d0 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst);
+        auto* d1 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst + 512u);
         for (uint32_t c = 0; c < 16u; ++c) {
             d0[c] = f32_to_bf16_rne(bf16_to_f32(y0[c]) + g * bf16_to_f32(s0[c]));
             d1[c] = f32_to_bf16_rne(bf16_to_f32(y1[c]) + g * bf16_to_f32(s1[c]));
         }
-        asm volatile("fence" ::: "memory");
+        strata::store_done(d1 + 14u);
         noc_async_write_page(t0 + i, out_acc, dst);
     }
     noc_async_write_barrier();

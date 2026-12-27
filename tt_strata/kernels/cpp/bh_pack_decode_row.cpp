@@ -4,6 +4,7 @@
 // input tiles as a dense BF16 tile in the order consumed by reduce4.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 void kernel_main() {
     constexpr uint32_t kt = get_compile_time_arg_val(0);
@@ -31,11 +32,11 @@ void kernel_main() {
     if constexpr (dram) {
         for (uint32_t off = 0; off < 2048u; off += 64u) {
             const auto* src = reinterpret_cast<const tt_l1_ptr uint32_t*>(dst + 2048u + off);
-            auto* out_row = reinterpret_cast<tt_l1_ptr uint32_t*>(dst + 32u + off);
+            auto* out_row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + 32u + off);
 #pragma GCC unroll 8
             for (uint32_t i = 0; i < 8; ++i) out_row[i] = src[i];
         }
-        asm volatile("fence" ::: "memory");
+        strata::store_done(dst + 2044u);
     }
     noc_async_write(dst, out.get_noc_addr(tile), 2048u);
     noc_async_write_barrier();
