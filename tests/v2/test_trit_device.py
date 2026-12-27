@@ -177,6 +177,24 @@ def require_layout(pack, model, layer, mode):
     return {"parts": list(actual), "stock": reason, "native": bool(pack.get("trit_native"))}
 
 
+def require_device_codecs(pack, image, *, rank=None):
+    """Compare codes read back from each device using the original bank table."""
+    ranks = range(4) if rank is None else (rank,)
+    banks = image.sidecar["banks"]
+    experts = image.sidecar["E"]
+    for part, table in zip(("gu", "dn"), image.arrays[1::2], strict=True):
+        source = table.reshape(4, experts, banks, 64).view("<u4")[..., 0]
+        converted = part in pack.get("trit_parts", ())
+        for r, shard in zip(ranks, shards(pack[f"{part}_meta"], pack["chips"]), strict=True):
+            actual = shard.contiguous().numpy().reshape(experts, banks, 64).view("<u4")[..., 0]
+            if converted:
+                assert np.any(source[r] == trit.CODEC_S15_5TRIT), (part, r, "no source ternary codes")
+                expected = np.where(source[r] == trit.CODEC_S15_5TRIT, trit.CODEC_S15_5TRIT_T, source[r])
+            else:
+                expected = source[r]
+            np.testing.assert_array_equal(actual, expected, err_msg=f"{part} rank {r} expert codecs")
+
+
 def program_shapes(records):
     return {(row["role"], row["trits"], row["cb_bytes"], tuple(map(tuple, row["compile_args"]))) for row in records}
 
@@ -322,7 +340,9 @@ def observe_programs(dev, records, link_only, watcher_size=False, *, output_hook
         role = str(program.kernels[0].kernel_source).splitlines()[0].split()
         tag = role[1] if len(role) == 3 and role[0] == "#define" else ""
         if tag in EXPERT_PROGRAM_PARTS:
-            trits = "#define STRATA_TRIT_SFPU 1" in str(program.kernels[2].kernel_source)
+            markers = {"#define STRATA_TRIT_SFPU 1" in str(kernel.kernel_source) for kernel in program.kernels}
+            assert len(markers) == 1, (tag, "reader, writer and compute must agree on the weight layout")
+            (trits,) = markers
             cbs = sum(cb.total_size for cb in program.cbs)
             ctas = [list(k.compile_time_args) for k in program.kernels]
             if tag in ("STRATA_BMGU_READER", "STRATA_BMDN_READER"):
@@ -524,6 +544,7 @@ def capture(args):
         P = (trit.upload_image(dev, image, rank=args.rank) if args.chips == 1 else
              native_layer(dev, image))
         layout = require_layout(P, args.model, args.layer, args.mode)
+        require_device_codecs(P, image, rank=args.rank if args.chips == 1 else None)
         h128 = moe.fwht128_matrix(dev)
         if args.clock_ticks:
             clock = DeviceClock(dev)
@@ -682,6 +703,7 @@ def release_loader(args):
             else:
                 assert not pack.get("trit_parts") and fallback in pack["trit_fallback"]
             assert pack["gu_ps"] == 2 and pack["dn_cpb"] == 8 and pack["inv_sxd"] is None
+            require_device_codecs(pack, image)
             if not mode or fallback:
                 actual = [x.numpy().copy() for name in ("gu_meta", "dn_meta") for x in shards(pack[name], 4)]
                 if reference:
@@ -711,9 +733,35 @@ def release_loader(args):
             assert release.call_count == 2, "release both staged GU tensors"
             assert mapping.call_count == 1, "reuse the original mmap"
             check(pack, 1, fallback="injected bank-end rejection")
+
+        # Use the real loader and a private copy-on-write view of Ling L5.
+        # Expert 0, bank 0 starts at byte 0 of its original ternary image.
+        assert image.arrays[1][0, 0, :8].view("<u4").tolist() == [trit.CODEC_S15_5TRIT, 0]
+        bank_file = Path(f"{image.prefix}.bh_ep4.bin")
+        gu_offset = image.sidecar["tensors"]["gu"]["off"]
+        original_map = np.memmap
+
+        def corrupt(path, *args, **kwargs):
+            raw = original_map(path, *args, **kwargs)
+            if Path(path) == bank_file and kwargs.get("mode") == "c":
+                raw[gu_offset] = 243
+            return raw
+
+        with patch.object(np, "memmap", side_effect=corrupt) as mapping:
+            with patch.dict(os.environ, {"STRATA_TRIT_SFPU": "0"}):
+                check(native_layer(dev, image), 0)
+            with patch.object(ttnn, "from_torch", side_effect=AssertionError("uploaded corrupt weights")) as upload:
+                try:
+                    native_layer(dev, image)
+                except trit.InvalidBankCode as exc:
+                    assert str(bank_file) in str(exc)
+                else:
+                    raise AssertionError("accepted an invalid five-trit byte")
+                upload.assert_not_called()
+            assert mapping.call_count == 2, "each arm must map the same bank once"
     finally:
         ttnn.close_mesh_device(dev)
-    print("5 pre-enqueue rejections and 4 native loader paths passed", flush=True)
+    print("5 pre-enqueue rejections and 6 native loader paths passed", flush=True)
 
 
 def batch_contract_source(original, filename, role, *, poison):
@@ -939,6 +987,7 @@ def guarded(args):
     try:
         pack = native_layer(dev, image) if args.chips == 4 else trit.upload_image(dev, image, rank=args.rank)
         layout = require_layout(pack, args.model, args.layer, args.mode)
+        require_device_codecs(pack, image, rank=args.rank if args.chips == 1 else None)
         # The loaded descriptor still selects its kernel after the environment changes.
         os.environ["STRATA_TRIT_SFPU"] = str(1 - args.mode)
         with patch.object(trit, "kernel_source", source):
@@ -1014,6 +1063,7 @@ def capture_replay(args):
     try:
         P = native_layer(dev, image)
         layout = require_layout(P, args.model, layer, args.mode)
+        require_device_codecs(P, image)
         os.environ["STRATA_TRIT_SFPU"] = str(1 - args.mode)
         h128 = moe.fwht128_matrix(dev)
         gen = torch.Generator().manual_seed(47)

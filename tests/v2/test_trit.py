@@ -5,6 +5,7 @@ import ctypes
 import os
 import shlex
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -82,13 +83,14 @@ def test_transpose_pages_match_reference_and_inverse(kt, cols, slices, use_nativ
 
 
 @pytest.mark.parametrize("use_native", [False, True])
+@pytest.mark.parametrize("kt,row", [(40, 3), (128, 127), (72, 71)])
 @pytest.mark.parametrize("byte,value", [(51, 243), (204, 80), (204, 162), (205, 1), (207, 81)])
-def test_refuse_bad_code_and_padding(byte, value, use_native, native_library):
-    raw = source_tiles(40, 1)
-    raw[3, 0, byte] = value
-    output = np.zeros((trit.page_count(40, 1), 1024, 4), dtype=np.uint8)
+def test_refuse_bad_code_and_padding(kt, row, byte, value, use_native, native_library):
+    raw = source_tiles(kt, 1)
+    raw[row, 0, byte] = value
+    output = np.zeros((trit.page_count(kt, 1), 1024, 4), dtype=np.uint8)
     native = trit._native(str(native_library)) if use_native else None
-    with pytest.raises(ValueError, match="five-trit"):
+    with pytest.raises(trit.InvalidBankCode, match="five-trit"):
         trit._transpose_slice(raw, output, 1, 0, native)
 
 
@@ -176,6 +178,59 @@ def expert_image(monkeypatch):
     return manifest, ep, tuple(arrays), core_slices
 
 
+def test_mixed_bank_preserves_relocated_s2_and_s3_blobs(native_library):
+    kt, cols, banks, experts = 72, 4, 8, 12
+    codes = (trit.CODEC_S15_5TRIT, trit.CODEC_S2K, trit.CODEC_S3K)
+    lengths = [trit.bank_blob_lengths(kt, cols, codec, 4) for codec in codes]
+    width = sum(map(sum, lengths))
+    raw = np.zeros((4, 1, banks, width), dtype=np.uint8)
+    meta = np.zeros((4, experts * banks, 64), dtype=np.uint8)
+    table = meta.reshape(4, experts, banks, 64).view("<u4")
+    table[..., 0] = trit.SKIP
+    rng = np.random.default_rng(587)
+    for rank in range(4):
+        for bank in range(banks):
+            cursor = 0
+            for index, (codec, (w, s, h)) in enumerate(zip(codes, lengths, strict=True)):
+                e = rank + index * 4
+                table[rank, e, bank, :4] = (codec, cursor, cursor + w, cursor + w + s if h else 0)
+                end = cursor + w + s + h
+                raw[rank, 0, bank, cursor:end] = rng.integers(0, 256, end - cursor, dtype=np.uint8)
+                if codec == trit.CODEC_S15_5TRIT:
+                    tiles = source_tiles(kt, cols, seed=rank + bank)
+                    raw[rank, 0, bank, cursor:cursor+w] = np.concatenate(
+                        tuple(group.flatten() for group in np.split(tiles, 2, axis=1))
+                    )
+                cursor = end
+
+    ep = dict(I=32*kt, E=experts, banks=banks, chips=4, dn_wrow=width, dn_r=1)
+    slices = [(bank, col, 2, 0) for bank in range(banks) for col in (0, 2)]
+    matrix = trit._plan("dn", raw.reshape(4, 1, -1), meta, ep, slices)
+    assert matrix.enabled
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        data, new = matrix.convert(pool, trit._native(str(native_library)))
+    actual = new.reshape(4, experts, banks, 64).view("<u4")
+    page_bytes = trit.page_count(kt, cols) * 4096
+    for rank in range(4):
+        for bank in range(banks):
+            packed = data.reshape(4, -1, banks, 4096)[rank, :, bank].flatten()
+            assert actual[rank, rank, bank, 0] == trit.CODEC_S15_5TRIT_T
+            np.testing.assert_array_equal(
+                trit.inverse(kt, cols, packed[:page_bytes]), source_tiles(kt, cols, seed=rank + bank)
+            )
+            cursor = page_bytes + lengths[0][1]
+            for i, codec in enumerate(codes[1:], start=1):
+                e = rank + i * 4
+                w, s, h = lengths[i]
+                expected = (codec, cursor, cursor + w, cursor + w + s if h else 0)
+                np.testing.assert_array_equal(actual[rank, e, bank, :4], expected)
+                for src, dst, size in zip(table[rank, e, bank, 1:4], expected[1:], lengths[i], strict=True):
+                    if size:
+                        assert dst != src, "the test must move the stock blob"
+                        np.testing.assert_array_equal(packed[dst:dst+size], raw[rank, 0, bank, src:src+size])
+                cursor += w + s + h
+
+
 def test_prepare_converts_both_projections_without_opening_files(tmp_path, expert_image, native_library, monkeypatch):
     manifest, ep, arrays, core_slices = expert_image
     monkeypatch.setenv("STRATA_TRIT_HOST_LIB", str(native_library))
@@ -227,6 +282,19 @@ def test_prepare_falls_back_for_offsets_or_declarations(tmp_path, expert_image):
                                       dn_cpb=4, appended=False, codec_issue=issue)
         assert all(a is b for a, b in zip(arrays, result))
         assert reason in status["trit_fallback"]
+
+
+def test_converter_discovers_the_packaged_helper(monkeypatch):
+    monkeypatch.delenv("STRATA_TRIT_HOST_LIB", raising=False)
+    seen = []
+
+    def load(path):
+        seen.append(Path(path))
+        return load
+
+    monkeypatch.setattr(trit, "_native", load)
+    assert trit._converter() is load
+    assert seen == [Path(trit.__file__).with_name("libstrata_trit.so")]
 
 
 def test_numpy_converter_warns_once(tmp_path, monkeypatch, caplog):
