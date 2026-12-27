@@ -1847,7 +1847,7 @@ def pack_layer_from_mixed_store(
     import json as _json
     import numpy as np
 
-    from tt_strata.format.mckp_metadata import validate_banked_codecs
+    from tt_strata.format.mckp_metadata import record_codec_declaration, validate_banked_codecs
     from tt_strata.format.tensix_format import CODEC_NAME
 
     CODEC_SKIP = 255
@@ -1857,11 +1857,7 @@ def pack_layer_from_mixed_store(
     manifest = _json.loads(meta_path.read_text()) if meta_path.is_file() else {}
     if manifest:
         assert int(manifest["H"]) == H and int(manifest["I"]) == I and int(manifest["E"]) == E
-    recs_by_e = {int(r["e"]): r for r in manifest.get("records", ())}
-    for eid, entry in recs_by_e.items():
-        codec = entry.get("codec")
-        if type(codec) is not int or codec not in CODEC_NAME:
-            raise ValueError(f"{meta_path}: expert {eid} has unknown codec {codec!r}")
+    records = manifest.get("records", ())
     mode = act_mode or str(manifest.get("act_mode", "swiglu"))
     assert mode in ("swiglu", "clamped_relu2"), f"Unsupported act_mode={mode!r}"
     it = I // TILE
@@ -1921,8 +1917,9 @@ def pack_layer_from_mixed_store(
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
             gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
-            declared = [int(recs_by_e[e]["codec"]) for e in range(E)] if recs_by_e.keys() == set(range(E)) else None
-            gu_declared = epm.get("codecs", declared)
+            gu_declared = epm.get("codecs")
+            if gu_declared is None:
+                gu_declared = record_codec_declaration(records, E, label=str(meta_path))
             bfp4_only = validate_banked_codecs(
                 gum_arr, dnm_arr, label=str(bh_ep_bin), experts=E, banks=banks, chips=chips,
                 gu_declared=gu_declared, dn_declared=epm.get("codecs_dn", gu_declared),
@@ -1994,10 +1991,17 @@ def pack_layer_from_mixed_store(
         raise FileNotFoundError(f"{meta_path}: required when no matching EP{chips} image is available")
     if "bytes" in manifest and bin_path.stat().st_size < int(manifest["bytes"]):
         raise ValueError(f"{bin_path}: binary ends before the size declared in the manifest")
+    recs_by_e = {int(r["e"]): r for r in records}
     if recs_by_e.keys() != set(range(E)):
         raise ValueError(f"{meta_path}: expected one record for each of the {E} experts")
     for eid, entry in recs_by_e.items():
-        if int(entry["codec"]) not in (CODEC_S2K, CODEC_S3K):
+        try:
+            codec = int(entry["codec"])
+        except (KeyError, OverflowError, TypeError, ValueError):
+            codec = None
+        if codec not in CODEC_NAME:
+            raise ValueError(f"{meta_path}: expert {eid} has unknown codec {entry.get('codec')!r}")
+        if codec not in (CODEC_S2K, CODEC_S3K):
             raise ValueError(f"{meta_path}: expert {eid} uses codec {entry['codec']!r} without a compatible EP image. "
                              "The raw MCKP loader supports S2_K and S3_K.")
 

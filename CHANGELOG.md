@@ -14,6 +14,8 @@
   hydra-1-flash and INTELLECT-4. Select a fitting program per loaded shape and
   retry a capture after warming a smaller program. The default remains off.
 - Reject incompatible expert codecs before uploading packed expert weights.
+- Read codec counts in DeepSeek and Ling expert sidecars. Warn when a manifest
+  disagrees with the packed bank codecs.
 
 ## v0.1.5
 

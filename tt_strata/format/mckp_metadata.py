@@ -2,12 +2,63 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Validate the codec words of packed expert banks before device upload."""
 
+import logging
+
 import numpy as np
 
 from .tensix_format import CODEC_BFP4_R, CODEC_NAME, CODEC_S15_5TRIT, CODEC_S2K, CODEC_S3K
 
 SKIP = 255
 BATCHED_MCKP_CODECS = (CODEC_S2K, CODEC_S3K, CODEC_S15_5TRIT)
+_CODEC_IDS = frozenset(map(str, CODEC_NAME))
+_LOG = logging.getLogger(__name__)
+
+
+def record_codec_declaration(records, experts, *, label):
+    """Read the optional raw-code records accompanying a packed bank image."""
+    if not records:
+        return None
+    try:
+        by_id = {int(record["e"]): record.get("codec") for record in records}
+        if len(records) == experts and by_id.keys() == set(range(experts)):
+            return [by_id[e] for e in range(experts)]
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+        pass
+    _LOG.warning("%s has an unrecognized expert record list. Using packed bank codecs.", label)
+    return None
+
+
+def _codec_counts(codes):
+    ids, counts = np.unique(codes[codes != SKIP], return_counts=True)
+    return dict(zip(map(int, ids), map(int, counts), strict=True))
+
+
+def _check_declaration(codes, declared, *, label, part, sharding):
+    if declared is None:
+        return
+    if isinstance(declared, dict):
+        # DeepSeek and Ling describe each projection with counts, including
+        # zero counts. EP has one owner per expert. TP4_I repeats the list on
+        # each rank, so each rank has its own copy of the counts.
+        counts = declared.get("gu" if part == "gate/up" else "dn")
+        if isinstance(counts, dict) and all(
+            str(codec) in _CODEC_IDS and type(count) is int and count >= 0
+            for codec, count in counts.items()
+        ):
+            expected = {int(codec): count for codec, count in counts.items() if count}
+            ranks = codes if sharding == "tp4_i" else (codes.ravel(),)
+            if all(_codec_counts(rank) == expected for rank in ranks):
+                return
+        _LOG.warning("%s %s codec counts disagree with the store manifest. Using packed bank codecs.", label, part)
+        return
+    try:
+        expected = np.asarray(declared)
+    except (TypeError, ValueError):
+        expected = None
+    if (expected is not None and expected.shape == (codes.shape[-1],) and expected.dtype.kind in "iu"
+            and np.all((codes == SKIP) | (codes == expected))):
+        return
+    _LOG.warning("%s %s codec list disagrees with the store manifest. Using packed bank codecs.", label, part)
 
 
 def validate_banked_codecs(gu, dn, *, label, experts, banks, chips, decode_only=0, sharding="ep",
@@ -27,11 +78,9 @@ def validate_banked_codecs(gu, dn, *, label, experts, banks, chips, decode_only=
             raise ValueError(f"{label}: unknown {part} expert codec(s) {unknown}")
         if np.any(codes != first):
             raise ValueError(f"{label}: inconsistent {part} codec across an expert's banks")
-        if declared is not None:
-            expected = np.asarray(declared)
-            if expected.shape != (experts,) or np.any((first[..., 0] != SKIP) & (first[..., 0] != expected)):
-                raise ValueError(f"{label}: {part} bank codec disagrees with the store manifest")
-        kinds.append(first[..., 0])
+        per_expert = first[..., 0]
+        _check_declaration(per_expert, declared, label=label, part=part, sharding=sharding)
+        kinds.append(per_expert)
 
     gate, down = kinds
     if not np.array_equal(gate == SKIP, down == SKIP):
