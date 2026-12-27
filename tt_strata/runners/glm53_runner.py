@@ -401,11 +401,10 @@ class Glm53DecoderLayer:
 
     def decode_step(self, hyper_4xh, cur_pos, idx_pos, mask_row):
         import ttnn
-        from . import bh_tp4_ops as tp4
         from tt_strata.kernels import strata_moe as sm
         fuse_r4 = (self.chips == 4 and os.environ.get("STRATA_FUSED_MHC_R4", "0") == "1" and os.environ.get("STRATA_CCL_MODE", "").strip().lower() == "ag_r4")
-        post_a, comb_a, col_a = self.attn_hc.collapse(hyper_4xh)
-        ha = tp4.fast_rms_norm(col_a, self.in_norm, self.eps); ttnn.deallocate(col_a)
+        fuse_prepare = os.environ.get("STRATA_FUSED_MHC_PREPARE", "0") == "1"
+        post_a, comb_a, ha = self.attn_hc.prepare_decode(hyper_4xh, self.in_norm, self.eps, fuse=fuse_prepare)
         if fuse_r4:
             ya_loc = self.attn.decode(ha, cur_pos, idx_pos, mask_row, reduce=False) if self.is_mla else self.attn.decode(ha, reduce=False)
             ttnn.deallocate(ha)
@@ -415,8 +414,7 @@ class Glm53DecoderLayer:
             ttnn.deallocate(ha)
             hyper_4xh = self.attn_hc.inject(hyper_4xh, ya, post_a, comb_a)
 
-        post_m, comb_m, col_m = self.ffn_hc.collapse(hyper_4xh)
-        hm = tp4.fast_rms_norm(col_m, self.post_norm, self.eps); ttnn.deallocate(col_m)
+        post_m, comb_m, hm = self.ffn_hc.prepare_decode(hyper_4xh, self.post_norm, self.eps, fuse=fuse_prepare)
         try:
             if self.is_moe:
                 ym = self.mlp.decode(hm, reduce=not fuse_r4)
@@ -873,6 +871,7 @@ def main():
     ap.add_argument("--fabric", default="FABRIC_1D")
     ap.add_argument("--split", type=int, default=22)
     ap.add_argument("--prompt", default="Explain what a mixture-of-experts transformer is in two sentences.")
+    ap.add_argument("--prompt-ids-json", type=Path, help="Use an exact prompt from a JSON array of token IDs")
     ap.add_argument("--max-new-tokens", type=int, default=64)
     ap.add_argument("--max-seq", type=int, default=4224)
     ap.add_argument("--trace", action="store_true")
@@ -896,7 +895,20 @@ def main():
 
     model_name = _resolve_model_name(store, args.model_name)
     tok = Tokenizer.from_file(str(store / "tokenizer.json"))
-    prompt_ids = tok.encode(args.prompt, add_special_tokens=False).ids
+    if args.prompt_ids_json is None:
+        prompt_ids = tok.encode(args.prompt, add_special_tokens=False).ids
+    else:
+        try:
+            prompt_ids = json.loads(args.prompt_ids_json.read_text())
+            vocab = int(store_info.cfg["vocab_size"])
+            if not isinstance(prompt_ids, list) or not prompt_ids or any(
+                type(token) is not int or not 0 <= token < vocab for token in prompt_ids
+            ):
+                raise ValueError("expected a nonempty JSON array of model token IDs")
+            if len(prompt_ids) + max(0, args.max_new_tokens - 1) > args.max_seq:
+                raise ValueError("prompt and decode steps exceed --max-seq")
+        except (KeyError, OSError, ValueError) as exc:
+            ap.error(str(exc))
 
     t_load0 = time.perf_counter()
     stage_dram = {}

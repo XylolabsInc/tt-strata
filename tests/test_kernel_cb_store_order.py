@@ -15,6 +15,7 @@ from test_kernel_noc_store_order import COMMENTS, CPP, compact, kernel_paths
 PACKER_FILES = {
     "bh_clamped_swiglu_compute.cpp",
     "bh_gdn_gates_sfpu_compute.cpp",
+    "bh_glm53_stream_prepare_compute.cpp",
     "bh_kda_1pass_compute.cpp",
     "bh_kda_gnorm_compute.cpp",
     "bh_kda_step_compute.cpp",
@@ -348,6 +349,15 @@ EXCEPTIONS = {
     "bh_glm53_mhc_collapse.cpp": (
         (NOC, (
             "cb_push_back(cb_fn,K_PER_CORE)",
+        )),
+    ),
+    "bh_glm53_stream_prepare_data.cpp": (
+        ("The wrapper around the projection reader and its macro. It reads back per CB; CB 1 is filled by NoC reads.", (
+            "cb_push_back(cb,pages)",
+            "cb_push_back(cb,pages)",
+        )),
+        ("The other workers write the mailbox over the NoC, and wait_ready sees all of them first.", (
+            "cb_push_back(cb_mail,4)",
         )),
     ),
     "bh_group_router_logits.cpp": (

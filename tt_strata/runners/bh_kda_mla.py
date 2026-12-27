@@ -1895,6 +1895,25 @@ class BlackholeSinkhornMHC:
         post_bf = ttnn.typecast(post, ttnn.bfloat16); ttnn.deallocate(post)
         return post_bf, comb_t, ops.rows(collapsed, 1)
 
+    def prepare_decode(self, hyper_4xh, weight, norm_eps, *, fuse=False):
+        import ttnn
+        from .bh_tp4_ops import fast_rms_norm
+
+        if fuse:
+            from tt_strata.kernels import bh_glm53_stream_prepare as fused
+
+            if fused.configured(self):
+                prepared = fused.prepare(
+                    hyper_4xh, self.fn_t, self.params_rm, weight,
+                    stream_eps=self.rms_eps, norm_eps=norm_eps,
+                )
+                if prepared is not None:
+                    return prepared
+        post, comb, collapsed = self.collapse(hyper_4xh)
+        normalized = fast_rms_norm(collapsed, weight, norm_eps)
+        ttnn.deallocate(collapsed)
+        return post, comb, normalized
+
     def inject(self, hyper_4xh, branch_1xh, post_4x1, comb_t_4x4):
         import ttnn
         from tensix_runner import ops
