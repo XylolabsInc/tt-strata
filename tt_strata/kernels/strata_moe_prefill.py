@@ -20,8 +20,9 @@ import struct
 import sys
 import ttnn
 
-from tt_strata.format.mckp_metadata import BATCHED_MCKP_CODECS
+from tt_strata.format.mckp_metadata import BATCHED_MCKP_CODECS, MAX_PREFILL_BUCKETS, MAX_PREFILL_TOKENS
 from tt_strata.format.tensix_format import CODEC_NAME
+from tt_strata.kernels import bucket_layout as bkl
 from tt_strata.kernels import mckp_dispatch
 from tt_strata.kernels import scatter_mm_layout as sml
 from tt_strata.kernels import strata_moe as sm
@@ -140,12 +141,23 @@ def _fwht128_batched_tile(
     return tiled
 
 
-def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: int):
+def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: int, padded_rows: int | None = None):
     """1-core BRISC on-NPU local expert bucketer -> (bkt_hdr, bkt_desc, bkt_w)."""
     dev = ids_rm.device()
     E, banks = int(P["E"]), int(P["banks"])
-    if not (1 <= E <= 576 and 1 <= T <= 512 and 1 <= k <= 32 and 1 <= max_buckets <= 768):
-        raise ValueError(f"Invalid Strata bucket dimensions E={E}, T={T}, k={k}, capacity={max_buckets}")
+    max_tokens = ((int(T) + TILE - 1) // TILE) * TILE if padded_rows is None else int(padded_rows)
+    if not (
+        1 <= E <= bkl.MAX_BUCKET_EXPERTS
+        and 1 <= T <= max_tokens <= MAX_PREFILL_TOKENS
+        and max_tokens % TILE == 0
+        and 1 <= k <= 32
+        and 1 <= max_buckets <= MAX_PREFILL_BUCKETS
+    ):
+        raise ValueError(
+            f"Invalid Strata bucket dimensions E={E}, T={T}, padded_rows={max_tokens}, k={k}, capacity={max_buckets}"
+        )
+    lay = bkl.bucket_scratch_layout(max_tokens, int(max_buckets), E)
+    scr_pages = lay["pages"]
     check_capacity = _bucket_upper_bound(P, T * k) > max_buckets
     if check_capacity and ttnn.is_trace_capture_active(dev):
         raise ValueError("Strata MoE bucket capacity cannot be verified during trace capture. Use smaller prompt pieces.")
@@ -153,7 +165,10 @@ def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: 
     desc = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, max_buckets, 64]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     bw = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, max_buckets, 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
 
-    key = ("bh_moe_bucket", id(dev), E, k, banks, max_buckets, str(ids_rm.memory_config()), str(w_rm.memory_config()))
+    key = (
+        "bh_moe_bucket", id(dev), E, k, banks, int(max_buckets), max_tokens, scr_pages,
+        str(ids_rm.memory_config()), str(w_rm.memory_config()),
+    )
     prog = _PROGRAMS.get(key)
     rt = [
         ids_rm.buffer_address(), w_rm.buffer_address(), P["gu_meta"].buffer_address(),
@@ -162,8 +177,8 @@ def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: 
     if prog is None:
         c0 = ttnn.CoreCoord(0, 0)
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c0, c0)])
-        cbs = [_cb(cores, 0, ttnn.uint32, 4096, 68)]
-        ct = [E, int(k), banks, int(max_buckets)]
+        cbs = [_cb(cores, 0, ttnn.uint32, bkl.SCR_PAGE, scr_pages)]
+        ct = [E, int(k), banks, int(max_buckets), max_tokens, scr_pages]
         for t in (ids_rm, w_rm, P["gu_meta"], hdr, desc, bw):
             ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ra = ttnn.RuntimeArgs()
@@ -456,7 +471,13 @@ def _scatter_add_buckets_mm(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int,
 
 
 def _scatter_add_buckets(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int, max_buckets: int):
-    if os.environ.get("STRATA_MATMUL_SCATTER", "0") == "1":
+    # The BRISC loop kernel (bh_moe_scatter.cpp) has fixed 64-page scratch sized for t_pad <= 512 and max_buckets <= 768.
+    if (
+        os.environ.get("STRATA_MATMUL_SCATTER", "0") == "1"
+        or T > 512
+        or t_pad > 512
+        or max_buckets > 768
+    ):
         return _scatter_add_buckets_mm(y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets)
     dev = y_bkt.device()
     ht = H // TILE
@@ -521,7 +542,7 @@ def moe_prefill_bfp4_ep(
     clamp_after_silu: bool = False,
     reduce: bool = True,
 ):
-    """100% on-NPU batched expert-grouped BFP4_R Strata MoE prefill for T <= 512 tokens!
+    """100% on-NPU batched expert-grouped BFP4_R Strata MoE prefill for T <= 2048 tokens.
 
     x_tile: [1, 1, t_pad, H] BF16 TILE_LAYOUT (replicated across chips)
     ids_rm: [1, 1, T, 32] uint16 ROW_MAJOR_LAYOUT (replicated)
@@ -538,7 +559,7 @@ def moe_prefill_bfp4_ep(
 
     max_buckets = mckp_bucket_capacity(E_loc, k, t_pad)
 
-    hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
+    hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets, padded_rows=t_pad)
     x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
     h_bkt = _gate_up_bfp4_batch(
         x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb,
@@ -803,7 +824,7 @@ def moe_prefill_mckp_ep(
     reduce: bool = True,
     precomputed: tuple | None = None,
 ):
-    """100% on-NPU batched expert-grouped mixed S2_K + S3_K Strata MoE prefill (SwiGLU & ClampedReLU^2, T <= 512)!"""
+    """100% on-NPU batched expert-grouped mixed S2_K + S3_K Strata MoE prefill (SwiGLU & ClampedReLU^2, T <= 2048)."""
     if P.get("mckp_decode_only"):
         raise ValueError("Batched MCKP prefill needs a pack view without the appended decode-only experts")
     if P.get("is_bfp4_only"):
@@ -817,22 +838,26 @@ def moe_prefill_mckp_ep(
     if routed_codecs is not None and not routed_codecs.issubset(BATCHED_MCKP_CODECS):
         names = ", ".join(CODEC_NAME[c] for c in sorted(routed_codecs - BATCHED_MCKP_CODECS))
         raise ValueError(f"Mixed-codec batched prefill cannot dispatch {names} from this expert view")
-    dev = x_tile.device()
     H, I = int(P["H"]), int(P["I"])
     E_loc = int(P["E_loc"])
     chips = int(P.get("chips", 1))
-    t_pad = int(x_tile.shape[-2])
-    if h128 is None:
-        h128 = sm.fwht128_matrix(dev)
 
     if precomputed is not None:
         hdr, desc, bw, x_rot_rm, max_buckets = precomputed
+        dev = x_rot_rm.device()
+        t_pad = int(x_rot_rm.shape[-2])
         own_pre = False
     else:
+        dev = x_tile.device()
+        t_pad = int(x_tile.shape[-2])
+        if h128 is None:
+            h128 = sm.fwht128_matrix(dev)
         max_buckets = mckp_bucket_capacity(E_loc, k, t_pad)
-        hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets)
+        hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets, padded_rows=t_pad)
         x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
         own_pre = True
+    if h128 is None:
+        h128 = sm.fwht128_matrix(dev)
 
     h_bkt = _gate_up_mckp_batch(
         x_rot_rm, P, hdr, desc,

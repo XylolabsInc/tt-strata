@@ -13,12 +13,24 @@
 #include "api/dataflow/dataflow_api.h"
 #include "strata_store_done.h"
 
+namespace bucket_l1 {
+
+constexpr uint32_t SCR_PAGE = 4096u;
+
+constexpr uint32_t align64(uint32_t n) {
+    return (n + 63u) & ~63u;
+}
+
+}  // namespace bucket_l1
+
 void kernel_main() {
     constexpr uint32_t E = get_compile_time_arg_val(0);
     constexpr uint32_t K = get_compile_time_arg_val(1);
     constexpr uint32_t BANKS = get_compile_time_arg_val(2);
     constexpr uint32_t MAX_BUCKETS = get_compile_time_arg_val(3);
-    constexpr auto ids_args = TensorAccessorArgs<4>();
+    constexpr uint32_t MAX_TOKENS = get_compile_time_arg_val(4);
+    constexpr uint32_t SCR_PAGES = get_compile_time_arg_val(5);
+    constexpr auto ids_args = TensorAccessorArgs<6>();
     constexpr auto w_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
     constexpr auto meta_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto hdr_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
@@ -41,22 +53,41 @@ void kernel_main() {
     const auto desc_acc = TensorAccessor(desc_args, desc_addr, 128u);
     const auto bw_acc = TensorAccessor(bw_args, bw_addr, 64u);
 
+    // Scratch CB layout (matches bucket_layout.bucket_scratch_layout):
+    constexpr uint32_t IDS_OFF = 0u;
+    constexpr uint32_t W_OFF = bucket_l1::align64(IDS_OFF + MAX_TOKENS * 64u);
+    constexpr uint32_t META_OFF = bucket_l1::align64(W_OFF + MAX_TOKENS * 64u);
+    constexpr uint32_t DESC_OFF = bucket_l1::align64(META_OFF + E * 64u);
+    constexpr uint32_t BW_OFF = bucket_l1::align64(DESC_OFF + MAX_BUCKETS * 128u);
+    constexpr uint32_t HDR_OFF = bucket_l1::align64(BW_OFF + MAX_BUCKETS * 64u);
+    constexpr uint32_t IS_LOCAL_OFF = bucket_l1::align64(HDR_OFF + 128u);
+    constexpr uint32_t CNT_OFF = bucket_l1::align64(IS_LOCAL_OFF + E);
+    constexpr uint32_t BBASE_OFF = bucket_l1::align64(CNT_OFF + E * 2u);
+    constexpr uint32_t FILLED_OFF = bucket_l1::align64(BBASE_OFF + E * 2u);
+    constexpr uint32_t TOTAL_BYTES = bucket_l1::align64(FILLED_OFF + E * 2u);
+    static_assert(SCR_PAGES * bucket_l1::SCR_PAGE >= TOTAL_BYTES, "bh_moe_bucket scratch CB too small");
+
     constexpr uint32_t cb_scr = 0;
-    cb_reserve_back(cb_scr, 68);
+    cb_reserve_back(cb_scr, SCR_PAGES);
     const uint32_t base = get_write_ptr(cb_scr);
-    // Layout inside 272 KiB scratch:
-    //   [0      .. 32768)  ids_buf  (<= 512 * 64 B)
-    //   [32768  .. 65536)  w_buf    (<= 512 * 64 B)
-    //   [65536  .. 102400) meta_buf (<= 576 * 64 B)
-    //   [102400 .. 200704) desc_out (<= 768 * 128 B)
-    //   [200704 .. 249856) bw_out   (<= 768 * 64 B)
-    //   [249856 .. 249984) hdr_out  (128 B)
-    const uint32_t ids_l1 = base;
-    const uint32_t w_l1 = base + 32768u;
-    const uint32_t meta_l1 = base + 65536u;
-    const uint32_t desc_l1 = base + 102400u;
-    const uint32_t bw_l1 = base + 200704u;
-    const uint32_t hdr_l1 = base + 249856u;
+    const uint32_t ids_l1 = base + IDS_OFF;
+    const uint32_t w_l1 = base + W_OFF;
+    const uint32_t meta_l1 = base + META_OFF;
+    const uint32_t desc_l1 = base + DESC_OFF;
+    const uint32_t bw_l1 = base + BW_OFF;
+    const uint32_t hdr_l1 = base + HDR_OFF;
+
+    if (T > MAX_TOKENS) {
+        volatile tt_l1_ptr uint32_t* hp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hdr_l1);
+        for (uint32_t j = 0; j < 32u; ++j) hp[j] = 0u;
+        hp[0] = 0u;
+        hp[1] = T;
+        hp[2] = 0xFFFFFFFFu;
+        strata::store_done(hp + 2u);
+        noc_async_write(hdr_l1, hdr_acc.get_noc_addr(0), 128u);
+        noc_async_write_barrier();
+        return;
+    }
 
     // 1) Read bank-0 meta for every expert e in 0..E-1 + all T rows of ids & w in one pipelined burst.
     for (uint32_t e = 0; e < E; ++e) {
@@ -69,12 +100,11 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
 
-    // Store per-expert working tables in scratch CB (bytes 250112..254144 < 68*4096)
-    // instead of BRISC local stack (8 KiB shared with FW globals).
-    tt_l1_ptr uint8_t* is_local = reinterpret_cast<tt_l1_ptr uint8_t*>(base + 250112u);
-    tt_l1_ptr uint16_t* cnt = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 250688u);
-    tt_l1_ptr uint16_t* bbase = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 251840u);
-    tt_l1_ptr uint16_t* filled = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 252992u);
+    // Store per-expert working tables in scratch CB instead of BRISC local stack (8 KiB shared with FW globals).
+    tt_l1_ptr uint8_t* is_local = reinterpret_cast<tt_l1_ptr uint8_t*>(base + IS_LOCAL_OFF);
+    tt_l1_ptr uint16_t* cnt = reinterpret_cast<tt_l1_ptr uint16_t*>(base + CNT_OFF);
+    tt_l1_ptr uint16_t* bbase = reinterpret_cast<tt_l1_ptr uint16_t*>(base + BBASE_OFF);
+    tt_l1_ptr uint16_t* filled = reinterpret_cast<tt_l1_ptr uint16_t*>(base + FILLED_OFF);
 
     for (uint32_t e = 0; e < E; ++e) {
         const volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta_l1 + e * 64u);

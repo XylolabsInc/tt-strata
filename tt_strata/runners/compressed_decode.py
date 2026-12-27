@@ -12,7 +12,7 @@ import torch
 from tt_strata.kernels.mckp_dispatch import RetryMckpTrace
 
 from . import server_stop, server_warmup
-from .prompt_pieces import PROMPT_LENGTHS, TILE, groups_capacity, groups_mask, pages_from, window_mask, window_span
+from .prompt_pieces import TILE, groups_capacity, groups_mask, pages_from, prompt_lengths, window_mask, window_span
 from .trace_stats import out_of_dram, trace_stats
 
 
@@ -27,8 +27,10 @@ def window_pages(max_seq, window, trace):
     return math.ceil(pages / step) * step
 
 
-def prepare_tables(attn, rate=0, *, piece=PROMPT_LENGTHS[-1]):
+def prepare_tables(attn, rate=0, *, piece: int | None = None):
     """The page tables of every prompt piece, before a trace is recorded: a later allocation could be overwritten by a replay."""
+    if piece is None:
+        piece = prompt_lengths()[-1]
     _, _, lead = window_span(0, 1, attn.window)
     for start in range(0, attn.max_seq, piece):
         pages_from(attn, "window", attn.n_kv_pages, start + lead, attn.dev, attn.chips)

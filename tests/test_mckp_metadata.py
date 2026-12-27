@@ -84,10 +84,12 @@ def test_uneven_ep_image_checks_only_the_configured_prefill():
     fields = dict(label="fixture", experts=576, banks=2, chips=4)
     expected = ({0, 1, 2, 3, 4}, 300)
     assert validate_banked_codecs(gu, dn, **fields) == expected
-    assert validate_banked_codecs(gu, dn, **fields, prefill=(8, (32, 128, 512))) == expected
-    assert validate_banked_codecs(gu, dn, **fields, prefill=(32, (32, 128))) == expected
-    with pytest.raises(ValueError, match="rank 0 owns 300 routed experts.*512 rows and top-32.*802 buckets"):
-        validate_banked_codecs(gu, dn, **fields, prefill=(32, (32, 128, 512)))
+    assert validate_banked_codecs(gu, dn, **fields, prefill=(8, (32, 128, 512, 1024, 2048))) == expected
+    assert validate_banked_codecs(gu, dn, **fields, prefill=(32, (32, 128, 512))) == expected
+    with pytest.raises(ValueError, match="rank 0 owns 300 routed experts.*1024 rows and top-32.*1314 buckets"):
+        validate_banked_codecs(gu, dn, **fields, prefill=(32, (32, 128, 512, 1024)))
+    with pytest.raises(ValueError, match="prefill length 4096 exceeds maximum 2048"):
+        validate_banked_codecs(gu, dn, **fields, prefill=(8, (32, 4096)))
 
 
 def test_ep_prefill_allotment_excludes_the_shared_expert():

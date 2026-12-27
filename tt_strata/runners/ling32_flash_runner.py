@@ -37,7 +37,7 @@ from .chat_requests import (
 )
 from .compressed_decode import DecodeTraceError
 from .openai_chat import NativeChatReply
-from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
+from .prompt_pieces import configured_prompt_piece, later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_stats import out_of_dram, trace_stats
 
 _paths.ensure_kernels_on_path()
@@ -56,6 +56,18 @@ from .bh_kda_mla import (
 TRACE_REGION_SIZE = 24 << 20  # per chip; the recorded step takes 15 MiB
 PIECES = (32, 128, 512)
 BF16_PIECES = (32, 128, 256)  # the wider table leaves too little for the experts' buffers of 512 rows
+
+
+def _check_prompt_piece() -> int:
+    piece = configured_prompt_piece()
+    if piece > PIECES[-1]:
+        raise ValueError(
+            f"Ling-3.2-flash stays at {PIECES[-1]}-token prompt pieces (STRATA_PROMPT_PIECE={piece}): "
+            "free DRAM after 72 layers is tight (~144 MiB Q8-embedding savings was required for 512 over 256), "
+            "and Absorbed MLA prefill materializes three [1, 8, T, max_seq] score tensors "
+            "(227 MiB peak at 1,024; 449 MiB at 2,048). Set STRATA_PROMPT_PIECE=512."
+        )
+    return piece
 
 
 def chip_sensors() -> dict[int, str]:
@@ -267,7 +279,7 @@ class Ling32FlashStrataMoELayer:
 
         t = int(x.shape[-2])
         real_n = max(real_n, 4)  # fewer rows would need kernels of their own
-        if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+        if real_n <= self.host.pieces[-1] and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             from tt_strata.kernels import strata_moe_prefill as smp
             ids_rm, w_rm = self.router.route_batch(x, real_n)
             lim = self.exp_limit if self.exp_limit > 0.0 else None
@@ -459,6 +471,7 @@ class Ling32FlashHost:
 
         os.environ.setdefault("STRATA_KDA_FUSE_ALL", "1")
         os.environ.setdefault("STRATA_KDA_FMT", "bfp4")
+        _check_prompt_piece()
 
         self.store = store
         self.device = dev
@@ -831,6 +844,10 @@ def main():
     ap.add_argument("--model-name", default="inclusionAI/Ling-3.2-flash")
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
+    try:
+        _check_prompt_piece()
+    except ValueError as exc:
+        ap.error(str(exc))
 
     os.environ.setdefault("TT_VISIBLE_DEVICES", "0,1,2,3")
     os.environ["TT_MESH_GRAPH_DESC_PATH"] = args.mgd or os.environ.get("TT_MESH_GRAPH_DESC_PATH") or _paths.default_1x4_mgd()

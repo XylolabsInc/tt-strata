@@ -466,11 +466,7 @@ def tp4i_plan_table(
     # sum_{m active} ceil(c_e / 32) <= floor((31 * m + T * k) / 32), m <= min(E, T * k).
     m_max = min(E, prefill_tokens * k)
     worst_actual_buckets = (31 * m_max + prefill_tokens * k) // TILE
-    need_bkt = E + (prefill_tokens * k) // TILE + 8
-    if act_mode == "clamped_relu2":
-        prefill_bucket_cap = next((b for b in (160, 256, 400, 576, 768) if b >= need_bkt), 768)
-    else:
-        prefill_bucket_cap = mckp_bucket_capacity(E, k, prefill_tokens)
+    prefill_bucket_cap = mckp_bucket_capacity(E, k, prefill_tokens)
     prefill_ok = (
         E <= MAX_PREFILL_EXPERTS
         and prefill_tokens <= MAX_PREFILL_TOKENS

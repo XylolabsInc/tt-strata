@@ -9,8 +9,8 @@ import numpy as np
 from .tensix_format import CODEC_BFP4_R, CODEC_NAME, CODEC_S15_5TRIT, CODEC_S2K, CODEC_S3K, TILE
 
 SKIP = 255
-MAX_PREFILL_BUCKETS = 768
-MAX_PREFILL_TOKENS = 512
+MAX_PREFILL_BUCKETS = 1024
+MAX_PREFILL_TOKENS = 2048
 BATCHED_MCKP_CODECS = frozenset((CODEC_S2K, CODEC_S3K, CODEC_S15_5TRIT))
 _CODEC_IDS = frozenset(map(str, CODEC_NAME))
 _LOG = logging.getLogger(__name__)
@@ -26,6 +26,11 @@ def check_prefill_placement(label, rank, local_experts, k, padded_lengths):
     # Top-k can assign an expert at most once per row. Every active expert
     # needs a bucket, then another for every 32 additional assignments.
     for rows in padded_lengths:
+        if rows > MAX_PREFILL_TOKENS:
+            raise ValueError(
+                f"{label}: prefill length {rows} exceeds maximum {MAX_PREFILL_TOKENS} tokens. "
+                "Use smaller prompt pieces."
+            )
         assignments = rows * min(k, local_experts)
         active = min(local_experts, assignments)
         needed = min(active * (rows // TILE), active + (assignments - active) // TILE)

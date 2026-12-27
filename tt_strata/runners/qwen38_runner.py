@@ -33,7 +33,7 @@ import torch
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .decode_options import enable_measured
-from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
+from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_lengths, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -1235,7 +1235,7 @@ class StrataBFP4MoELayer:
 
         t = int(x.shape[-2])
         real_n = max(real_n, 4)  # fewer rows would need kernels of their own
-        if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+        if real_n <= prompt_lengths()[-1] and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             from tt_strata.kernels import strata_moe_prefill as smp
             ids_rm, w_rm = self._route_batch(x)
             if self.chips > 1 and self.megatron_shared:

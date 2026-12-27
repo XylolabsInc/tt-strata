@@ -10,9 +10,11 @@ from pathlib import Path
 
 from safetensors import safe_open
 
+from tt_strata.format.mckp_metadata import check_prefill_placement
 from tt_strata.kernels.bh_dsa_topk_mask import MAX_DSA_SEQ
 from tt_strata.kernels.strata_moe_tp4i import validate_tp4i_shape
 from . import bh_tp4_ops as tp4
+from .prompt_pieces import configured_prompt_piece
 
 TILE = tp4.TILE
 TILE_BYTES = {"bfp4": 576, "bfp8": 1088, "bf16": 2048, "fp32": 4096}
@@ -63,6 +65,48 @@ def validate_strata_profile(store, chips: int, max_seq: int, trunk_profile: str 
             f"Flash TP4 Strata with --trunk-profile bf16 and --max-seq {max_seq} "
             "exceeds the Blackhole DRAM budget. Use --trunk-profile gdp_bfp8 or balanced."
         )
+
+
+def validate_prompt_piece(
+    store,
+    chips: int,
+    max_seq: int,
+    trunk_profile: str | None,
+    expert_sharding: str,
+    moe_mode: str,
+) -> int:
+    """Validate STRATA_PROMPT_PIECE against NemoChonk bucket and DRAM limits."""
+    try:
+        piece = configured_prompt_piece()
+    except ValueError as exc:
+        raise ContextLimitError(str(exc)) from exc
+    if piece == 512:
+        return piece
+    if moe_mode != "strata":
+        return piece
+    if chips == 1:
+        raise ContextLimitError(
+            f"Single-chip Strata NemoChonk is limited to 512-token pieces (STRATA_PROMPT_PIECE={piece}); "
+            "EP1 DRAM headroom does not cover 1,024- or 2,048-token piece temporaries."
+        )
+    moe = store.params.get("moe")
+    if moe:
+        E_tot = int(moe["num_experts"])
+        k = int(moe["num_experts_per_tok"])
+        local_experts = E_tot if expert_sharding == "tp4_i" else (E_tot + chips - 1) // chips
+        try:
+            check_prefill_placement(f"NemoChonk {expert_sharding}", 0, local_experts, k, (piece,))
+        except ValueError as exc:
+            raise ContextLimitError(str(exc)) from exc
+    effective_profile = "balanced" if trunk_profile is None else trunk_profile
+    is_flash = len(store.blocks) == 52 and sum(b["ffn_type"] == "moe" for b in store.blocks) == 36
+    if chips == 4 and is_flash and piece == 2048 and effective_profile not in ("balanced", "bfp4"):
+        raise ContextLimitError(
+            f"Flash TP4 Strata with --trunk-profile {effective_profile} cannot run STRATA_PROMPT_PIECE=2048 "
+            "(~303 MiB temporary DRAM peak vs ~0.37 GiB free on gdp_bfp8). "
+            "Use --trunk-profile balanced or STRATA_PROMPT_PIECE=1024."
+        )
+    return piece
 
 
 def _ceil_div(size: int, unit: int) -> int:

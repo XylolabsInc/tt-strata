@@ -49,10 +49,11 @@ from .nemochonk_memory import (
     validate_expert_sharding,
     validate_max_seq,
     validate_prompt_length,
+    validate_prompt_piece,
     validate_strata_profile,
 )
 from .openai_chat import openai_tool_call
-from .prompt_pieces import PROMPT_LENGTHS, later_piece_mask, one_row, prompt_pieces, warm_up_steps
+from .prompt_pieces import later_piece_mask, one_row, prompt_lengths, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -754,6 +755,7 @@ class NemoChonkHost:
             validate_strata_profile(store, self.chips, self.max_seq, trunk_profile)
             self._mckp_selector = mckp_dispatch.ModeSelector("nemochonk_flash", self.expert_sharding, self.chips)
         validate_expert_sharding(store, self.chips, self.expert_sharding, self.moe_mode)
+        validate_prompt_piece(store, self.chips, self.max_seq, trunk_profile, self.expert_sharding, self.moe_mode)
 
         if trunk_profile is None:
             # EP1 Nano fits BFP8 shared experts. The BFP4 shared projections
@@ -961,7 +963,7 @@ class NemoChonkHost:
         dumps: dict[str, torch.Tensor] = {}
         *earlier, (start, n, t_pad) = prompt_pieces(n, self.max_seq)
         if earlier and return_all_logits:
-            raise ContextLimitError(f"All logits need a prompt of at most {PROMPT_LENGTHS[-1]} tokens")
+            raise ContextLimitError(f"All logits need a prompt of at most {prompt_lengths()[-1]} tokens")
         for first, count, rows in earlier:
             for s in self._prefill_piece(tokens[first:first + count], first, rows):
                 ttnn.deallocate(s)
@@ -1550,6 +1552,7 @@ def main() -> None:
                 ep1_layout_paths(store)
         expert_sharding = _resolve_expert_sharding(args.expert_sharding, moe_mode=moe_mode, chips=args.chips)
         validate_expert_sharding(store, args.chips, expert_sharding, moe_mode)
+        validate_prompt_piece(store, args.chips, args.max_seq, args.trunk_profile, expert_sharding, moe_mode)
         if args.mode == "bench":
             _validate_benchmark_context(store, args.max_seq)
         elif args.mode == "bar-kl":

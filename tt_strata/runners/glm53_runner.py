@@ -35,7 +35,7 @@ from .compressed_decode import DecodeTraceError
 from .decode_options import enable_measured
 from .expert_sharding import expert_dims as _expert_dims, resolve_expert_sharding as _resolve_expert_sharding
 from .expert_sharding import mckp_tp4i_shape, pack_tp4i, tp4i_source as _tp4i_source
-from .prompt_pieces import PROMPT_LENGTHS, later_piece_mask, one_row, prompt_pieces, warm_up_steps
+from .prompt_pieces import later_piece_mask, one_row, prompt_lengths, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
 from .trace_stats import trace_stats
 
@@ -145,8 +145,9 @@ def _batched_prefill_enabled() -> bool:
 def _prefill_plan(k: int, max_seq: int) -> tuple[int, tuple[int, ...]] | None:
     if not _batched_prefill_enabled():
         return None
-    _, _, tail_rows = prompt_pieces(max_seq, max_seq)[-1]
-    lengths = {rows for rows in PROMPT_LENGTHS if rows <= max_seq}
+    configured = prompt_lengths()
+    _, _, tail_rows = prompt_pieces(max_seq, max_seq, configured)[-1]
+    lengths = {rows for rows in configured if rows <= max_seq}
     return k, tuple(sorted(lengths | {tail_rows}))
 
 
@@ -272,7 +273,7 @@ class Glm53StrataMoELayer:
 
         t = int(x.shape[-2])
         real_n = max(real_n, 4)  # fewer rows would need kernels of their own
-        if real_n <= PROMPT_LENGTHS[-1] and _batched_prefill_enabled():
+        if real_n <= prompt_lengths()[-1] and _batched_prefill_enabled():
             from tt_strata.kernels import strata_moe_prefill as smp
             # Route a fixed tensor shape in TP4_I. The bucketer and scatter still use the real row count.
             ids_rm, w_rm = self.router.route_batch(x, t if self.tp4i else real_n)
@@ -885,6 +886,7 @@ def main():
     store = Path(args.store)
     specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=getattr(args, "cache_dir", None) or None, mgd_override=getattr(args, "mgd", None) or None)
     try:
+        prompt_lengths()
         store_info = Glm53Store(store)
         for spec in specs:
             validate_expert_sharding(store_info, len(spec["visible"].split(",")), args.expert_sharding, spec["layers"])
@@ -1023,7 +1025,7 @@ def main():
         t_p0 = time.perf_counter()
         dumps = {}
         dump_set = {0, 2, 3, args.split - 1, args.split, 44} if args.dump_checkpoints else None
-        if use_batched_pf and 4 <= len(prompt_ids) <= 512:
+        if use_batched_pf and 4 <= len(prompt_ids) <= prompt_lengths()[-1]:
             nxt, dumps = _prefill(prompt_ids, dump_set, bool(args.dump_checkpoints))
         else:
             nxt = prompt_ids[0]

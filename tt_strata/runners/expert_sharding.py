@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 
-from .prompt_pieces import PROMPT_LENGTHS, TILE
+from .prompt_pieces import TILE, prompt_lengths
 
 
 def resolve_expert_sharding(expert_sharding: str | None) -> str:
@@ -25,7 +25,7 @@ def mckp_tp4i_shape(cfg: dict) -> dict:
 
     H, I, E = expert_dims(cfg)
     shape = validate_tp4i_shape(H, I, E, 4, dn_cpb=int(os.environ.get("STRATA_DN_CPB", "10")))
-    rows, k = PROMPT_LENGTHS[-1], int(cfg["num_experts_per_tok"])
+    rows, k = prompt_lengths()[-1], int(cfg["num_experts_per_tok"])
     if not 0 < k <= min(16, E) or E > MAX_PREFILL_EXPERTS:
         raise ValueError(f"unsupported routing shape E={E}, k={k}")
     if not shape["prefill_it_mod8_ok"] or shape["nc_max"] > 4 or E + rows * k // TILE + 8 > MAX_PREFILL_BUCKETS:

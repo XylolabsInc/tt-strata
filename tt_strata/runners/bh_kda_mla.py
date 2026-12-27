@@ -1636,16 +1636,19 @@ class BlackholeAbsorbedMLA:
             out = tp4.reduce_sum_mesh(out, self.chips)
         return ops.rows(out, 1)
 
-    def _get_causal_mask(self, t_pad: int):
+    def _make_causal_mask(self, t_pad: int):
         import ttnn
+        m = torch.full((1, 1, t_pad, t_pad), -1e4, dtype=torch.bfloat16)
+        m.triu_(diagonal=1)
+        # Zero out lower triangle + diagonal (triu_(1) kept upper>0 as -1e4 and lower<=0 as 0!)
+        return ttnn.from_torch(
+            m.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **_rep_kw(self.dev, self.chips),
+        )
+
+    def _get_causal_mask(self, t_pad: int):
         if t_pad not in self._causal_masks:
-            m = torch.full((1, 1, t_pad, t_pad), -1e4, dtype=torch.bfloat16)
-            m.triu_(diagonal=1)
-            # Zero out lower triangle + diagonal (triu_(1) kept upper>0 as -1e4 and lower<=0 as 0!)
-            self._causal_masks[t_pad] = ttnn.from_torch(
-                m.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **_rep_kw(self.dev, self.chips),
-            )
+            self._causal_masks[t_pad] = self._make_causal_mask(t_pad)
         return self._causal_masks[t_pad]
 
     def prefill(self, x, real_n: int, mask_tab, *, pos_start: int = 0, mask=None):
@@ -1725,8 +1728,16 @@ class BlackholeAbsorbedMLA:
             sc_pe = ttnn.matmul(q_rope, k_pe_rot, transpose_b=True, compute_kernel_config=ck)
             ttnn.deallocate(q_rope); ttnn.deallocate(k_pe_rot)
             sc2 = ttnn.add(scores, sc_pe); ttnn.deallocate(scores); ttnn.deallocate(sc_pe); scores = sc2
-        scores = ttnn.multiply(scores, self.scaling)
-        masked = ttnn.add(scores, self._get_causal_mask(t_pad) if mask is None else mask); ttnn.deallocate(scores)
+        scores_s = ttnn.multiply(scores, self.scaling); ttnn.deallocate(scores); scores = scores_s
+        if mask is None:
+            # Do not permanently cache large (1024/2048) causal masks on every MLA layer.
+            own_causal = t_pad > 512
+            causal_mask = self._make_causal_mask(t_pad) if own_causal else self._get_causal_mask(t_pad)
+            masked = ttnn.add(scores, causal_mask); ttnn.deallocate(scores)
+            if own_causal:
+                ttnn.deallocate(causal_mask)
+        else:
+            masked = ttnn.add(scores, mask); ttnn.deallocate(scores)
         probs = ttnn.softmax(masked, dim=-1, numeric_stable=True, compute_kernel_config=ops.compute_config("hifi4")); ttnn.deallocate(masked)
 
         ctx_lat = ttnn.matmul(probs, c_new, compute_kernel_config=ck); ttnn.deallocate(probs); ttnn.deallocate(c_new)

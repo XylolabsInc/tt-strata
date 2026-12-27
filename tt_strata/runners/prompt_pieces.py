@@ -7,17 +7,46 @@ for minutes. A prompt therefore runs in pieces of the longest length below, and 
 Layers must give the same result for the real rows whatever the padding, and carry their state over to the next piece.
 """
 
+import os
+
 import torch
 
 TILE = 32
 PROMPT_LENGTHS = (32, 128, 512)
+PROMPT_PIECE_ENV = "STRATA_PROMPT_PIECE"
+ALLOWED_PROMPT_PIECES = (512, 1024, 2048)
+
+
+def configured_prompt_piece() -> int:
+    """Return the configured longest prompt piece from STRATA_PROMPT_PIECE (default 512)."""
+    raw = os.environ.get(PROMPT_PIECE_ENV)
+    if raw is None or not raw.strip():
+        return PROMPT_LENGTHS[-1]
+    text = raw.strip()
+    if text in ("512", "1024", "2048"):
+        return int(text)
+    allowed = ", ".join(str(v) for v in ALLOWED_PROMPT_PIECES)
+    raise ValueError(f"Invalid {PROMPT_PIECE_ENV}={raw!r}; allowed values are {allowed}")
+
+
+def prompt_lengths(max_piece: int | None = None) -> tuple[int, ...]:
+    """Return the padded prompt piece lengths for the configured or requested longest piece."""
+    if max_piece is None:
+        piece = configured_prompt_piece()
+    else:
+        if isinstance(max_piece, bool) or not isinstance(max_piece, int) or max_piece not in ALLOWED_PROMPT_PIECES:
+            allowed = ", ".join(str(v) for v in ALLOWED_PROMPT_PIECES)
+            raise ValueError(f"Invalid prompt piece {max_piece!r}; allowed values are {allowed}")
+        piece = max_piece
+    extra = tuple(v for v in ALLOWED_PROMPT_PIECES if PROMPT_LENGTHS[-1] < v <= piece)
+    return PROMPT_LENGTHS + extra
 
 
 def prompt_pieces(
     length: int, max_seq: int, lengths: tuple[int, ...] | None = None, *, trim_to_limit: bool = True,
 ) -> list[tuple[int, int, int]]:
     """Split a prompt into (first position, tokens, padded rows). `lengths` are the padded rows a runner uses."""
-    lengths = lengths or PROMPT_LENGTHS
+    lengths = prompt_lengths() if lengths is None else lengths
     if not 0 < length <= max_seq:
         raise ValueError(f"A prompt of {length} tokens does not fit into {max_seq} positions")
     longest, pieces = lengths[-1], []
@@ -111,7 +140,7 @@ def warm_up_steps(*, reset, prefill, decode, limit: int, far: int | None = None,
         for pos in range(length, min(length + 4, limit)) if positions is None else positions:
             token = decode(token, pos)
 
-    lengths = lengths or PROMPT_LENGTHS
+    lengths = prompt_lengths() if lengths is None else lengths
     first, *others = lengths
     yield "a first answer", lambda: answer(max(1, min(first - 1, limit)))
     # Two tokens: whatever pools groups of tokens completes its first group while decoding.
@@ -195,23 +224,30 @@ def window_mask(start_pos: int, real_n: int, rows: int, window: int) -> torch.Te
 GROUPS = 512  # the first step of a compressed cache, a multiple of the longest piece
 
 
-def groups_capacity(rows_seen: int, rate: int, most: int) -> int:
-    """How many rows of compressed groups the attention reads once `rows_seen` positions are filled: 512, 1024, 2048, ...
+def groups_step(lengths: tuple[int, ...] | None = None) -> int:
+    """First step of a compressed cache: a multiple of the longest configured piece."""
+    longest = (prompt_lengths() if lengths is None else lengths)[-1]
+    return max(GROUPS, longest)
+
+
+def groups_capacity(rows_seen: int, rate: int, most: int, *, step: int | None = None) -> int:
+    """How many rows of compressed groups the attention reads once `rows_seen` positions are filled.
 
     Few steps, so that short contexts stay fast and the warm-up can run them all. The steps lie where pieces begin. A step
     that would be close to `most` is left out.
     """
-    capacity = GROUPS
+    capacity = groups_step() if step is None else int(step)
     while capacity < rows_seen // rate:
         capacity *= 2
     return most if capacity * 9 // 8 >= most else capacity
 
 
-def groups_starts(rate: int, max_seq: int) -> tuple[int, ...]:
+def groups_starts(rate: int, max_seq: int, *, step: int | None = None) -> tuple[int, ...]:
     """The positions at which groups_capacity takes its next step, as `starts` for warm_up_steps."""
-    starts, start, most = [], GROUPS * rate, max_seq // rate
+    base = groups_step() if step is None else int(step)
+    starts, start, most = [], base * rate, max_seq // rate
     while start < max_seq:
-        if groups_capacity(start, rate, most) != groups_capacity(start + rate, rate, most):
+        if groups_capacity(start, rate, most, step=base) != groups_capacity(start + rate, rate, most, step=base):
             starts.append(start)
         start *= 2
     return tuple(starts)

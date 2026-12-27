@@ -297,7 +297,7 @@ def test_plan_tables_and_exact_dram_metadata_savings():
     assert flash_plan["fwht_h_blocks"] == 140
     assert flash_plan["fwht_h_cores"] == 110
     assert flash_plan["prefill_worst_buckets"] == 656
-    assert flash_plan["prefill_bucket_cap"] == 768
+    assert flash_plan["prefill_bucket_cap"] == 688
     assert flash_plan["prefill_supported"] is True
 
     # Exact per-layer per-chip byte accounting:

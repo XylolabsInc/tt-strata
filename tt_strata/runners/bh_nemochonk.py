@@ -1469,30 +1469,35 @@ class BlackholeFlashStrataMoE:
     def prefill(self, ffn_in, shortcut, real_n: int):
         import ttnn
         from tensix_runner import ops
+        from tt_strata.format.mckp_metadata import mckp_bucket_capacity
         from tt_strata.kernels import strata_moe as sm
         from tt_strata.kernels import strata_moe_prefill as smp
         from . import bh_tp4_ops as tp4
+        from .prompt_pieces import prompt_lengths
 
         fid = ops.fidelity_for(self.latent_fmt)
         t_pad = int(ffn_in.shape[-2])
-        # Batch shared expert + routed_down + router + FWHT-128 across all T tokens
-        shared_out = self.shared_mlp(ffn_in, rows=t_pad, reduce=True, out_mc=ttnn.DRAM_MEMORY_CONFIG)
+        # Run routed MoE before shared_mlp so shared_out does not overlap the MoE bucket peak.
         z_all = tp4.local_linear(shortcut, self.w_down, fid)
         real_n = max(real_n, 4)  # fewer rows would need kernels of their own
         ids_rm, w_rm = self.router.route_batch(shortcut, real_n)
 
-        if real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
+        if real_n <= prompt_lengths()[-1] and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             P0 = self.p_slices[0]
             E_loc = int(P0["E_loc"])
-            need_bkt = E_loc + (t_pad * self.k) // TILE + 8  # from the padded length, because it sets kernel arguments
-            max_buckets = next((b for b in (160, 256, 400, 576, 768) if b >= need_bkt), 768)
-            hdr, desc, bw = smp.bucket_local_experts(ids_rm, w_rm, P0, T=real_n, k=self.k, max_buckets=max_buckets)
-            z_rot_rm = smp._fwht128_batched_tile(z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim)
+            max_buckets = mckp_bucket_capacity(E_loc, self.k, t_pad)
+            hdr, desc, bw = smp.bucket_local_experts(
+                ids_rm, w_rm, P0, T=real_n, k=self.k, max_buckets=max_buckets, padded_rows=t_pad,
+            )
+            ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
+            z_rot_rm = smp._fwht128_batched_tile(
+                z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim, deallocate_input=True,
+            )
             pre = (hdr, desc, bw, z_rot_rm, max_buckets)
             yr_loc_tile = None
             for P in self.p_slices:
                 y_s = smp.moe_prefill_mckp_ep(
-                    z_all, P, ids_rm, w_rm,
+                    None, P, None, None,
                     T=real_n, k=self.k, h128=self.h128,
                     gu_exp_cpb=3, swiglu_limit=self.clamp_scale,
                     act_mode="clamped_relu2", reduce=False, precomputed=pre,
@@ -1502,13 +1507,13 @@ class BlackholeFlashStrataMoE:
                 else:
                     nxt = ttnn.add(yr_loc_tile, y_s)
                     ttnn.deallocate(yr_loc_tile); ttnn.deallocate(y_s); yr_loc_tile = nxt
-            ttnn.deallocate(z_all); ttnn.deallocate(z_rot_rm)
+            ttnn.deallocate(z_rot_rm)
             ttnn.deallocate(hdr); ttnn.deallocate(desc); ttnn.deallocate(bw)
-            ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
             yr_tile = sm.reduce_sum_mesh(yr_loc_tile, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else yr_loc_tile
         else:
-            z_rot_rm = smp._fwht128_batched_tile(z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim)
-            ttnn.deallocate(z_all)
+            z_rot_rm = smp._fwht128_batched_tile(
+                z_all, self.h128, rows_pad=t_pad, dim=self.latent_dim, deallocate_input=True,
+            )
             z_rows = int(z_rot_rm.shape[-2])
             ids_rows = int(ids_rm.shape[-2])
 
@@ -1565,6 +1570,7 @@ class BlackholeFlashStrataMoE:
         else:
             routed_out = tp4.local_linear(yr_norm, self.w_up, fid)
             ttnn.deallocate(yr_norm)
+        shared_out = self.shared_mlp(ffn_in, rows=t_pad, reduce=True, out_mc=ttnn.DRAM_MEMORY_CONFIG)
         out = ttnn.add(routed_out, shared_out)
         ttnn.deallocate(routed_out); ttnn.deallocate(shared_out)
         return ops.rows(out, t_pad)

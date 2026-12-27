@@ -49,12 +49,28 @@ from .compressed_decode import (
 )
 from .deepseek_v41_assets import published_chat_template
 from .openai_chat import NativeChatReply
-from .prompt_pieces import groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
+from .prompt_pieces import (
+    configured_prompt_piece, groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_pieces,
+    warm_up_steps, window_mask, window_span,
+)
 
 _paths.ensure_kernels_on_path()
 
 PIECES = (32, 128, 512)
 BF16_PIECES = (32, 128, 256)
+
+
+def _check_prompt_piece() -> int:
+    piece = configured_prompt_piece()
+    if piece > PIECES[-1]:
+        raise ValueError(
+            f"DeepSeek-V4.1-Flash stays at {PIECES[-1]}-token prompt pieces (STRATA_PROMPT_PIECE={piece}): "
+            "_sink_attn_npu materializes two [1, 16, T, 128 + T + c_pad] score tensors "
+            "(281-419 MiB peak at 1,024; 692-966 MiB at 2,048), exceeding safe DRAM margin "
+            "(~148 MiB Q8-embedding savings already separated 512 from BF16_PIECES=256). "
+            "Set STRATA_PROMPT_PIECE=512."
+        )
+    return piece
 
 TILE = 32
 ANS7 = [
@@ -1253,6 +1269,7 @@ class DeepSeekV41StrataHost:
         self.dev = dev
         self.chips = chips
         self.max_seq = max_seq
+        _check_prompt_piece()
         self.cfg = store.cfg
         self.use_trace = use_trace
         self.H = int(self.cfg["hidden_size"])
@@ -1756,6 +1773,10 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=20000)
     ap.add_argument("--model-name", default="DeepSeek-V4.1-Flash-1214-Strata")
     args = ap.parse_args()
+    try:
+        _check_prompt_piece()
+    except ValueError as exc:
+        ap.error(str(exc))
 
     from jinja2 import TemplateError
 

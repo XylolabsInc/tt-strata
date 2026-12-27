@@ -32,7 +32,10 @@ from .compressed_decode import (
 )
 from .expert_sharding import mckp_tp4i_shape, pack_tp4i, resolve_expert_sharding, tp4i_source
 from .intellect4_format import Intellect4Format, request_depth
-from .prompt_pieces import PROMPT_LENGTHS, groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
+from .prompt_pieces import (
+    groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_lengths, prompt_pieces,
+    warm_up_steps, window_mask, window_span,
+)
 
 _paths.ensure_kernels_on_path()
 
@@ -1040,7 +1043,7 @@ class Intellect4StrataHost:
         steps = {start for rate in rates for start in groups_starts(rate, self.max_seq)}
         steps = warm_up_steps(
             reset=self.reset_states, prefill=self.prefill, decode=self._decode_eager, limit=self.max_seq,
-            starts=sorted(steps | {PROMPT_LENGTHS[-1]}), vocab=self.vocab,
+            starts=sorted(steps | {prompt_lengths()[-1]}), vocab=self.vocab,
         )
         yield from self._decode_trace.warm_eager(steps)
         if self.use_trace and not self._decode_trace._trace_failed:
