@@ -74,3 +74,31 @@ def test_decode_tail_only_overwrites_previous_cb_contents(device):
         for tensor in packed.values():
             if isinstance(tensor, ttnn.Tensor):
                 ttnn.deallocate(tensor)
+
+
+def describe_batch(dev, monkeypatch, *, H=1024, I=512, cpb=4):
+    buffers = [allocate(dev, 1, 32, dtype=ttnn.uint32), allocate(dev, 1, 64, dtype=ttnn.uint16)]
+    meta = allocate(dev, 8, 64, dtype=ttnn.uint8)
+    bank_cols = moe._dn_bank_cols(H, 8)
+    packed = dict(H=H, I=I, banks=8, gu_ps=1, dn_cpb=cpb, bank_cols=bank_cols,
+                  core_slices=moe._dn_core_slices(bank_cols, cpb), gu=meta, gu_meta=meta, dn=meta, dn_meta=meta)
+    descriptors = []
+    monkeypatch.setattr(ttnn, "generic_op", lambda tensors, program: descriptors.append(program))
+
+    def call(*, down=False, l1=False):
+        x = allocate(dev, 32, I if down else H, tiled=down, l1=l1)
+        fn = prefill._down_mckp_batch if down else prefill._gate_up_mckp_batch
+        try:
+            ttnn.deallocate(fn(x, packed, *buffers, max_buckets=1))
+            return descriptors[-1]
+        finally:
+            ttnn.deallocate(x)
+
+    return call
+
+
+def test_ep_down_ring_matches_every_worker_stride(device, monkeypatch):
+    call = describe_batch(device, monkeypatch, H=4096, I=2048, cpb=5)
+    prog = call(down=True)
+    output_cb = next(cb for cb in prog.cbs if cb.format_descriptors[0].buffer_index == 16)
+    assert output_cb.total_size == 12 * 2048

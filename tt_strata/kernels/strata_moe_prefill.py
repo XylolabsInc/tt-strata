@@ -576,15 +576,11 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
         ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, y_mc
     )
     work = sm._place_cores(dev, banks, cpb)
-    out_pages = max(2 * max_nc, 4)
-    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt, str(y_mc))
-    if P.get("sharding") == "tp4_i":
-        # Each worker advances its ring by ncols, the number of columns it writes.
-        stride = math.lcm(*(ncols for _, _, ncols, _ in core_slices if ncols))
-        aligned_pages = ((out_pages + stride - 1) // stride) * stride
-        if aligned_pages != out_pages:
-            out_pages = aligned_pages
-            key += (out_pages,)
+    # The writer reads ncols contiguous pages. Every worker's stride must divide
+    # the ring size, including EP banks split between different worker widths.
+    stride = math.lcm(*(ncols for _, _, ncols, _ in core_slices if ncols))
+    out_pages = ((max(2 * max_nc, 4) + stride - 1) // stride) * stride
+    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt, max_nc, out_pages, str(y_mc))
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
