@@ -9,7 +9,7 @@ import re
 
 CPP = Path(__file__).resolve().parents[1] / "tt_strata" / "kernels" / "cpp"
 CALL = re.compile(
-    r"\b(strata::store_done|noc_async_write\w*|noc_semaphore_(?:inc|set)\w*)"
+    r"\b(strata::store_done|noc_async_write\w*|noc_semaphore_(?:inc|set)\w*|broadcast_row)"
     r"\s*(?:<[^;(){}]+>)?\s*\("
 )
 COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
@@ -148,6 +148,25 @@ EXCEPTIONS = {
             "noc_semaphore_set(bcast_sem,0u)",
         )),
     ),
+    "bh_glm53_stream_prepare_data.cpp": (
+        ("Definition of the publication wrapper. Its callers are checked.", (
+            "broadcast_row(uint32_tsource,uint32_tdest,uint32_tsem_id,uint32_txy_arg)",
+            "noc_async_write(source,worker_address(get_arg_val<uint32_t>(xy_arg+j),dest),row_bytes)",
+        )),
+        (PACKER, (
+            "noc_async_write(tile,worker_address(rms_core,mail+control_bytes+left_row(global)),row_bytes)",
+            "noc_async_write(tile+512,worker_address(rms_core,mail+control_bytes+right_row(global)),row_bytes)",
+            "broadcast_row(source,mail+inv_offset,norm_ready,0)",
+        )),
+        ("The corresponding NoC write barrier has already completed the transfer.", (
+            "noc_semaphore_inc(worker_address(get_arg_val<uint32_t>(xy_arg+j),offset),semaphore)",
+            "noc_semaphore_inc(worker_address(rms_core,get_semaphore(norm_ready)),1)",
+            "noc_semaphore_inc(worker_address(comb_core,get_semaphore(rows_ready)),1)",
+        )),
+        ("Private reset after the semaphore wait.", (
+            "noc_semaphore_set(semaphore,0)",
+        )),
+    ),
     "bh_kda_fscale_concat.cpp": (
         (NOC_READ, (
             "noc_async_write_page(t,out_acc,buf_l1)",
@@ -263,19 +282,19 @@ def ordered_calls(path, source, failures):
     return ordered
 
 
-def kernel_paths():
-    for directory, dirs, files in os.walk(CPP):
-        dirs[:] = sorted(set(dirs) - {"candidate"})
+def kernel_paths(cpp=CPP):
+    for directory, dirs, files in os.walk(cpp):
+        dirs[:] = sorted(dirs)
         for file in sorted(files):
             path = Path(directory, file)
             if path.suffix in {".cpp", ".cc", ".h", ".hpp"}:
                 yield path
 
 
-def test_noc_publications_are_ordered():
-    assert CPP.is_dir()
+def noc_publication_failures(cpp):
+    assert cpp.is_dir()
     failures = []
-    for path in kernel_paths():
+    for path in kernel_paths(cpp):
         source = COMMENTS.sub(lambda match: "\n" * match[0].count("\n"), path.read_text())
         ordered = ordered_calls(path, source, failures)
         exceptions = Counter(call for _, group in EXCEPTIONS.get(path.name, ()) for call in group)
@@ -296,4 +315,21 @@ def test_noc_publications_are_ordered():
         for call, count in exceptions.items():
             if count:
                 failures.append(f"{path.name} has {count} unused exceptions for {call}")
+    return failures
+
+
+def test_noc_publications_are_ordered():
+    failures = noc_publication_failures(CPP)
     assert not failures, "\n".join(failures)
+
+
+def test_checks_candidate_sources(tmp_path):
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    kernel = candidate / "sample.cpp"
+    kernel.write_text("void kernel_main() { *last = 1; noc_async_write(src, dst, 4); }")
+    assert noc_publication_failures(tmp_path) == [
+        "sample.cpp:1 lacks a read-back for noc_async_write(src,dst,4)"
+    ]
+    kernel.write_text("void kernel_main() { *last = 1; strata::store_done(last); noc_async_write(src, dst, 4); }")
+    assert not noc_publication_failures(tmp_path)
