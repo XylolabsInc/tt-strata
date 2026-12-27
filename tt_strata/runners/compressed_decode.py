@@ -16,7 +16,7 @@ from .prompt_pieces import PROMPT_LENGTHS, TILE, groups_capacity, groups_mask, p
 from .trace_stats import out_of_dram, trace_stats
 
 
-_MCKP_CAPTURE_ATTEMPTS = 3  # Coalesced, fast unpack, and stock programs.
+_MCKP_CAPTURE_ATTEMPTS = 5  # Gate/up and down can each downgrade twice before a capture succeeds.
 
 
 def window_pages(max_seq, window, trace):
@@ -444,7 +444,6 @@ class CompressedDecode:
                         break
                 if self._trace_replays == before:
                     raise RuntimeError("decode did not replay its trace at warm-up")
-                self._trace_replays = 0
         except DecodeTraceError:
             raise
         except Exception as exc:
@@ -458,6 +457,9 @@ class CompressedDecode:
                 self.release()
             except Exception as cleanup_error:
                 raise DecodeTraceError from cleanup_error
+        finally:
+            if record:
+                self._trace_replays = 0
         self.begin_prompt()
         reset()
 

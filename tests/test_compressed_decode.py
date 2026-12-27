@@ -236,7 +236,7 @@ def test_failed_recording_keeps_the_fixed_step_until_the_answer_ends(tt, capsys)
 
 
 @pytest.mark.parametrize("parity", [False, True], ids=["dry-run", "parity"])
-@pytest.mark.parametrize("downgrades", [1, 2])
+@pytest.mark.parametrize("downgrades", [1, 2, 4])
 def test_warm_replays_after_codec_downgrade(tt, monkeypatch, parity, downgrades):
     host = Host(tt, 64, {})
     trace = host._decode_trace
@@ -254,7 +254,7 @@ def test_warm_replays_after_codec_downgrade(tt, monkeypatch, parity, downgrades)
     dry_run = tt.events[:tt.events.index("prefill")]
     assert dry_run.count("begin") == (1 if parity else 1 + downgrades)
     if parity:
-        assert tt.events.count("prefill") == 3
+        assert tt.events.count("prefill") == 2 + (downgrades + 1) // 2
     starts = [i for i, event in enumerate(tt.events) if event == "begin"]
     stops = [i for i, event in enumerate(tt.events) if event == "end"]
     assert all("body" in tt.events[stop:start] for stop, start in zip(stops[:-1], starts[1:], strict=True))
@@ -287,9 +287,11 @@ def test_warm_rejects_missing_or_wrong_replay_after_downgrade(tt, monkeypatch, c
         monkeypatch.setattr(tt, "execute_trace", replay_wrong_token)
     trace.warm(prefill=host.prefill, reset=host.reset, eager=lambda tok, pos: tok)
     assert trace._trace_failed and not trace.inputs and not tt.records and tt.recording is None
+    stats = trace.stats(0)
+    assert stats["trace_replays"] == 0 and not stats["trace"]
     assert tt.events.count("replay") == 1 + int(bad_replay)
     if not bad_replay:
-        assert tt.events.count("begin") <= 7
+        assert tt.events.count("begin") == 1 + 2 * cd._MCKP_CAPTURE_ATTEMPTS
     message = "replay disagrees with eager" if bad_replay else "decode did not replay its trace"
     assert message in capsys.readouterr().out
 
@@ -325,6 +327,7 @@ def test_warm_checks_each_width_after_capture_retries(tt, monkeypatch, capsys, b
     assert visited == (widths[:2] if bad_width else widths)
     assert retried == set(visited)
     assert trace._trace_failed == bad_width
+    assert trace._trace_replays == 0
     assert not trace.traces and not tt.records and tt.recording is None
     assert ("replay disagrees with eager decode at warm-up for" in capsys.readouterr().out) == bad_width
 
