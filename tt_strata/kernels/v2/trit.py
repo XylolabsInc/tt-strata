@@ -21,6 +21,7 @@ from time import perf_counter
 import numpy as np
 
 from tt_strata.format.tensix_format import (
+    CODEC_NAME,
     CODEC_S2K,
     CODEC_S3K,
     CODEC_S15_5TRIT,
@@ -31,6 +32,7 @@ DEFAULT_TRIT_SFPU = "0"
 CODEC_S15_5TRIT_T = 5
 S15_5TRIT_T_LAYOUT = "s15-5trit-k20-page-v1"
 PAGE_BYTES = 4096
+_BANK_LIMIT = 1 << 32
 SKIP = 255
 TILE_BYTES = 208
 _LOG = logging.getLogger(__name__)
@@ -74,10 +76,23 @@ def report_model(name, packs):
           + (f". Stock: {reasons}." if reasons else "."), flush=True)
 
 
+def requested_dn_cpb(default):
+    value = os.environ.get("STRATA_DN_CPB", str(default))
+    try:
+        cpb = int(value)
+        if cpb > 0:
+            return cpb
+    except ValueError:
+        pass
+    raise ValueError(f"invalid STRATA_DN_CPB={value!r}; using the loader default")
+
+
 def check_device_pages(tensor, pages, banks):
     shard = tensor.memory_config().shard_spec
     if tuple(shard.shape) != (pages, PAGE_BYTES) or tensor.shape[-1] != banks * PAGE_BYTES:
         raise ValueError("device bank image does not have the planned five-trit page geometry")
+    if tensor.buffer_address() + pages * PAGE_BYTES > _BANK_LIMIT:
+        raise OverflowError("five-trit bank address exceeds uint32")
 
 
 def page_count(kt, cols):
@@ -287,8 +302,8 @@ def _plan(name, data, metadata, ep, core_slices):
                     target.append((dest, n))
                     dest += align64(n)
                 if enabled:
-                    if target[-1][0] >= (1 << 32):
-                        raise OverflowError(f"{name} converted offset exceeds uint32")
+                    if dest > _BANK_LIMIT:
+                        raise OverflowError(f"{name} converted bank end exceeds uint32")
                     out[rank, e, bank, :1 + len(target)] = [
                         CODEC_S15_5TRIT_T if trits else codec, *(off for off, _ in target),
                     ]
@@ -339,7 +354,7 @@ def prepare(prefix, manifest, ep, arrays, core_slices, *, dn_cpb, appended, code
             else:
                 digest.update(matrix.source)
     except (IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
-        return arrays, stock_notice(prefix, str(exc))
+        return arrays, {"trit_fallback": str(exc)}
     schema = {
         "trit_parts": tuple(p.name for p in parts if p.enabled),
         "trit_layout": S15_5TRIT_T_LAYOUT,
@@ -444,25 +459,30 @@ def _bind(function, **bindings):
 
 @cache
 def _projection(function, namespace, part, *, decode):
-    bindings = dict(_source=kernel_source, _PROGRAMS={})
+    # Dispatch already selected this layout. Use the stock builder with
+    # the v2 source and its own cache instead of entering the public router again.
+    bindings = dict(_source=kernel_source, _PROGRAMS={}, _uses_trits=lambda pack, part: False)
     if decode:
         bindings["ttnn"] = _DecodeDescriptors(namespace.ttnn, namespace._cb, part)
     return _bind(function, **bindings)
 
 
-def _select(namespace, name, part, pack, *, decode=False):
+def _select(namespace, name, part, pack, *, decode=False, act_mode=None):
     original = getattr(namespace, name)
     if part not in pack.get("trit_parts", ()):
         return original
     if pack.get("trit_layout") != S15_5TRIT_T_LAYOUT:
         raise ValueError("five-trit program requires a supported reader descriptor")
+    if act_mode not in (None, "swiglu"):
+        raise ValueError("five-trit gate/up requires SwiGLU")
     return _projection(original, namespace, part, decode=decode)
 
 
 def gate_up(x_rot, pack, ids, weights, k, **kwargs):
     from tt_strata.kernels import strata_moe as moe
 
-    return _select(moe, "gate_up", "gu", pack, decode=True)(x_rot, pack, ids, weights, k, **kwargs)
+    project = _select(moe, "gate_up", "gu", pack, decode=True, act_mode=kwargs.get("act_mode"))
+    return project(x_rot, pack, ids, weights, k, **kwargs)
 
 
 def down(h_rot, pack, ids, k, **kwargs):
@@ -474,7 +494,8 @@ def down(h_rot, pack, ids, k, **kwargs):
 def gate_up_batch(x_rot, pack, hdr, desc, **kwargs):
     from tt_strata.kernels import strata_moe_prefill as pre
 
-    return _select(pre, "_gate_up_mckp_batch", "gu", pack)(x_rot, pack, hdr, desc, **kwargs)
+    project = _select(pre, "_gate_up_mckp_batch", "gu", pack, act_mode=kwargs.get("act_mode"))
+    return project(x_rot, pack, hdr, desc, **kwargs)
 
 
 def down_batch(h_rot, pack, hdr, desc, **kwargs):
@@ -498,7 +519,7 @@ class LayerImage:
 def read_image(prefix):
     from tt_strata.kernels.strata_moe_tp4i import check_sidecar_size
 
-    prefix = Path(prefix)
+    prefix = Path(str(prefix).removesuffix(".bin"))
     manifest = Path(f"{prefix}.json")
     manifest = json.loads(manifest.read_text()) if manifest.is_file() else {}
     meta = json.loads(Path(f"{prefix}.bh_ep4.json").read_text())
@@ -516,16 +537,19 @@ def read_image(prefix):
 
 
 def _assert_declared(codes, declaration, part):
-    if isinstance(declaration, dict) and ("gu" in declaration or "dn" in declaration):
-        declaration = declaration.get(part)
     if declaration is None:
-        return
+        raise ValueError(f"missing {part} codec declaration")
     if isinstance(declaration, dict):
-        if all(type(count) is int and count >= 0 for count in declaration.values()):
-            actual = Counter(map(int, codes[codes != SKIP]))
-            expected = {int(key): count for key, count in declaration.items() if count}
-            if actual == expected:
-                return
+        canonical = {str(codec): codec for codec in CODEC_NAME}
+        expected = {}
+        for key, count in declaration.items():
+            codec = canonical.get(str(key)) if type(key) in (int, str) else None
+            if codec is None or codec in expected or type(count) is not int or count < 0:
+                raise ValueError(f"invalid {part} codec histogram")
+            expected[codec] = count
+        actual = Counter(map(int, codes[codes != SKIP]))
+        if actual == Counter(expected):
+            return
     else:
         values = np.asarray(declaration)
         if (values.shape == (codes.shape[1],) and values.dtype.kind in "iu"
@@ -537,28 +561,38 @@ def _assert_declared(codes, declaration, part):
 def _validate_declarations(image):
     meta, manifest = image.sidecar, image.manifest
     experts, banks = meta["E"], meta["banks"]
-    gu_decl = meta.get("codecs")
+    common = meta.get("codecs")
+    if isinstance(common, dict) and ("gu" in common or "dn" in common):
+        gu, dn = common.get("gu"), common.get("dn")
+    else:
+        gu = dn = common
+    dn = meta.get("codecs_dn", dn)
     records = manifest.get("records")
-    raw = None
-    if records and (gu_decl is None or (isinstance(gu_decl, dict) and "codecs_dn" not in meta)):
+    if records and (gu is None or dn is None):
         by_id = {int(record["e"]): record["codec"] for record in records}
         if len(records) != experts or by_id.keys() != set(range(experts)):
             raise ValueError("invalid released expert record list")
         raw = [by_id[e] for e in range(experts)]
-    if gu_decl is None:
-        gu_decl = raw
-    dn_decl = meta.get("codecs_dn", gu_decl)
-    for part, table, declared in zip(("gu", "dn"), image.arrays[1::2], (gu_decl, dn_decl), strict=True):
+        gu = raw if gu is None else gu
+        dn = raw if dn is None else dn
+    for part, table, declared in zip(("gu", "dn"), image.arrays[1::2], (gu, dn), strict=True):
         codes = table.reshape(4, experts, banks, 64).view("<u4")[..., 0]
         if not np.all(codes == codes[..., :1]):
             raise ValueError(f"{part} expert codec differs across its banks")
         _assert_declared(codes[..., 0], declared, part)
-        if part == "dn" and isinstance(dn_decl, dict) and "codecs_dn" not in meta:
-            _assert_declared(codes[..., 0], raw, part)
 
 
-def upload_image(device, image, *, rank=None, alloc_inv_sxd=False):
-    """Load once for the experimental harness, optionally selecting one EP4 rank."""
+def try_upload_image(device, image, **options):
+    """Try the converted EP4 upload. The stock loader retains the same mapping."""
+    try:
+        return upload_image(device, image, require_conversion=True, **options), {}
+    except Exception as exc:
+        return None, stock_notice(image.prefix, str(exc))
+
+
+def upload_image(device, image, *, rank=None, alloc_inv_sxd=False, max_banks=None, dn_cpb=None,
+                 require_conversion=False):
+    """Upload a prepared EP4 image, optionally selecting one rank for a device test."""
     import torch
     import ttnn
 
@@ -567,13 +601,14 @@ def upload_image(device, image, *, rank=None, alloc_inv_sxd=False):
     meta = image.sidecar
     dims = image.geometry
     banks = meta["banks"]
-    if banks != moe._dram_banks(device) or (rank is not None and not 0 <= rank < 4):
+    if banks != moe._dram_banks(device, max_banks) or (rank is not None and not 0 <= rank < 4):
         raise ValueError("device or rank differs from the eight-bank expert image")
     chips = 4 if rank is None else 1
     if chips == 4 and device.get_num_devices() != 4:
         raise ValueError("a whole-expert image requires a four-rank mesh")
+    dn_cpb = meta["dn_cpb"] if dn_cpb is None else dn_cpb
     bank_cols = moe._dn_bank_cols(meta["H"], banks)
-    slices = moe._dn_core_slices(bank_cols, meta["dn_cpb"])
+    slices = moe._dn_core_slices(bank_cols, dn_cpb)
     arrays, schema = image.arrays, {}
     if requested():
         try:
@@ -583,10 +618,15 @@ def upload_image(device, image, *, rank=None, alloc_inv_sxd=False):
             for family, _ in _OPERATIONS:
                 _overlay(family)
         except (AttributeError, IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
-            schema = stock_notice(image.prefix, str(exc))
+            schema = {"trit_fallback": str(exc)}
         else:
-            arrays, schema = prepare(image.prefix, image.manifest, meta, arrays, slices,
-                                     dn_cpb=meta["dn_cpb"], appended=False)
+            arrays, schema = prepare(image.prefix, image.manifest, meta, arrays, slices, dn_cpb=dn_cpb, appended=False)
+    reason = schema.get("trit_fallback")
+    if require_conversion and not schema.get("trit_parts"):
+        raise ValueError(reason or "five-trit conversion is disabled")
+    if reason:
+        stock_notice(image.prefix, reason)
+    dims["dn_cpb"] = dn_cpb
     pack = dict(dims, **schema, banks=banks, chips=chips, E_loc=meta["E"] // 4,
                 group_size=meta.get("group_size", 64), gt=meta.get("group_size", 64) // 32,
                 core_slices=slices, bank_cols=bank_cols, act_mode=meta.get("act_mode", "swiglu"),
@@ -625,45 +665,16 @@ def upload_image(device, image, *, rank=None, alloc_inv_sxd=False):
             weight_bytes += h.numel() * h.element_size()
         ttnn.synchronize_device(device)
     except Exception:
-        for tensor in uploaded:
-            ttnn.deallocate(tensor)
+        if uploaded:
+            try:
+                ttnn.synchronize_device(device)
+            finally:
+                for tensor in uploaded:
+                    ttnn.deallocate(tensor)
         raise
     return dict(pack, per_chip_bytes=weight_bytes, total_bytes=weight_bytes * chips)
 
 
 def runner_bindings():
-    """Explicit entry points for an isolated Ling/DeepSeek benchmark process."""
-    from tt_strata.kernels import strata_moe as moe
-    from tt_strata.kernels import strata_moe_prefill as pre
-
-    stock_load = moe.pack_layer_from_mixed_store
-
-    def load(device, prefix, **options):
-        if not requested():
-            return stock_load(device, prefix, **options)
-        dimensions = tuple(options.get(name) for name in ("H", "I", "E", "gu_ps", "dn_cpb"))
-        dn_cpb = int(os.environ.get("STRATA_DN_CPB", dimensions[-1] or 10))
-        geometry = (*dimensions[:-1], dn_cpb)
-        if (geometry not in SCHEMAS or options.get("chips") != 4 or options.get("extra_bfp4_experts")
-                or not options.get("use_ep_sidecar", True) or options.get("max_banks") not in (None, 8)
-                or options.get("act_mode") not in (None, "swiglu")):
-            stock_notice(prefix, "outside the validated G128 Ling/DeepSeek EP4 layouts")
-            return stock_load(device, prefix, **options)
-        try:
-            image = read_image(prefix)
-            if tuple(image.geometry.values()) != geometry or image.sidecar.get("pack_version") != SCHEMAS[geometry]:
-                raise ValueError("released sidecar geometry or version differs")
-        except (IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
-            stock_notice(prefix, str(exc))
-            return stock_load(device, prefix, **options)
-        return upload_image(device, image, alloc_inv_sxd=options.get("alloc_inv_sxd", True))
-
-    decode = _bind(moe.moe_layer, gate_up=gate_up, down=down)
-    ep_decode = _bind(moe.moe_layer_ep, moe_layer=decode)
-    prefill = _bind(pre.moe_prefill_mckp_ep, _gate_up_mckp_batch=gate_up_batch, _down_mckp_batch=down_batch)
-    return (
-        (moe, "pack_layer_from_mixed_store", load),
-        (moe, "moe_layer", decode),
-        (moe, "moe_layer_ep", ep_decode),
-        (pre, "moe_prefill_mckp_ep", prefill),
-    )
+    """Compatibility for audit scripts from before the release loader gained v2 dispatch."""
+    return ()

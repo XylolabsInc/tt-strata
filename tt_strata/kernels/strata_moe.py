@@ -802,6 +802,10 @@ def _check_gu_width(P: dict, act_mode: str) -> None:
         raise ValueError(f"Unsupported gate/up tile layout for H={P['H']}, I={P['I']}")
 
 
+def _uses_trits(pack, part):
+    return part in pack.get("trit_parts", ())
+
+
 def gate_up(
     x_rot,
     P: dict,
@@ -816,6 +820,13 @@ def gate_up(
     act_mode: Optional[str] = None,
     memory_config=None,
 ):
+    if _uses_trits(P, "gu"):
+        from tt_strata.kernels.v2 import trit
+
+        return trit.gate_up(
+            x_rot, P, ids, w, k, exp_cpb=exp_cpb, ids32=ids32, swiglu_limit=swiglu_limit,
+            clamp_after_silu=clamp_after_silu, act_mode=act_mode, memory_config=memory_config,
+        )
     dev = x_rot.device()
     H, I, banks, gu_ps = P["H"], P["I"], P["banks"], P["gu_ps"]
     mode = act_mode or P.get("act_mode", "swiglu")
@@ -1012,6 +1023,10 @@ def down(
     ids32: bool = False,
     memory_config=None,
 ):
+    if _uses_trits(P, "dn"):
+        from tt_strata.kernels.v2 import trit
+
+        return trit.down(h_rot, P, ids, k, ids32=ids32, memory_config=memory_config)
     dev = h_rot.device()
     H, I, banks, cpb = P["H"], P["I"], P["banks"], P["dn_cpb"]
     it = I // TILE
@@ -1882,7 +1897,18 @@ def pack_layer_from_mixed_store(
     bh_ep_bin = Path(str(meta_path)[:-5] + f".bh_ep{chips}.bin")
     banks = _dram_banks(device, max_banks)
     bank_cols = _dn_bank_cols(H, banks)
-    dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
+    trit_stock = {}
+    want_trits = os.environ.get("STRATA_TRIT_SFPU") == "1"
+    if want_trits:
+        from tt_strata.kernels.v2 import trit
+
+        try:
+            dn_cpb = trit.requested_dn_cpb(dn_cpb)
+        except ValueError as exc:
+            trit_stock = trit.stock_notice(pref, str(exc))
+            want_trits = False
+    else:
+        dn_cpb = int(os.environ.get("STRATA_DN_CPB", str(dn_cpb)))
 
     def down_layout_matches(meta):
         stored_cpb = int(meta.get("dn_cpb", dn_cpb))
@@ -1941,6 +1967,20 @@ def pack_layer_from_mixed_store(
                 gu_declared=gu_declared, dn_declared=epm.get("codecs_dn", gu_declared),
                 prefill=prefill,
             )
+            if want_trits:
+                if chips == 4 and not extra_bfp4_experts and mode == "swiglu":
+                    sidecar = dict(epm, gu_ps=gu_ps, dn_cpb=int(epm.get("dn_cpb", dn_cpb)))
+                    image = trit.LayerImage(meta_path.with_suffix(""), manifest, sidecar,
+                                            (gu_arr, gum_arr, dn_arr, dnm_arr))
+                    converted, trit_stock = trit.try_upload_image(
+                        device, image, alloc_inv_sxd=alloc_inv_sxd, max_banks=max_banks, dn_cpb=dn_cpb,
+                    )
+                    if converted is not None:
+                        converted.update(routed_codecs=routed_codecs, E_loc=local_experts,
+                                         mckp_decode_only=0, is_bfp4_only=False)
+                        return converted
+                else:
+                    trit_stock = trit.stock_notice(pref, "requires unaugmented SwiGLU EP4")
             E_tot = E
             if extra_bfp4_experts:
                 gu_arr, gum_arr, dn_arr, dnm_arr, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
@@ -1986,12 +2026,15 @@ def pack_layer_from_mixed_store(
                 "is_bfp4_only": routed_codecs == {CODEC_BFP4_R}, "routed_codecs": routed_codecs,
                 "mckp_decode_only": E_tot - E,
                 "gu_pair_tail": bool(pair_tail),
+                **trit_stock,
                 "group_size": int(epm.get("group_size", 64)), "gt": int(epm.get("group_size", 64)) // TILE,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
         if not bin_path.is_file():
             raise FileNotFoundError(f"{bin_path}: EP image layout differs from the requested layout and MCKP codes are missing")
         print(f"[strata] {bh_ep_json.name}: EP image layout differs; packing MCKP codes on the host", flush=True)
+    if want_trits:
+        trit_stock = trit.stock_notice(pref, "requires a matching EP4 sidecar")
 
     if gu_ps is None:
         gu_ps = default_gu_ps(pairs * TILE, banks)
@@ -2279,6 +2322,7 @@ def pack_layer_from_mixed_store(
         "act_mode": mode,
         "per_chip_bytes": per_chip_bytes,
         "total_bytes": per_chip_bytes * chips,
+        **trit_stock,
     }
 
 

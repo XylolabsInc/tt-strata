@@ -24,6 +24,7 @@ from tt_strata.format.mckp_metadata import BATCHED_MCKP_CODECS
 from tt_strata.format.tensix_format import CODEC_NAME
 from tt_strata.kernels import mckp_dispatch
 from tt_strata.kernels import strata_moe as sm
+from tt_strata.kernels.strata_moe import _uses_trits
 from tt_strata.kernels.strata_moe_tp4i import mckp_bucket_capacity
 
 TILE = 32
@@ -466,6 +467,11 @@ def _gate_up_mckp_batch(
     swiglu_limit: float | None = None,
     act_mode: str = "swiglu",
 ):
+    if _uses_trits(P, "gu"):
+        from tt_strata.kernels.v2 import trit
+
+        return trit.gate_up_batch(x_rot_rm, P, hdr, desc, max_buckets=max_buckets,
+                                  exp_cpb=exp_cpb, swiglu_limit=swiglu_limit, act_mode=act_mode)
     dev = x_rot_rm.device()
     H, I, banks, gu_ps = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["gu_ps"])
     gt = int(P.get("gt", 2))
@@ -567,6 +573,10 @@ def _gate_up_mckp_batch(
 
 
 def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
+    if _uses_trits(P, "dn"):
+        from tt_strata.kernels.v2 import trit
+
+        return trit.down_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     dev = h_rot_bkt.device()
     H, I, banks, cpb = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["dn_cpb"])
     gt = int(P.get("gt", 2))
