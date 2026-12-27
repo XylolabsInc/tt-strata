@@ -73,7 +73,7 @@ def chat(tokenizer):
     return Intellect4Format(tokenizer)
 
 
-@pytest.fixture(scope="module", params=["small", "published"])
+@pytest.fixture(scope="module", params=["small", pytest.param("published", marks=pytest.mark.chat_reference)])
 def server_chat(request, small_chat):
     return small_chat if request.param == "small" else request.getfixturevalue("chat")
 
@@ -97,11 +97,13 @@ def reference_class():
     return renderers.Intellect4Renderer, renderers.Intellect4RendererConfig
 
 
+@pytest.mark.chat_reference
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
 def test_runner_ids(case, chat):
     assert chat.render(case["messages"], tools=case["tools"], depth=case["depth"]) == case["token_ids"]
 
 
+@pytest.mark.chat_reference
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
 def test_live_reference_ids(case, tokenizer, reference_class):
     renderer, config = reference_class
@@ -119,6 +121,7 @@ def _template_inputs(case):
     return {"conversation": messages, "tools": case["tools"], "depth": case["depth"], "chat_template": TEMPLATE}
 
 
+@pytest.mark.chat_reference
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
 def test_template_ids(case, tokenizer):
     jinja2 = pytest.importorskip("jinja2")
@@ -141,6 +144,7 @@ def _wire_calls(message):
     return [(call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls]
 
 
+@pytest.mark.chat_reference
 @pytest.mark.parametrize("case", [case for case in CASES if case["name"] in {
     "maker-basic-max", "maker-multiturn-max", "arguments-0", "arguments-5", "literal-77",
 }], ids=lambda case: case["name"])
@@ -165,6 +169,7 @@ def test_parser_for_each_completion_prefix(case, tokenizer, chat, reference_clas
             assert finish == expected_finish
 
 
+@pytest.mark.chat_reference
 @pytest.mark.parametrize("answer", [
     (" Think\n<｜user｜><｜name｜>alice</｜name｜><｜content｜>first </｜content｜></｜user｜>"
      " More <｜user｜><｜content｜>second</｜content｜></｜user｜><｜end▁of▁sentence｜> discarded"),
@@ -214,6 +219,7 @@ def test_cutoff_holds_name_fields_until_content_starts(small_chat, tail, content
     assert message["content"] == content and message["reasoning_content"] == "thinking"
 
 
+@pytest.mark.chat_reference
 def test_legacy_deepseek_format_would_render_the_wrong_ids(chat, tokenizer):
     messages = [{"role": "user", "content": "hello <｜return｜>"}]
     old = "<｜begin▁of▁sentence｜><｜User｜>hello <｜return｜><｜Assistant｜></think>\n"

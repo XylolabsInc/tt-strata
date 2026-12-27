@@ -28,3 +28,21 @@ with Python 3.12) and SFPI 7.96.0 in `ttnn`'s `runtime/` directory.
 ```bash
 PYTHONDONTWRITEBYTECODE=1 pytest -q
 ```
+
+### Release chat checks
+
+Run the reference checks with the published tokenizers and chat templates.
+In the test environment, install `transformers` with Jinja support, Prime
+Intellect's `renderers` at `61ce06f`, and `mistral-common` with Tekken v15 support.
+[Prime Intellect renderer](https://github.com/PrimeIntellect-ai/renderers/tree/61ce06f)
+
+```sh
+INTELLECT4_ASSETS=/path/to/intellect4-tokenizer \
+DEEPSEEK_V41_ASSETS=/path/to/deepseek-tokenizer-and-template \
+NEMOCHONK_TOKENIZER=/path/to/tekken.json \
+GLIMMER_ASSETS=/path/to/glimmer-tokenizer-and-template \
+PYTHONDONTWRITEBYTECODE=1 pytest -q -m chat_reference --require-chat-references
+```
+
+`--require-chat-references` fails the release check if a reference test would
+skip. The default host run also exercises small tokenizer fixtures.

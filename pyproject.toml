@@ -63,6 +63,7 @@ include = ["tt_strata", "tests", "chat_template.jinja", "cases.json", "README.md
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["chat_reference: checks that require published tokenizer assets or a live maker encoder"]
 
 [tool.ruff]
 line-length = 120

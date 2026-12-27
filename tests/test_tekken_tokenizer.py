@@ -148,6 +148,7 @@ def test_invalid_nemochonk_role_order_returns_400(nemo_http, roles, field):
     host.generate.assert_not_called()
 
 
+@pytest.mark.chat_reference
 def test_nemochonk_system_and_thinking_match_the_live_maker():
     asset = os.environ.get("NEMOCHONK_TOKENIZER")
     if not asset:
@@ -167,6 +168,7 @@ def test_nemochonk_system_and_thinking_match_the_live_maker():
         assert tok.encode_messages(messages, reasoning_effort=effort) == maker.encode_chat_completion(chat_request).tokens
 
 
+@pytest.mark.chat_reference
 def test_v15_chat_ids_match_the_published_tokenizer():
     asset = os.environ.get("NEMOCHONK_TOKENIZER")
     if not asset:

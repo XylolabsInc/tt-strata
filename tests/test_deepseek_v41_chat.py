@@ -89,6 +89,7 @@ def test_invalid_history_arguments_do_not_reach_the_template(raw):
     tokenizer.apply_chat_template.assert_not_called()
 
 
+@pytest.mark.chat_reference
 def test_runner_uses_the_makers_chat_template():
     assets = os.environ.get("DEEPSEEK_V41_ASSETS")
     if not assets:

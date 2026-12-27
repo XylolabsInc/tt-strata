@@ -168,6 +168,7 @@ def test_glimmer_server_sends_the_tool_catalog_and_returns_calls(monkeypatch):
     assert messages[1]["tool_calls"][0]["function"]["arguments"] == '{"count":1}'
 
 
+@pytest.mark.chat_reference
 def test_published_muse_template_and_tokenizer_agree_with_the_runner():
     assets = os.environ.get("GLIMMER_ASSETS")
     if not assets:
