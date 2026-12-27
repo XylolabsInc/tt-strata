@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
-from .chat_requests import JSON_TYPES, schema_types, template_options, tool_arguments, validate_tools
+from .chat_requests import JSON_TYPES, request_thinking, schema_types, template_options, tool_arguments, validate_tools
 from .generation_config import load_stop_ids
 
 BOS = "<｜begin▁of▁sentence｜>"
@@ -24,14 +24,17 @@ ELEMENTS = ("environment", "system", "user", "tool", "name", "content", "metadat
 
 
 def request_depth(request: dict) -> str | float | None:
-    depth = template_options(request, supports_depth=True).get("depth", "max")
+    options = template_options(request, supports_depth=True)
+    # The maker's serving renderer takes a depth and ignores the generic thinking switch.
+    request_thinking(request, options, default=True)
+    depth = options.get("depth", "max")
     _depth_budget(depth)
     effort = request.get("reasoning_effort")
     if effort is not None:
         if effort == "medium":
             return "high"
         if not isinstance(effort, str) or effort not in DEPTHS:
-            raise ValueError("reasoning_effort must be low, medium, high or max")
+            raise ValueError("INTELLECT-4 reasoning_effort must be low, high or max (medium maps to high)")
         return effort
     return depth
 

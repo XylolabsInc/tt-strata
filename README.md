@@ -147,6 +147,7 @@ messages or tool definitions.
 
 For chat requests, `reasoning_effort` takes precedence over `chat_template_kwargs.depth`
 after both values pass validation. `medium` maps to `high`. The default is `max`.
+INTELLECT-4 uses its selected depth even when a client sends `enable_thinking: false`.
 
 ### NemoChonk request limits
 

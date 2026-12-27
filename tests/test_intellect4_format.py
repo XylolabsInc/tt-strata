@@ -395,6 +395,20 @@ def test_generation_itself_reserves_a_context_position(server):
     assert model.prompts == [[11] * 4]
 
 
+def test_intellect4_ignores_the_generic_thinking_switch_like_the_maker(server, server_chat):
+    model, request = server
+    model.emissions = [server_chat.return_id]
+    messages = [{"role": "user", "content": "Hello"}]
+    for options in ({"enable_thinking": False}, {"chat_template_kwargs": {"enable_thinking": False}}):
+        assert request({"messages": messages, **options})[0] == 200
+    assert model.prompts == [server_chat.render(messages, depth="max")] * 2
+
+    status, body = request({"messages": messages, "enable_thinking": False, "reasoning_effort": "none"})
+    assert status == 400 and "low, high or max" in body["error"]
+    assert request({"messages": messages, "chat_template_kwargs": {"enable_thinking": "false"}})[0] == 400
+    assert len(model.prompts) == 2
+
+
 def test_server_returns_openai_tool_calls(server, server_chat):
     model, request = server
     case = next(case for case in CASES if case["name"] == "maker-basic-max")
