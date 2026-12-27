@@ -50,7 +50,8 @@ void kernel_main() {
     ptr[1] = hi;
     for (uint32_t i = 2; i < 16; ++i) ptr[i] = 0;
 
-    asm volatile("fence" ::: "memory");
+    const uint32_t sync = ptr[15];
+    asm volatile("addi x0, %0, 0" :: "r"(sync) : "memory");
     constexpr auto args = TensorAccessorArgs<0>();
     const auto out = TensorAccessor(args, get_common_arg_val<uint32_t>(0), 64);
     noc_async_write_page(get_common_arg_val<uint32_t>(1), out, start);
