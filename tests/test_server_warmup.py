@@ -118,6 +118,7 @@ def test_warm_up_reports_progress(monkeypatch, tmp_path, capsys):
 
     server_warmup.warm_up([("a first answer", build), ("a prompt of 127 tokens", lambda: None)], every=0.05)
     out = capsys.readouterr().out
+    assert "[warm-up] running representative prompt lengths for padded shapes" in out
     assert "[warm-up] step 1 of 2, a first answer: 1 kernels built, 0:00 min" in out
     assert "[warm-up] step 2 of 2, a prompt of 127 tokens: done" in out
     assert "1 kernels built" in out.splitlines()[-1]

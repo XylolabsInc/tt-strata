@@ -83,7 +83,9 @@ python -m tt_strata.runners.nemochonk_runner --store /data/nemochonk-nano \
 TENSIX_RUN_SILICON=1 pytest -s tests/test_group_router_device.py
 ```
 
-`--mode serve` starts an OpenAI-compatible server instead of the benchmark. It first runs every prompt length once. On an empty kernel cache that takes many minutes and prints progress; later starts reuse the kernels.
+`--mode serve` starts an OpenAI-compatible server. Warm-up runs representative
+prompt lengths for the padded shapes and prints progress. An empty kernel cache
+can take many minutes to warm up. Later starts can reuse cached kernels.
 
 Common failures:
 

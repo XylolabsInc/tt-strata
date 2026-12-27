@@ -95,7 +95,8 @@ Three more models, measured with v0.1.4 at 180 W per chip on English prose, host
 | Ling-3.2-flash | 560B | S2_K, S15_5TRIT | 31.57 | 29.5 | 10.40 | 14.79 |
 | DeepSeek-V4.1-Flash-1214 | 763B | S3_K, S2_K, S15_5TRIT | 31.41 | 41.0 | 7.27 | 20.50 |
 
-Their servers record one decode step per answer on the chips and replay it for every further token. `--no-trace` turns that off.
+With traced decode, the servers record a decode step and replay it while the shape stays the same.
+DeepSeek can record again as the compressed cache grows during a long answer. Use `--no-trace` for eager decode.
 
 ### Decode options
 

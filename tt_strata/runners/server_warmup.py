@@ -32,7 +32,7 @@ def warm_up(steps, *, every: float = 30.0) -> float:
         while not done.wait(every):
             print(f"[warm-up] {now[0]}: {_built_kernels() - before} kernels built, {_clock(time.monotonic() - start)}", flush=True)
 
-    print("[warm-up] running every prompt length once; the first start builds the kernels, later ones reuse them", flush=True)
+    print("[warm-up] running representative prompt lengths for padded shapes", flush=True)
     threading.Thread(target=report, daemon=True).start()
     try:
         for i, (what, run) in enumerate(steps, 1):
