@@ -31,7 +31,12 @@ from safetensors import safe_open
 
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding, unpack_q8_g32
 from . import paths as _paths, server_stop, server_warmup
+from .chat_requests import (
+    REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens,
+    request_messages, request_thinking, template_ids, template_options, validate_tools,
+)
 from .compressed_decode import DecodeTraceError
+from .openai_chat import NativeChatReply
 from .prompt_pieces import later_piece_mask, one_row, prompt_pieces, warm_up_steps
 from .trace_stats import out_of_dram, trace_stats
 
@@ -713,6 +718,93 @@ ANS7_PROMPTS = [
 ]
 
 
+def _encode_chat(tok, messages: list[dict], *, enable_thinking: bool = False, tools: list[dict] | None = None) -> list[int]:
+    return template_ids(tok, messages, tools=tools, enable_thinking=enable_thinking)
+
+
+def _generate(host, prompt_ids: list[int], max_new: int, eos_ids: set[int]) -> tuple[list[int], list[float], float]:
+    max_new = completion_budget(len(prompt_ids), host.max_seq, max_new)
+    host.reset()
+    t0 = time.perf_counter()
+    nxt, _ = host.prefill(prompt_ids)
+    prefill_s = time.perf_counter() - t0
+    generated = [nxt]
+    times_ms = []
+    for pos in range(len(prompt_ids), len(prompt_ids) + max_new - 1):
+        if nxt in eos_ids or server_stop.requested():
+            break
+        start = time.perf_counter()
+        nxt = host.decode(nxt, pos)
+        times_ms.append((time.perf_counter() - start) * 1000.0)
+        generated.append(nxt)
+    return generated, times_ms, prefill_s
+
+
+def _serve_openai(host: Ling32FlashHost, tok, eos_ids: set[int], model_name: str, bind_host: str, port: int) -> None:
+    from jinja2 import TemplateError
+
+    lock = threading.Lock()
+    reply = NativeChatReply(tok, ling=True)
+    request_errors = (*REQUEST_ERRORS, AttributeError, IndexError, TemplateError)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def _send(self, code: int, obj: dict):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                return self._send(200, {"status": "ok", "model": model_name})
+            if self.path == "/v1/models":
+                return self._send(200, {"object": "list", "data": [{"id": model_name, "object": "model"}]})
+            return self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/v1/chat/completions":
+                return self._send(404, {"error": "not found"})
+            try:
+                req = read_request(self.rfile, self.headers.get("Content-Length"))
+                messages = request_messages(req, default_prompt="Hello")
+                max_new = request_max_tokens(req, 128)
+                tools = req.get("tools")
+                functions = validate_tools(tools)
+                options = template_options(req)
+                effort = request_effort(req, options, ("none", "low", "medium", "high", "max"))
+                thinking = request_thinking(req, options, default=effort not in (None, "none"))
+                pids = _encode_chat(tok, messages, enable_thinking=thinking, tools=tools)
+                max_new = completion_budget(len(pids), host.max_seq, max_new)
+            except request_errors as exc:
+                return self._send(400, {"error": str(exc)})
+            with self.server.trace_request(lock, DecodeTraceError, release=host.release_trace) as ready:
+                if ready:
+                    generated, times_ms, prefill_s = _generate(host, pids, max_new, eos_ids)
+            if not ready:
+                return self._send(503, {"error": "decoder unavailable"})
+            message, finish = reply.parse(generated, eos_ids, functions, thinking_open=pids[-1] == reply.think_start)
+            elapsed_ms = sum(times_ms)
+            decode_rate = 1000.0 * len(times_ms) / elapsed_ms if elapsed_ms else 0.0
+            return self._send(200, {
+                "id": f"chatcmpl-{int(time.time())}",
+                "object": "chat.completion",
+                "model": model_name,
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                "usage": {"prompt_tokens": len(pids), "completion_tokens": len(generated),
+                          "total_tokens": len(pids) + len(generated)},
+                "x_tt_stats": {"prefill_s": round(prefill_s, 3), "decode_tok_s": round(decode_rate, 2)},
+            })
+
+    srv = server_stop.TraceThreadingHTTPServer((bind_host, port), Handler)
+    print(f"[ling32_flash_strata] Serving {model_name} on http://{bind_host}:{port}", flush=True)
+    server_stop.serve(srv, lock)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--store", required=True)
@@ -793,98 +885,15 @@ def main():
         load_s = time.perf_counter() - t_load0
         dram_info = dram_usage_summary(dev)
 
-        def _as_ids(out) -> list[int]:
-            if isinstance(out, list):
-                return [int(x) for x in out]
-            if hasattr(out, "input_ids"):
-                ids = out.input_ids
-                return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
-            if isinstance(out, dict) and "input_ids" in out:
-                ids = out["input_ids"]
-                return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
-            return [int(x) for x in tok.encode(str(out), add_special_tokens=False)]
-
-        def _chat_ids(user_text: str) -> list[int]:
-            msgs = [{"role": "user", "content": user_text}]
-            try:
-                return _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False))
-            except TypeError:
-                return _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True))
-
-        def _gen(prompt_ids: list[int], max_new: int) -> tuple[list[int], list[float], float]:
-            host.reset()
-            t0 = time.perf_counter()
-            nxt, _ = host.prefill(prompt_ids)
-            dt_pf = time.perf_counter() - t0
-            gen = [nxt]
-            ms = []
-            for s in range(max_new - 1):
-                if nxt in eos_ids or len(prompt_ids) + s >= host.max_seq or server_stop.requested():
-                    break
-                ts = time.perf_counter()
-                nxt = host.decode(nxt, len(prompt_ids) + s)
-                ms.append((time.perf_counter() - ts) * 1000.0)
-                gen.append(nxt)
-            return gen, ms, dt_pf
-
         if args.serve:
-            srv_lock = threading.Lock()
-            model_name = args.model_name
-
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, fmt, *a):
-                    pass
-
-                def _send(self, code: int, obj: dict):
-                    b = json.dumps(obj).encode("utf-8")
-                    self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(b)))
-                    self.end_headers()
-                    self.wfile.write(b)
-
-                def do_GET(self):
-                    if self.path == "/health":
-                        return self._send(200, {"status": "ok", "model": model_name})
-                    if self.path == "/v1/models":
-                        return self._send(200, {"object": "list", "data": [{"id": model_name, "object": "model"}]})
-                    return self._send(404, {"error": "not found"})
-
-                def do_POST(self):
-                    if self.path != "/v1/chat/completions":
-                        return self._send(404, {"error": "not found"})
-                    n = int(self.headers.get("Content-Length", "0"))
-                    req = json.loads(self.rfile.read(n).decode("utf-8"))
-                    msgs = req.get("messages") or [{"role": "user", "content": req.get("prompt", "Hello")}]
-                    max_new = int(req.get("max_tokens", 128))
-                    try:
-                        pids = _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False))
-                    except TypeError:
-                        pids = _as_ids(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True))
-                    with self.server.trace_request(srv_lock, DecodeTraceError, release=host.release_trace) as ready:
-                        if not ready:
-                            return self._send(503, {"error": "decoder unavailable"})
-                        g_ids, ms_l, pf_s = _gen(pids, max_new)
-                    reply = tok.decode(g_ids, skip_special_tokens=True)
-                    return self._send(200, {
-                        "id": f"chatcmpl-{int(time.time())}",
-                        "object": "chat.completion",
-                        "model": model_name,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": len(pids), "completion_tokens": len(g_ids), "total_tokens": len(pids) + len(g_ids)},
-                        "x_tt_stats": {"prefill_s": round(pf_s, 3), "decode_tok_s": round(1000.0 / (sum(ms_l) / max(len(ms_l), 1)), 2) if ms_l else 0.0},
-                    })
-
-            srv = server_stop.TraceThreadingHTTPServer((args.host, args.port), Handler)
-            print(f"[ling32_flash_strata] Serving {model_name} on http://{args.host}:{args.port}", flush=True)
-            server_stop.serve(srv, srv_lock)
+            _serve_openai(host, tok, eos_ids, args.model_name, args.host, args.port)
             return
 
-        prompt_ids = _chat_ids(args.prompt)
+        prompt_ids = _encode_chat(tok, [{"role": "user", "content": args.prompt}])
         ps = PowerSampler(4.0)
         ps.start()
         t_g0 = time.perf_counter()
-        gen, step_ms, dt_pf = _gen(prompt_ids, args.max_new_tokens)
+        gen, step_ms, dt_pf = _generate(host, prompt_ids, args.max_new_tokens, eos_ids)
         t_g1 = time.perf_counter()
         pwr_gen = ps.stop_and_summarize(t_g0, t_g1, max(len(gen) - 1, 1))
         steady = step_ms[1:] if len(step_ms) > 1 else step_ms
@@ -896,8 +905,8 @@ def main():
             print("\n=== RUNNING LING-3.2-FLASH ANS7 GREEDY CHAT CHECKS ===", flush=True)
             passed = 0
             for name, q, needles in ANS7_PROMPTS:
-                pids = _chat_ids(q)
-                g_ids, _, _ = _gen(pids, 64)
+                pids = _encode_chat(tok, [{"role": "user", "content": q}])
+                g_ids, _, _ = _generate(host, pids, 64, eos_ids)
                 out_txt = tok.decode(g_ids, skip_special_tokens=True).strip()
                 ans_tail = out_txt.split("</think>")[-1].strip() if "</think>" in out_txt else out_txt
                 ok = any(n.lower() in ans_tail.lower() for n in needles)

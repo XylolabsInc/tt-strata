@@ -88,6 +88,13 @@ def request_effort(request: dict, options: dict, choices: tuple[str, ...], *, nu
     return override if effort is None else effort
 
 
+def request_thinking(request: dict, options: dict, *, default: bool) -> bool:
+    for path, fields in (("enable_thinking", request), ("chat_template_kwargs.enable_thinking", options)):
+        if "enable_thinking" in fields and type(fields["enable_thinking"]) is not bool:
+            raise ValueError(f"{path} must be a boolean")
+    return options.get("enable_thinking", request.get("enable_thinking", default))
+
+
 def tool_arguments(value, path: str) -> dict:
     if value is None or value == "":
         return {}
@@ -115,6 +122,14 @@ def normalize_tool_history(messages: list[dict]) -> list[dict]:
             converted.append({**call, "function": {**function, "arguments": args}})
         normalized.append({**message, "tool_calls": converted})
     return normalized
+
+
+def template_ids(tokenizer, messages: list[dict], *, tools: list[dict] | None = None, **options) -> list[int]:
+    if tools:
+        options["tools"] = tools
+    return tokenizer.apply_chat_template(
+        normalize_tool_history(messages), tokenize=True, return_dict=False, add_generation_prompt=True, **options,
+    )
 
 
 def request_messages(request: dict, *, default_prompt: str | None = None, thinking_parts: bool = False) -> list[dict]:

@@ -40,14 +40,15 @@ from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_
 from ..kernels.q8_embedding import unpack_q8_g32 as _unpack_q8_g32
 from . import paths as _paths, server_stop
 from .chat_requests import (
-    REQUEST_ERRORS, completion_budget, normalize_tool_history, read_request, request_effort,
-    request_max_tokens, request_messages, template_options, validate_tools,
+    REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens,
+    request_messages, request_thinking, template_ids, template_options, validate_tools,
 )
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
 )
 from .deepseek_v41_assets import published_chat_template
+from .openai_chat import NativeChatReply
 from .prompt_pieces import groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
@@ -67,10 +68,11 @@ ANS7 = [
 ]
 
 
-def _encode_chat(tok, msgs: list[dict], *, enable_thinking: bool = False, reasoning_effort=None) -> list[int]:
-    return tok.apply_chat_template(
-        normalize_tool_history(msgs), tokenize=True, return_dict=False, add_generation_prompt=True,
-        enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
+def _encode_chat(
+    tok, msgs: list[dict], *, enable_thinking: bool = False, reasoning_effort=None, tools: list[dict] | None = None,
+) -> list[int]:
+    return template_ids(
+        tok, msgs, tools=tools, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
     )
 
 
@@ -1665,7 +1667,8 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
 
     lock = threading.Lock()
     stop_ids = {int(tok.eos_token_id)} if tok.eos_token_id is not None else set()
-    request_errors = (*REQUEST_ERRORS, TemplateError)
+    reply = NativeChatReply(tok)
+    request_errors = (*REQUEST_ERRORS, AttributeError, IndexError, TemplateError)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
@@ -1693,13 +1696,12 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
                 req = read_request(self.rfile, self.headers.get("Content-Length"))
                 msgs = request_messages(req, default_prompt="Hello")
                 max_new = request_max_tokens(req, 128)
-                validate_tools(req.get("tools"))
+                tools = req.get("tools")
+                functions = validate_tools(tools)
                 options = template_options(req)
                 effort = request_effort(req, options, ("none", "minimal", "low", "medium", "high", "xhigh", "max"), numeric=True)
-                thinking = options.get("enable_thinking", effort not in (None, "none"))
-                if not isinstance(thinking, bool):
-                    raise ValueError("chat_template_kwargs.enable_thinking must be a boolean")
-                pids = _encode_chat(tok, msgs, enable_thinking=thinking, reasoning_effort=effort)
+                thinking = request_thinking(req, options, default=effort not in (None, "none"))
+                pids = _encode_chat(tok, msgs, tools=tools, enable_thinking=thinking, reasoning_effort=effort)
                 max_new = completion_budget(len(pids), host_runner.max_seq, max_new)
             except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
@@ -1708,13 +1710,12 @@ def _serve_openai(host_runner: DeepSeekV41StrataHost, tok, model_name: str, host
                     out_ids, stats = host_runner.generate(pids, max_new=max_new, stop_ids=stop_ids)
             if not ready:
                 return self._send(503, {"error": "decoder unavailable"})
-            text = tok.decode(out_ids, skip_special_tokens=True)
-            finish = "stop" if out_ids and out_ids[-1] in stop_ids else "length"
+            message, finish = reply.parse(out_ids, stop_ids, functions, thinking_open=pids[-1] == reply.think_start)
             return self._send(200, {
                 "id": f"chatcmpl-{int(time.time())}",
                 "object": "chat.completion",
                 "model": model_name,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                 "usage": {"prompt_tokens": stats["prompt_tokens"], "completion_tokens": stats["gen_tokens"], "total_tokens": stats["prompt_tokens"] + stats["gen_tokens"]},
                 "x_tt_stats": stats,
             })

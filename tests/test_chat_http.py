@@ -10,13 +10,14 @@ from unittest.mock import Mock
 import pytest
 
 
-@pytest.fixture(params=["intellect4", "deepseek", "glimmer", "nemochonk"])
+@pytest.fixture(params=["intellect4", "deepseek", "ling", "glimmer", "nemochonk"])
 def chat_http(request, monkeypatch):
     pytest.importorskip("jinja2")
     from tt_strata.runners import (
         deepseek_v41_runner,
         glimmer_runner,
         intellect4_runner,
+        ling32_flash_runner,
         nemochonk_runner,
         server_stop,
     )
@@ -40,6 +41,7 @@ def chat_http(request, monkeypatch):
         return [42] * host.prompt_tokens
 
     tok = Mock(eos_token_id=1, eos_id=2, decode=Mock(return_value="answer"))
+    server.tokenizer = tok
     tok.parse_chat.return_value = {"role": "assistant", "content": "answer", "reasoning_content": None}
     tok.convert_tokens_to_ids.return_value = [200022, 200023, 200007]
     tok.apply_chat_template.side_effect = tok.encode_messages.side_effect = prompt_ids
@@ -50,6 +52,13 @@ def chat_http(request, monkeypatch):
         intellect4_runner.run_server(host, chat, {1}, args)
     elif request.param == "deepseek":
         deepseek_v41_runner._serve_openai(host, tok, "model", "localhost", 0)
+    elif request.param == "ling":
+        def generate(_host, ids, max_new, eos):
+            tokens, _ = host.generate(ids, max_new_tokens=max_new, eos_ids=eos)
+            return tokens, [], 0.0
+
+        monkeypatch.setattr(ling32_flash_runner, "_generate", generate)
+        ling32_flash_runner._serve_openai(host, tok, {1}, "model", "localhost", 0)
     elif request.param == "glimmer":
         glimmer_runner.run_server(host, tok, {1}, "model", "localhost", 0)
     else:
@@ -118,12 +127,47 @@ def test_server_caps_generation_to_remaining_positions(chat_http):
     host.generate.assert_not_called()
 
 
-@pytest.mark.parametrize("chat_http", ["intellect4", "deepseek", "glimmer"], indirect=True)
+@pytest.mark.parametrize("chat_http", ["intellect4", "deepseek", "ling", "glimmer"], indirect=True)
 def test_trace_server_sends_503_after_releasing_device_lock(chat_http):
     send, host, server = chat_http
     server._trace_error = RuntimeError("trace failed")
     code, locked, data = send({"messages": [{"role": "user", "content": "Hi"}]})
     assert (code, locked, data) == (503, False, {"error": "decoder unavailable"})
+    host.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("chat_http", ["deepseek", "ling"], indirect=True)
+def test_native_template_gets_explicit_thinking_tools_and_wire_history(chat_http):
+    send, _, server = chat_http
+    messages = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "prev", "function": {"name": "weather", "arguments": '{"city":"서울"}'}},
+        ]},
+        {"role": "tool", "tool_call_id": "prev", "content": "Rain"},
+    ]
+    tools = [{"type": "function", "function": {"name": "weather"}}]
+    assert send({"messages": messages, "tools": tools, "enable_thinking": True})[0] == 200
+    call = server.tokenizer.apply_chat_template.call_args
+    assert call.kwargs["enable_thinking"] is True and call.kwargs["tools"] == tools
+    assert call.args[0][1]["tool_calls"][0]["function"]["arguments"] == {"city": "서울"}
+    assert send({"messages": messages})[0] == 200
+    call = server.tokenizer.apply_chat_template.call_args
+    assert call.kwargs["enable_thinking"] is False and "tools" not in call.kwargs
+    assert send({"messages": messages, "chat_template_kwargs": {"enable_thinking": "false"}})[0] == 400
+
+
+@pytest.mark.parametrize("chat_http", ["deepseek", "ling", "glimmer"], indirect=True)
+@pytest.mark.parametrize("error_type", ["TypeError", "TemplateError"])
+def test_native_template_error_is_a_400_after_one_render(chat_http, error_type):
+    from jinja2 import TemplateError
+
+    send, host, server = chat_http
+    template = server.tokenizer.apply_chat_template
+    template.side_effect = (TypeError if error_type == "TypeError" else TemplateError)("bad template")
+    code, locked, body = send({"messages": [{"role": "user", "content": "Hi"}]})
+    assert (code, locked, body) == (400, False, {"error": "bad template"})
+    template.assert_called_once()
     host.generate.assert_not_called()
 
 
