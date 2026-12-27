@@ -60,6 +60,35 @@ def test_runner_does_not_encode_a_fallback_when_the_chat_template_rejects_input(
     tokenizer.encode.assert_not_called()
 
 
+def _tool_history(arguments):
+    return [
+        {"role": "user", "content": "What are the opening hours?"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_hours", "type": "function", "function": {"name": "hours", "arguments": arguments},
+        }]},
+        {"role": "tool", "tool_call_id": "call_hours", "content": "09:00"},
+    ]
+
+
+def test_runner_decodes_tool_history_without_mutating_the_request():
+    tokenizer = Mock()
+    raw = '{"day":"Monday","locations":["서울"],"options":{"24h":true},"limit":2}'
+    history = _tool_history(raw)
+    _encode_chat(tokenizer, history)
+    assert tokenizer.apply_chat_template.call_args.args[0] == _tool_history({
+        "day": "Monday", "locations": ["서울"], "options": {"24h": True}, "limit": 2,
+    })
+    assert history == _tool_history(raw)
+
+
+@pytest.mark.parametrize("raw", ["[]", "{bad", '{"day":"\\ud800"}'])
+def test_invalid_history_arguments_do_not_reach_the_template(raw):
+    tokenizer = Mock()
+    with pytest.raises((TypeError, ValueError), match=r"tool_calls\[0\]\.arguments"):
+        _encode_chat(tokenizer, _tool_history(raw))
+    tokenizer.apply_chat_template.assert_not_called()
+
+
 def test_runner_uses_the_makers_chat_template():
     assets = os.environ.get("DEEPSEEK_V41_ASSETS")
     if not assets:
@@ -70,3 +99,9 @@ def test_runner_uses_the_makers_chat_template():
     ids = _encode_chat(tokenizer, messages)
     assert ids == tokenizer.encode("<｜begin▁of▁sentence｜><｜System｜>Be brief<｜User｜>안녕<｜Assistant｜></think>",
                                    add_special_tokens=False)
+    expected = tokenizer.apply_chat_template(
+        _tool_history({"day": "Monday"}), tokenize=True, return_dict=False, add_generation_prompt=True,
+        enable_thinking=False, reasoning_effort=None,
+    )
+    assert _encode_chat(tokenizer, _tool_history('{"day":"Monday"}')) == expected
+    assert '<｜DSML｜ parameter name="day" string="true">Monday' in tokenizer.decode(expected, skip_special_tokens=False)

@@ -40,8 +40,8 @@ from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_
 from ..kernels.q8_embedding import unpack_q8_g32 as _unpack_q8_g32
 from . import paths as _paths, server_stop
 from .chat_requests import (
-    REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
-    template_options, validate_tools,
+    REQUEST_ERRORS, completion_budget, normalize_tool_history, read_request, request_effort,
+    request_max_tokens, request_messages, template_options, validate_tools,
 )
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
@@ -69,8 +69,8 @@ ANS7 = [
 
 def _encode_chat(tok, msgs: list[dict], *, enable_thinking: bool = False, reasoning_effort=None) -> list[int]:
     return tok.apply_chat_template(
-        msgs, tokenize=True, return_dict=False, add_generation_prompt=True, enable_thinking=enable_thinking,
-        reasoning_effort=reasoning_effort,
+        normalize_tool_history(msgs), tokenize=True, return_dict=False, add_generation_prompt=True,
+        enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
     )
 
 
