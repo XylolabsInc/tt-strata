@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 static FORCE_INLINE uint32_t float_to_ordered_u32(uint32_t bits) {
     // IEEE-754 float bits -> monotone unsigned order; treat NaN as -inf (0)
@@ -87,8 +88,8 @@ void kernel_main() {
     const uint32_t base = get_write_ptr(CB_SCR);
     uint32_t* const keys = reinterpret_cast<uint32_t*>(base);
     uint32_t* const work = keys + MAX_SEQ;
-    uint32_t* const tile = work + MAX_SEQ;  // 4096 B tile buffer
-    int32_t* const pos_buf = reinterpret_cast<int32_t*>(tile + 1024u);
+    volatile uint32_t* const tile = work + MAX_SEQ;  // 4096 B tile buffer
+    int32_t* const pos_buf = reinterpret_cast<int32_t*>(work + MAX_SEQ + 1024u);
 
     // 1) Read cur_pos scalar
     noc_async_read_page(0u, p_acc, reinterpret_cast<uint32_t>(pos_buf));
@@ -114,6 +115,7 @@ void kernel_main() {
                 tile[c] = ((s0 + c) < n) ? 0u : NEG_MASK_BITS;
                 tile[256u + c] = ((s0 + 16u + c) < n) ? 0u : NEG_MASK_BITS;
             }
+            strata::store_done(tile + 271u);
             noc_async_write_page(t, o_acc, reinterpret_cast<uint32_t>(tile));
             noc_async_write_barrier();
         }
@@ -187,6 +189,7 @@ void kernel_main() {
             const uint32_t idx = (c < 16u) ? c : (256u + (c - 16u));
             tile[idx] = out_bits;
         }
+        strata::store_done(tile + 271u);
         noc_async_write_page(t, o_acc, reinterpret_cast<uint32_t>(tile));
         noc_async_write_barrier();
     }

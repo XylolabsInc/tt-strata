@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 inline int32_t f32_bits_to_ord(uint32_t f) {
@@ -67,7 +68,7 @@ void kernel_main() {
     for (uint32_t k = 2; k < 16u; ++k) {
         op[k] = 0u;
     }
-    asm volatile("fence" ::: "memory");
+    strata::store_done(op + 15u);
     noc_async_write_page(0, out_acc, out_l1);
     noc_async_write_barrier();
 }

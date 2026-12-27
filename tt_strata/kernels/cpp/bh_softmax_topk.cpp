@@ -2,6 +2,7 @@
 // 1-core 0-semaphore Q30-integer softmax top-K router from L1 FP32 logits (ZERO software float!).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //
@@ -335,7 +336,7 @@ void kernel_main() {
             out_ids[j] = 0u;
             out_w[j] = 0u;
         }
-        asm volatile("fence" ::: "memory");
+        strata::store_done(out_w + 30u);
         noc_async_write_page(r, ids_acc, ids_l1);
         noc_async_write_page(r, w_acc, w_l1);
         noc_async_write_barrier();

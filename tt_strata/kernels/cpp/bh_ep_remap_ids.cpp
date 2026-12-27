@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 void kernel_main() {
     constexpr uint32_t T = get_compile_time_arg_val(0);
@@ -26,7 +27,7 @@ void kernel_main() {
     constexpr uint32_t CB_SCR = 0u;
     const uint32_t base = get_write_ptr(CB_SCR);
     uint32_t* const rank_buf = reinterpret_cast<uint32_t*>(base);
-    uint16_t* const row_buf = reinterpret_cast<uint16_t*>(base + 64u);
+    volatile uint16_t* const row_buf = reinterpret_cast<volatile uint16_t*>(base + 64u);
 
     noc_async_read_page(0u, r_acc, reinterpret_cast<uint32_t>(rank_buf));
     noc_async_read_barrier();
@@ -47,6 +48,7 @@ void kernel_main() {
                 row_buf[s] = 0xFFFFu;
             }
         }
+        strata::store_done(row_buf + 30u);
         noc_async_write_page(t, o_acc, reinterpret_cast<uint32_t>(row_buf));
         noc_async_write_barrier();
     }

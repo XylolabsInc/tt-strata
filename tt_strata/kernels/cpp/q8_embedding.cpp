@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #include "api/dataflow/dataflow_api.h"
 #include "q8_embedding.h"
+#include "strata_store_done.h"
 
 void kernel_main() {
     constexpr uint32_t groups = get_compile_time_arg_val(0);
@@ -44,7 +45,7 @@ void kernel_main() {
 
         for (uint32_t t = 0; t < tiles; ++t) {
             const uint32_t tile_l1 = out_l1 + t * 2048;
-            auto* dst = reinterpret_cast<uint16_t*>(tile_l1);
+            auto* dst = reinterpret_cast<volatile uint16_t*>(tile_l1);
             for (uint32_t r = 0; r < 32; ++r) {
                 const uint32_t face_row = (r / 16) * 512 + (r % 16) * 16;
                 if (r < count && r && token[r] == token[r - 1]) {
@@ -69,6 +70,7 @@ void kernel_main() {
                     }
                 }
             }
+            strata::store_done(tile_l1 + 2044u);
             noc_async_write_page(row_tile * groups + group + t, out, tile_l1);
         }
         noc_async_write_barrier();

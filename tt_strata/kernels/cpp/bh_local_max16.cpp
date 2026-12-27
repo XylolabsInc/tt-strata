@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 inline int32_t bf16_bits_to_ord(uint16_t u) {
@@ -106,7 +107,7 @@ void kernel_main() {
     op[0] = static_cast<uint32_t>(best_bf16) << 16;  // exact IEEE-754 FP32 bits of max BF16 logit
     op[1] = best_idx;
     for (uint32_t k = 2; k < 16u; ++k) op[k] = 0u;
-    asm volatile("fence" ::: "memory");
+    strata::store_done(op + 15u);
     noc_async_write(out_l1, out_acc.get_noc_addr(core_id), OUT_PAGE);
     noc_async_write_barrier();
 }
