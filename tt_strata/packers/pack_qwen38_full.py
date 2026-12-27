@@ -8,6 +8,8 @@
 - Immediately quantizes & writes completed experts (512/layer -> experts/layer_XX.bfp4.bin)
   and PLE shards (128 shards -> ple/ple_int4_{codes,scales}.bin + ple_int2_{codes,scales}.bin)
 - Saves dense backbone weights per layer (dense/layer_XX.safetensors + dense/global.safetensors)
+- Packs the multi-token prediction layer like the others: its experts as experts/layer_48.bfp4.bin,
+  its dense weights under their original names in dense/mtp.safetensors
 - Deletes each temporary FP8 shard immediately after packing (resumable via state.json)
 """
 
@@ -41,6 +43,7 @@ REV = "7fb48d708ca6cd8eeed8f4db0433be18af96984f"
 PREFIX = "model.language_model."
 
 H, I, E, L = 2560, 640, 512, 48
+MTP_LAYER = L  # the prediction layer follows the last decoder layer
 KT, IT, PAIRS = H // 32, I // 32, I // 32
 GU_EXP_BYTES = KT * (2 * PAIRS) * 576  # 1,843,200
 DN_EXP_BYTES = IT * KT * 576           #   921,600
@@ -51,9 +54,26 @@ PLE_SHARD_ROWS = 2_500_012
 PLE_NUM_SHARDS = 128
 PLE_TOTAL_ROWS = PLE_SHARD_ROWS * PLE_NUM_SHARDS  # 320,001,536 (div by 32!)
 
-RE_EXP = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$")
+RE_EXP = re.compile(r"^(model\.language_model|mtp)\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$")
 RE_PLE_SHARD = re.compile(r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
 RE_LAYER = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
+
+
+def tensor_unit(key: str) -> tuple[str, int]:
+    """The part of the store a tensor belongs to: ("exp" | "dense", layer), ("ple", shard) or ("global", 0)."""
+    if m := RE_EXP.match(key):
+        return "exp", MTP_LAYER + int(m.group(2)) if m.group(1) == "mtp" else int(m.group(2))
+    if m := RE_PLE_SHARD.match(key):
+        return "ple", int(m.group(1))
+    if key.startswith("mtp."):
+        return "dense", MTP_LAYER
+    if m := RE_LAYER.match(key):
+        return "dense", int(m.group(1))
+    return "global", 0
+
+
+def dense_file(layer: int) -> str:
+    return "dense/mtp.safetensors" if layer == MTP_LAYER else f"dense/layer_{layer:02d}.safetensors"
 
 
 def deq_fp8_block128(w_fp8: torch.Tensor, s_inv: torch.Tensor) -> torch.Tensor:
@@ -149,16 +169,17 @@ def main(argv: list[str] | None = None):
     shard_to_keys = defaultdict(list)
     layer_dense_expected = defaultdict(set)
     global_dense_expected = set()
+    exp_layers: set[int] = set()
     for k, sh in idx_map.items():
-        if not (k.startswith(PREFIX) or k == "lm_head.weight"):
+        if not (k.startswith((PREFIX, "mtp.")) or k == "lm_head.weight"):
             continue
         shard_to_keys[sh].append(k)
-        if RE_EXP.match(k) or RE_PLE_SHARD.match(k):
-            continue
-        m_l = RE_LAYER.match(k)
-        if m_l:
-            layer_dense_expected[int(m_l.group(1))].add(k)
-        else:
+        kind, n = tensor_unit(k)
+        if kind == "dense":
+            layer_dense_expected[n].add(k)
+        elif kind == "exp":
+            exp_layers.add(n)
+        elif kind == "global":
             global_dense_expected.add(k)
 
     all_shards = sorted(shard_to_keys.keys())
@@ -214,7 +235,14 @@ def main(argv: list[str] | None = None):
             exp_mmaps[lay] = np.memmap(ep, dtype=np.uint8, mode="r+", shape=(E, EXP_BYTES))
         return exp_mmaps[lay]
 
-    # Note: if resuming mid-layer, always re-process shards of incomplete layers cleanly
+    # Tensors of unfinished layers were only in memory, so a restart reads their shards again.
+    complete = {"exp": set(state["done_layers_exp"]), "dense": set(state["done_layers_dense"]), "ple": done_ple}
+
+    def stored(key: str) -> bool:
+        kind, n = tensor_unit(key)
+        return key in pending_global if kind == "global" else n in complete[kind]
+
+    done_shards = {sh for sh in done_shards if all(map(stored, shard_to_keys[sh]))}
     # Order: shards with reuse first or strictly sequential 00001..00131 (sequential keeps pending RAM tiny!)
     todo_shards = [sh for sh in all_shards if sh not in done_shards]
     print(f"[START] Processing {len(todo_shards)} shards with {args.workers} CPU workers (2-shard prefetch)...", flush=True)
@@ -271,25 +299,23 @@ def main(argv: list[str] | None = None):
 
             with safe_open(str(sh_path), framework="pt", device="cpu") as f:
                 for k in shard_to_keys[sh]:
-                    m_e = RE_EXP.match(k)
-                    if m_e:
-                        lay, eid, proj, kind = int(m_e.group(1)), int(m_e.group(2)), m_e.group(3), m_e.group(4)
+                    unit, lay = tensor_unit(k)
+                    if unit in ("exp", "dense") and lay in complete[unit]:
+                        continue
+                    if unit == "exp":
+                        eid, proj, kind = int((m_e := RE_EXP.match(k)).group(3)), m_e.group(4), m_e.group(5)
                         slot = pending_exp[(lay, eid)]
                         slot[f"{proj}.{kind}"] = f.get_tensor(k)
                         if len(slot) == 6:
                             ready_experts.append((lay, eid, pending_exp.pop((lay, eid))))
                         continue
-                    m_p = RE_PLE_SHARD.match(k)
-                    if m_p:
-                        sn = int(m_p.group(1))
-                        if sn not in done_ple:
-                            ple_jobs.append((sn, f.get_tensor(k)))
+                    if unit == "ple":
+                        if lay not in done_ple:
+                            ple_jobs.append((lay, f.get_tensor(k)))
                         continue
                     # Dense tensor (layer or global)
                     t = f.get_tensor(k)
-                    m_l = RE_LAYER.match(k)
-                    if m_l:
-                        lay = int(m_l.group(1))
+                    if unit == "dense":
                         pending_dense_layer[lay][k] = t
                     else:
                         pending_global[k] = t
@@ -335,7 +361,7 @@ def main(argv: list[str] | None = None):
             # Flush any completed dense layers immediately to disk!
             for lay in list(pending_dense_layer.keys()):
                 if len(pending_dense_layer[lay]) == len(layer_dense_expected[lay]):
-                    save_file(pending_dense_layer.pop(lay), str(store / f"dense/layer_{lay:02d}.safetensors"))
+                    save_file(pending_dense_layer.pop(lay), str(store / dense_file(lay)))
                     if lay not in state["done_layers_dense"]:
                         state["done_layers_dense"].append(lay)
 
@@ -368,11 +394,20 @@ def main(argv: list[str] | None = None):
         if pending_global:
             save_file(pending_global, str(store / "dense/global.safetensors"))
         for lay, d in pending_dense_layer.items():
-            save_file(d, str(store / f"dense/layer_{lay:02d}.safetensors"))
+            save_file(d, str(store / dense_file(lay)))
 
     if dl_err:
         raise RuntimeError(f"Download errors: {dl_err}")
-    print(f"\nPACK_QWEN38_FULL_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state["done_layers_exp"])}/48, ple={len(done_ple)}/128", flush=True)
+    if args.max_shards == 0:
+        missing = {
+            "experts": sorted(exp_layers - set(state["done_layers_exp"])),
+            "dense": sorted(set(layer_dense_expected) - set(state["done_layers_dense"])),
+            "n-gram shards": sorted(set(range(PLE_NUM_SHARDS)) - done_ple),
+            "global": sorted(global_dense_expected - set(pending_global)),
+        }
+        if any(missing.values()):
+            raise RuntimeError(f"incomplete store: {({k: v for k, v in missing.items() if v})}")
+    print(f"\nPACK_QWEN38_FULL_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state["done_layers_exp"])}/{len(exp_layers)}, ple={len(done_ple)}/{PLE_NUM_SHARDS}", flush=True)
 
 
 if __name__ == "__main__":
