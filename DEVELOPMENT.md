@@ -13,6 +13,12 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/pytest -q
 To run on Tenstorrent Blackhole hardware or `ttsim`, install the `tensix` extra (`ttnn==0.83.0` on Linux x86_64
 with Python 3.12) and SFPI 7.96.0 in `ttnn`'s `runtime/` directory.
 
+## Five-trit host converter
+
+A standard Linux x86-64 wheel build with a C compiler packages `libstrata_trit.so` alongside the five-trit module. Install that wheel and set `STRATA_TRIT_SFPU=1` to use the converter. An optional `STRATA_TRIT_HOST_LIB` points to a separately built copy.
+
+A build without a compiler produces a portable wheel. When the helper is unavailable, the loader emits one warning and converts the active layer in memory with NumPy. Startup uses the installed files and the existing store and requires no compiler or writable conversion directory.
+
 ## Layout conventions
 
 - Keep device kernel paths relative to `Path(__file__).parent / "cpp"` (never `Path(__file__).resolve().parent`),

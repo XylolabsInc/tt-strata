@@ -147,7 +147,7 @@ def inverse(kt, cols, blob):
 @cache
 def _native(path):
     try:
-        if path is None:
+        if not path:
             return None
         library = ctypes.CDLL(path)
         convert = library.transpose_strata_5trit_checked
@@ -165,7 +165,8 @@ def _warn_numpy():
 
 
 def _converter():
-    native = _native(os.environ.get("STRATA_TRIT_HOST_LIB"))
+    packaged = Path(__file__).with_name("libstrata_trit.so")
+    native = _native(os.environ.get("STRATA_TRIT_HOST_LIB", str(packaged)))
     if native is None:
         _warn_numpy()
     return native

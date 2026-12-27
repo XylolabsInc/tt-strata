@@ -54,6 +54,9 @@ tt-strata-wave2-run = "tt_strata.wave2.runner_common:main"
 [tool.hatch.build.targets.wheel]
 packages = ["tt_strata"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "tt_strata/kernels/v2/_build_host.py"
+
 [tool.hatch.build.targets.wheel.force-include]
 "chat_template.jinja" = "tt_strata/runners/templates/intellect4/chat_template.jinja"
 
