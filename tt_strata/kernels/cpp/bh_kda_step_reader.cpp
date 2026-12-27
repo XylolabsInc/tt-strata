@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 
@@ -176,6 +177,7 @@ void kernel_main() {
     cb_push_back(cb_b, 1);
 
     // Slim writeback of updated conv_state (ONLY rows 0..3 = 256 B/tile instead of 2048 B = 8x less DRAM write!)
+    strata::store_done(l_cs + 8u * 256u + 128u + 23u * sizeof(uint32_t));
     auto write_rows03_slim = [&](uint32_t tid, uint32_t src256) {
         uint64_t na = cstate_acc.get_noc_addr(tid);
         noc_async_write(src256, na, 128u);

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 
@@ -154,6 +155,9 @@ void kernel_main() {
         }
     }
 
+    if constexpr (NV > 0u) {
+        strata::store_done(NV <= 16u ? bp0 + (NV - 1u) : bp1 + (NV - 17u));
+    }
     noc_async_write_page(0, gdec_acc, gdec_l1);
     noc_async_write_page(0, beta_acc, beta_l1);
     noc_async_write_barrier();

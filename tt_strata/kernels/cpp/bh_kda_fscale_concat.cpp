@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 
@@ -108,6 +109,7 @@ void kernel_main() {
                 d0[c] = f32_to_bf16_rne((bf16_to_f32(s0[c]) + dtp[c]) * eap[c]);
                 d1[c] = f32_to_bf16_rne((bf16_to_f32(s1[c]) + dtp[16u + c]) * eap[16u + c]);
             }
+            strata::store_done(d1 + 14u);
             noc_async_write_page(t, out_acc, buf_l1);
             noc_async_write_barrier();
         }

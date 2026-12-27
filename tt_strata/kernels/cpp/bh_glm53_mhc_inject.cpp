@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 
@@ -113,7 +114,8 @@ void kernel_main() {
             }
         }
     }
-    asm volatile("fence" ::: "memory");
+    // The inner stream loop ends at row 3 in the right face.
+    strata::store_done(o_l1 + (T_PER_CORE - 1u) * BF_TILE + 512u + 3u * 32u + 28u);
     for (uint32_t lt = 0; lt < T_PER_CORE; ++lt) {
         noc_async_write_page(cid * T_PER_CORE + lt, o_acc, o_l1 + lt * BF_TILE);
     }

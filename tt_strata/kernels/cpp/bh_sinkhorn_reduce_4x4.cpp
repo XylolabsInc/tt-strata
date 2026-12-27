@@ -4,6 +4,7 @@
 // Replaces mhc_rms_flat + projection + soft-float Sinkhorn with fixed-point reduce+Sinkhorn.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 
@@ -246,6 +247,7 @@ void kernel_main() {
         }
     }
 
+    strata::store_done(o_comb + 50u);
     noc_async_write(pre_l1, pre_acc.get_noc_addr(0), BF16_TILE);
     noc_async_write(post_l1, post_acc.get_noc_addr(0), BF16_TILE);
     noc_async_write(comb_l1, comb_acc.get_noc_addr(0), BF16_TILE);

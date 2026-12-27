@@ -3,6 +3,7 @@
 // 0-semaphore 1-core NCRISC Writer: reads SFPU sigmoid/exp tiles + runs ZERO-DIV LUT32 NR Q3.29 Sinkhorn!
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 inline uint32_t f32_to_u32(float x) { union { float f; uint32_t u; } v; v.f = x; return v.u; }
@@ -147,6 +148,7 @@ void kernel_main() {
         }
     }
 
+    strata::store_done(o_comb + 50u);
     noc_async_write(pre_l1, pre_acc.get_noc_addr(0), BF16_TILE);
     noc_async_write(post_l1, post_acc.get_noc_addr(0), BF16_TILE);
     noc_async_write(comb_l1, comb_acc.get_noc_addr(0), BF16_TILE);
