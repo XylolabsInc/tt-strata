@@ -41,6 +41,14 @@
 // @trit-support
 // @end-trit
 
+// @trit {"kernel":"dn_mckp_batch","name":"compute_sfpu_state","left":"    if (n_buckets == 0u || ncols == 0u) return;\n\n","right":"    for (uint32_t b = 0; b < n_buckets; ++b) {\n        cb_wait_front(cb_meta, 1);\n","size":0}
+    static_assert(strata_trit::code_cb == cb_code && strata_trit::code_step == 3);
+    static_assert(cb_wu_s15 == 13);
+    // The raw SFPU instructions use modifier 7 for zero address increments.
+    MATH((ckernel::addr_mod_t{}.set(ckernel::ADDR_MOD_7)));
+
+// @end-trit
+
 // @trit {"kernel":"dn_mckp_batch","name":"compute_codecs","left":"                }\n            }\n","right":"        } else if (codec == CODEC_S15_5TRIT) {\n            for (uint32_t c = 0; c < ncols; ++c) {\n","size":0}
         } else if (codec == strata_trit::CODEC_S15_5TRIT_T) {
             for (uint32_t c = 0; c < ncols; ++c) {
