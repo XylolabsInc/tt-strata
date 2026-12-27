@@ -20,6 +20,7 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_BDN_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace smdn_b {
 inline void read_dram_chunked(uint32_t bank, uint32_t src_off, uint32_t dst_l1, uint32_t bytes, uint32_t vc) {
@@ -85,7 +86,11 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta));
     mp[0] = n_buckets;
     mp[1] = ncols;
+#if STRATA_CB_BDN_META
+    strata::store_done(mp + 1u);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_meta, 1);
 
     if (n_buckets == 0u || ncols == 0u) return;

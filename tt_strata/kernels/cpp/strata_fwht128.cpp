@@ -120,6 +120,9 @@ void kernel_main() {
             sfwht::copy32(dst_t + ro + 512u, src_row + c * 576u + 512u);
         }
     }
+#if STRATA_CB_FWHT_INPUT
+    if (n_blk > 0u) strata::store_done(in_ptr + 3u * BF_TILE + sfwht::row_off(n_blk - 1u) + 540u);
+#endif
     cb_push_back(cb_in, 4);
 
     if constexpr (HAS_SXD) {
@@ -136,6 +139,9 @@ void kernel_main() {
                 sfwht::copy32(dst_s + ro + 512u, sbase + c * 64u + 32u);
             }
         }
+#if STRATA_CB_FWHT_SXD
+        if (n_blk > 0u) strata::store_done(sxd_ptr + 3u * BF_TILE + sfwht::row_off(n_blk - 1u) + 540u);
+#endif
         cb_push_back(cb_sxd, 4);
     }
 }

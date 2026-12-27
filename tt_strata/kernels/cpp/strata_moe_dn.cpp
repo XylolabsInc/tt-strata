@@ -46,6 +46,7 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_DN_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace smdn {
 
@@ -95,6 +96,10 @@ inline void init_bfp2_exponents(uint32_t cb, uint32_t pages) {
             e[q] = word;
         }
     }
+    // The ordinary S15 path writes only mantissas by NoC before pushing.
+#if STRATA_CB_DN_S15_EXP
+    if (pages > 0u) strata::store_done(base + (pages - 1u) * BFP2_TB + 60u);
+#endif
 }
 
 inline void init_s15_5trit_lut(uint16_t* lut) {
@@ -162,6 +167,11 @@ inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t col
             copy_words(d + 1536u, s + 1024u + rem_b, rem_w);
         }
     }
+#if STRATA_CB_DN_COMPACT_SCALES
+    if (cols > 0u && r_act > 0u) {
+        strata::store_done(dst_cb + (cols - 1u) * BF_TILE + row_off(r_act - 1u) + 540u);
+    }
+#endif
 }
 
 }  // namespace smdn
@@ -232,6 +242,9 @@ void kernel_main() {
         smdn::fill_words(o, 0, BF_TILE);
         smdn::fill_words(o, 0x3F803F80u, 32);
         smdn::fill_words(o + 512u, 0x3F803F80u, 32);
+#if STRATA_CB_DN_ONES
+        strata::store_done(o + 540u);
+#endif
     }
     cb_push_back(cb_one, 1);
     noc_async_read_barrier();
@@ -287,6 +300,9 @@ void kernel_main() {
         for (uint32_t s = 0; s < K; ++s) {
             md[4u + s] = s_codec[s];
         }
+#if STRATA_CB_DN_META
+        strata::store_done(md + (K > 0u ? K + 3u : 0u));
+#endif
     }
     cb_push_back(cb_meta, 1);
 
@@ -410,6 +426,9 @@ void kernel_main() {
                         for (uint32_t t = 0; t < ntiles; ++t) {
                             smdn::unpack_s15_5trit_tile_to_bfp2_mant(stg + t * S15_5TRIT_DB, dst + t * BFP2_TB + 64u, lut243);
                         }
+#if STRATA_CB_DN_5TRIT_READER
+                        if (ntiles > 0u) strata::store_done(dst + ntiles * BFP2_TB - 4u);
+#endif
                     } else {
                         noc_async_read_set_trid(3);
                         for (uint32_t t = 0; t < ntiles; ++t) {
@@ -622,6 +641,9 @@ void kernel_main() {
                     for (uint32_t t = 0; t < ntiles; ++t) {
                         smdn::unpack_s15_5trit_tile_to_bfp2_mant(stg + t * S15_5TRIT_DB, dst + t * BFP2_TB + 64u, lut243);
                     }
+#if STRATA_CB_DN_5TRIT_WRITER
+                    if (ntiles > 0u) strata::store_done(dst + ntiles * BFP2_TB - 4u);
+#endif
                 } else {
                     noc_async_read_set_trid(3);
                     for (uint32_t t = 0; t < ntiles; ++t) {

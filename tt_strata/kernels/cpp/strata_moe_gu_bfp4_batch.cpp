@@ -20,6 +20,7 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_BGU_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace smoe_b {
 
@@ -125,7 +126,11 @@ void kernel_main() {
     cb_reserve_back(cb_meta, 1);
     const uint32_t hm = get_write_ptr(cb_meta);
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hm)[0] = my_nb;
+#if STRATA_CB_BGU_BUCKETS
+    strata::store_done(hm);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_meta, 1);
 
     if (my_nb == 0u) return;
@@ -161,8 +166,13 @@ void kernel_main() {
 
         // Notify compute of bp for this bucket
         cb_reserve_back(cb_meta, 1);
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = bp;
+        const uint32_t meta = get_write_ptr(cb_meta);
+        reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_BGU_BUCKET_META, uint32_t>*>(meta)[0] = bp;
+#if STRATA_CB_BGU_BUCKET_META
+        strata::store_done(meta);
+#else
         asm volatile("fence" ::: "memory");
+#endif
         cb_push_back(cb_meta, 1);
 
         // Pack m gathered rows into KT full [32, 32] BF16 tiles in cb_x!
@@ -175,7 +185,13 @@ void kernel_main() {
                 smoe_b::copy32(dst + 512u, src + kt * 64u + 32u);
             }
         }
+#if STRATA_CB_BGU_INPUT
+        if (m > 0u && KT > 0u) {
+            strata::store_done(x_ptr + (KT - 1u) * BF_TILE + smoe_b::row_off(m - 1u) + 540u);
+        }
+#else
         asm volatile("fence" ::: "memory");
+#endif
         cb_push_back(cb_x, KT);
 
         // Stream all bp pairs of expert e's BFP4_R gate_up weights (supports GU_PS == 1 or GU_PS > 1!)

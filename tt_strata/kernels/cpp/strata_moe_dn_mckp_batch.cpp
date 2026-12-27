@@ -31,6 +31,7 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_BMDN_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace smdn_m {
 inline void copy_words(uint32_t dst, uint32_t src, uint32_t nwords) {
@@ -78,6 +79,15 @@ inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t col
             copy_words(d + 1536u, s + 1024u + rem_b, rem_w);
         }
     }
+#if STRATA_CB_BMDN_COMPACT_SCALES
+    if (cols > 0u && r_act > 0u) {
+        const uint32_t row = r_act - 1u;
+        const uint32_t right = row < 16u ? 512u : 1536u;
+        strata::store_done(dst_cb + (cols - 1u) * BF_TILE + right + (row & 15u) * 32u + 28u);
+    }
+#else
+    asm volatile("fence" ::: "memory");
+#endif
 }
 inline void init_s15_bfp8_lut(volatile tt_l1_ptr uint8_t* lut) {
     static constexpr uint8_t kM[3] = {0xC0u, 0x00u, 0x40u};
@@ -184,7 +194,11 @@ void kernel_main() {
     mp0[0] = n_buckets;
     mp0[1] = ncols;
     mp0[2] = coff;
+#if STRATA_CB_BMDN_BUCKETS
+    strata::store_done(mp0 + 2u);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_meta, 1);
 
     if (n_buckets == 0u || ncols == 0u) return;
@@ -212,8 +226,13 @@ void kernel_main() {
         const uint32_t hbase = dn_addr + dm[3];
 
         cb_reserve_back(cb_meta, 1);
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = codec;
+        const uint32_t meta = get_write_ptr(cb_meta);
+        reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_BMDN_BUCKET_META, uint32_t>*>(meta)[0] = codec;
+#if STRATA_CB_BMDN_BUCKET_META
+        strata::store_done(meta);
+#else
         asm volatile("fence" ::: "memory");
+#endif
         cb_push_back(cb_meta, 1);
 
         // Scales: NP passes of <=32 groups, unpacking Fix-A compact tail pass when R_ACT_LAST < 32
@@ -229,7 +248,6 @@ void kernel_main() {
                 noc_async_read_barrier();
                 invalidate_l1_cache();
                 smdn_m::unpack_compact_scales(scale_stg_l1, dst_pass, ncols, R_ACT_LAST);
-                asm volatile("fence" ::: "memory");
             } else {
                 smdn_m::read_dram_chunked(bank, sbase + pass_off + coff * BF_TILE, dst_pass, ncols * BF_TILE, vc);
             }
@@ -279,7 +297,11 @@ void kernel_main() {
                                 lut_ptr);
                         }
                     }
+#if STRATA_CB_BMDN_5TRIT_FULL
+                    strata::store_done(dst_wu + 16u * BFP8_TB - 4u);
+#else
                     asm volatile("fence" ::: "memory");
+#endif
                     cb_push_back(cb_wu_s15, 16);
                 }
                 if constexpr (REM16 == 8u) {
@@ -295,7 +317,11 @@ void kernel_main() {
                             dst_wu + j * BFP8_TB,
                             lut_ptr);
                     }
+#if STRATA_CB_BMDN_5TRIT_TAIL
+                    strata::store_done(dst_wu + 8u * BFP8_TB - 4u);
+#else
                     asm volatile("fence" ::: "memory");
+#endif
                     cb_push_back(cb_wu_s15, 16);
                 }
             }

@@ -33,6 +33,7 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_BMGU_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace smoe_m {
 
@@ -95,6 +96,13 @@ inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t col
             copy_words(d + 1536u, s + 1024u + rem_b, rem_w);
         }
     }
+#if STRATA_CB_BMGU_COMPACT_SCALES
+    if (cols > 0u && r_act > 0u) {
+        strata::store_done(dst_cb + (cols - 1u) * BF_TILE + row_off(r_act - 1u) + 540u);
+    }
+#else
+    asm volatile("fence" ::: "memory");
+#endif
 }
 
 template <uint32_t BANKS>
@@ -215,8 +223,13 @@ void kernel_main() {
     if (j_exp < n_buckets) my_nb = 1u + (n_buckets - 1u - j_exp) / EXP_CPB;
 
     cb_reserve_back(cb_meta, 1);
-    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = my_nb;
+    const uint32_t hm = get_write_ptr(cb_meta);
+    reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_BMGU_BUCKETS, uint32_t>*>(hm)[0] = my_nb;
+#if STRATA_CB_BMGU_BUCKETS
+    strata::store_done(hm);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_meta, 1);
 
     if (my_nb == 0u) return;
@@ -256,7 +269,11 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta));
         mp[0] = codec;
         mp[1] = ps_pc;
+#if STRATA_CB_BMGU_BUCKET_META
+        strata::store_done(mp + 1u);
+#else
         asm volatile("fence" ::: "memory");
+#endif
         cb_push_back(cb_meta, 1);
 
         // Gather m rows in <=2 halves of 16 rows into xbuf_l1 and scatter into cb_x!
@@ -278,7 +295,13 @@ void kernel_main() {
                 }
             }
         }
+#if STRATA_CB_BMGU_INPUT
+        if (m > 0u && KT > 0u) {
+            strata::store_done(x_ptr + (KT - 1u) * BF_TILE + smoe_m::row_off(m - 1u) + 540u);
+        }
+#else
         asm volatile("fence" ::: "memory");
+#endif
         cb_push_back(cb_x, KT);
 
         // Process ps_pc pairs in chunks of <=3 pairs (<=6 cols)
@@ -300,7 +323,6 @@ void kernel_main() {
                     noc_async_read_barrier();
                     invalidate_l1_cache();
                     smoe_m::unpack_compact_scales(scale_stg_l1, dst_pass, cols, R_ACT_LAST);
-                    asm volatile("fence" ::: "memory");
                 } else {
                     const uint32_t src = sbase + pass_off + col_off * BF_TILE;
                     smoe_m::read_dram_chunked(bank, src, dst_pass, cols * BF_TILE, vc);
@@ -345,7 +367,11 @@ void kernel_main() {
                                     lut_ptr);
                             }
                         }
+#if STRATA_CB_BMGU_5TRIT
+                        strata::store_done(dst_wu + 16u * BFP8_TB - 4u);
+#else
                         asm volatile("fence" ::: "memory");
+#endif
                         cb_push_back(cb_wu_s15, 16);
                     }
                 }

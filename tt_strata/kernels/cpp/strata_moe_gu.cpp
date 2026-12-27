@@ -45,6 +45,7 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_GU_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace smoe {
 
@@ -103,6 +104,10 @@ inline void init_bfp2_exponents(uint32_t cb, uint32_t pages) {
             e[q] = word;
         }
     }
+    // The ordinary S15 path writes only mantissas by NoC before pushing.
+#if STRATA_CB_GU_S15_EXP
+    if (pages > 0u) strata::store_done(base + (pages - 1u) * BFP2_TB + 60u);
+#endif
 }
 
 inline void init_s15_5trit_lut(uint16_t* lut) {
@@ -171,6 +176,11 @@ inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t col
             copy_words(d + 1536u, s + 1024u + rem_b, rem_w);
         }
     }
+#if STRATA_CB_GU_COMPACT_SCALES
+    if (cols > 0u && r_act > 0u) {
+        strata::store_done(dst_cb + (cols - 1u) * BF_TILE + row_off(r_act - 1u) + 540u);
+    }
+#endif
 }
 
 inline uint32_t bf16_to_f32_bits(uint16_t b) {
@@ -284,6 +294,9 @@ void kernel_main() {
         smoe::fill_words(o, 0, BF_TILE);
         smoe::fill_words(o, 0x3F803F80u, 32);
         smoe::fill_words(o + 512u, 0x3F803F80u, 32);
+#if STRATA_CB_GU_ONES
+        strata::store_done(o + 540u);
+#endif
     }
     cb_push_back(cb_one, 1);
     noc_async_read_barrier();
@@ -355,6 +368,9 @@ void kernel_main() {
             md[4u + u * 4u + 2u] = u_wbits[u];
             md[4u + u * 4u + 3u] = u_slot[u];
         }
+#if STRATA_CB_GU_META
+        strata::store_done(md + (n_units > 0u ? 4u * n_units + 3u : 1u));
+#endif
     }
     cb_push_back(cb_meta, 1);
 
@@ -397,6 +413,12 @@ void kernel_main() {
                 smoe::copy32(dxs + ro, sx);
                 smoe::copy32(dxs + ro + 512u, sx + 512u);
             }
+#if STRATA_CB_GU_SHIFTED_INPUT
+            if constexpr (KT > 0u) {
+                constexpr uint32_t row = ((KT - 1u) % KT_PER_PASS) / GT;
+                strata::store_done(xs_ptr + (KT - 1u) * BF_TILE + smoe::row_off(row) + 540u);
+            }
+#endif
             cb_push_back(cb_xs, KT);
         }
     } else if (need_xs) {
@@ -493,6 +515,9 @@ void kernel_main() {
                     for (uint32_t t = 0; t < ntiles; ++t) {
                         smoe::unpack_s15_5trit_tile_to_bfp2_mant(stg + t * S15_5TRIT_DB, dst + t * BFP2_TB + 64u, lut243);
                     }
+#if STRATA_CB_GU_5TRIT_READER
+                    if (ntiles > 0u) strata::store_done(dst + ntiles * BFP2_TB - 4u);
+#endif
                 } else {
                     noc_async_read_set_trid(3);
                     for (uint32_t t = 0; t < ntiles; ++t) {
@@ -725,6 +750,9 @@ void kernel_main() {
                     for (uint32_t t = 0; t < ntiles; ++t) {
                         smoe::unpack_s15_5trit_tile_to_bfp2_mant(stg + t * S15_5TRIT_DB, dst + t * BFP2_TB + 64u, lut243);
                     }
+#if STRATA_CB_GU_5TRIT_WRITER
+                    if (ntiles > 0u) strata::store_done(dst + ntiles * BFP2_TB - 4u);
+#endif
                 } else {
                     noc_async_read_set_trid(3);
                     for (uint32_t t = 0; t < ntiles; ++t) {
