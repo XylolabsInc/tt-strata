@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace {
 
@@ -145,7 +146,7 @@ void kernel_main() {
                     d1[j] = f32_to_bf16_rne(src[16u + j]);
                 }
             }
-            asm volatile("fence" ::: "memory");
+            strata::store_done(ob + BF_TILE - 4u);
             noc_async_write_page(rt * HT + ct, yo_acc, ob);
         }
         noc_async_write_barrier();

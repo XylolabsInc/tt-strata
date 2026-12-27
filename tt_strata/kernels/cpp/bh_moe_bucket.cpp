@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 void kernel_main() {
     constexpr uint32_t E = get_compile_time_arg_val(0);
@@ -148,7 +149,7 @@ void kernel_main() {
     hp[0] = n_b;
     hp[1] = T;
     hp[2] = required;
-    asm volatile("fence" ::: "memory");
+    strata::store_done(hp + 2u);
 
     // 6) Write header + active buckets to DRAM.
     noc_async_write(hdr_l1, hdr_acc.get_noc_addr(0), 128u);

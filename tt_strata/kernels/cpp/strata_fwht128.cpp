@@ -7,6 +7,7 @@ constexpr uint32_t BF_TILE = 2048;
 
 #if !defined(STRATA_FWHT_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace sfwht {
 
@@ -228,6 +229,7 @@ void kernel_main() {
                 const uint32_t dst_t = wscr + (dr * 4u + c) * BF_TILE;
                 sfwht::copy32(dst_t, src_t + ro);
                 sfwht::copy32(dst_t + 512u, src_t + ro + 512u);
+                strata::store_done(dst_t + 540u);
                 noc_async_write_page(gr * 4u + c, y_acc, dst_t);
             }
         }
