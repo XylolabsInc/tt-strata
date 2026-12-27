@@ -109,6 +109,42 @@ def test_deepseek_keeps_unknown_invocations_next_to_a_valid_call():
     _assert_calls(reply)
 
 
+@pytest.mark.parametrize("ling", [False, True])
+def test_native_thinking_keeps_a_mentioned_open_marker(ling):
+    tok = SmallTokenizer()
+    thought = "Wait <think> again"
+    ids = [*tok.encode(thought + "</think>Answer"), STOP]
+    reply, finish = NativeChatReply(tok, ling=ling).parse(ids, {STOP}, FUNCTIONS, thinking_open=True)
+    assert finish == "stop" and reply["reasoning_content"] == thought and reply["content"] == "Answer"
+
+
+@pytest.mark.parametrize("ling", [False, True])
+def test_native_plain_answer_keeps_mentioned_thinking_markers(ling):
+    tok = SmallTokenizer()
+    text = "Use <think> and </think> in the example."
+    reply, finish = NativeChatReply(tok, ling=ling).parse(
+        [*tok.encode(text), STOP], {STOP}, FUNCTIONS, thinking_open=False,
+    )
+    assert finish == "stop" and reply["content"] == text and reply["reasoning_content"] is None
+
+
+@pytest.mark.parametrize("thought", ["Don't use <tool_call> yet.", "Draft: " + LING])
+def test_ling_uses_the_explicit_thinking_end_before_any_tools(thought):
+    tok = SmallTokenizer()
+    reply, finish = NativeChatReply(tok, ling=True).parse(
+        [*tok.encode(thought + "</think>Answer"), STOP], {STOP}, FUNCTIONS, thinking_open=True,
+    )
+    assert finish == "stop" and reply["reasoning_content"] == thought and reply["content"] == "Answer"
+    assert "tool_calls" not in reply
+
+
+def test_ling_unfinished_thinking_keeps_literal_tool_markers():
+    tok = SmallTokenizer()
+    thought = "Don't use <tool_call> yet."
+    reply, finish = NativeChatReply(tok, ling=True).parse(tok.encode(thought), {STOP}, FUNCTIONS, thinking_open=True)
+    assert finish == "length" and reply["reasoning_content"] == thought and reply["content"] == ""
+
+
 def test_ling_generation_itself_reserves_a_context_position():
     from unittest.mock import Mock
 

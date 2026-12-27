@@ -106,24 +106,33 @@ class NativeChatReply:
     def _decode(self, ids: list[int]) -> str:
         return self.tokenizer.decode(ids, skip_special_tokens=True) if ids else ""
 
+    def _thinking_boundary(self, ids: list[int], functions: dict) -> int:
+        if self.think_end in ids:
+            return ids.index(self.think_end)
+        if self.ling and functions:
+            # Ling can start a tool turn without an explicit thinking closer.
+            for index, token in enumerate(ids):
+                if token == self.ling_call:
+                    call = _LING_CALL.match(self._decode(ids[index:]))
+                    if call and call[1] in functions:
+                        return index
+        return len(ids)
+
     def parse(self, ids: list[int], stops: set[int], functions: dict, *, thinking_open: bool) -> tuple[dict, str]:
         end = next((i for i, token in enumerate(ids) if token in stops), len(ids))
         reply = ids[:end]
         before = ""
-        if self.think_start in reply:
+        if not thinking_open and self.think_start in reply:
             begin = reply.index(self.think_start)
-            before, reply = self._decode(reply[:begin]), reply[begin + 1:]
-            thinking_open = True
+            prefix = self._decode(reply[:begin])
+            if not prefix.strip():
+                before, reply = prefix, reply[begin + 1:]
+                thinking_open = True
         reasoning = ""
         if thinking_open:
-            boundary = {self.think_end}
-            if self.ling and functions:
-                boundary.add(self.ling_call)
-            close = next((i for i, token in enumerate(reply) if token in boundary), len(reply))
+            close = self._thinking_boundary(reply, functions)
             reasoning = self._decode(reply[:close])
             reply = reply[close + 1:] if reply[close:close + 1] == [self.think_end] else reply[close:]
-        else:
-            reply = [token for token in reply if token != self.think_end]
 
         text = before + self._decode(reply)
         calls = []

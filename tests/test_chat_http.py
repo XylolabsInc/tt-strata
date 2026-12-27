@@ -360,12 +360,13 @@ def test_native_http_round_trips_the_returned_call_id_and_arguments(chat_http, m
     send, host, server = chat_http
     tok = server.tokenizer
     begin, end, _ = tok.convert_tokens_to_ids.return_value
+    tok.apply_chat_template.side_effect = lambda messages, *, enable_thinking, **options: [begin if enable_thinking else end]
     tok.decode.side_effect = lambda ids, **_: {51: "Check.", 52: markup, 53: "Rain."}[ids[0]]
 
     def generate(ids, **_):
         return emitted, {"prompt_tokens": len(ids), "gen_tokens": len(emitted)}
 
-    emitted = [begin, 51, end, 52, 1]
+    emitted = [51, end, 52, 1]
     host.generate.side_effect = generate
     tools = [{"type": "function", "function": {"name": "weather", "parameters": {
         "type": "object", "properties": {"city": {"type": "string"}},
