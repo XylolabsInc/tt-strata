@@ -3,7 +3,10 @@
 // Zero-semaphore H_loc-core L1 KDA Gated RMSNorm READER (BRISC) v8 — SLIM-NOC (row 0 only!).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_KDA_GNORM_ONES)
 #include "strata_store_done.h"
+#endif
 
 namespace {
 inline void zero_l1_bytes(uint32_t dst, uint32_t nbytes) {

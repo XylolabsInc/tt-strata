@@ -46,7 +46,11 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_DN_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_DN_S15_EXP || STRATA_CB_DN_COMPACT_SCALES || STRATA_CB_DN_ONES || \
+    STRATA_CB_DN_META || STRATA_CB_DN_5TRIT_READER || STRATA_CB_DN_5TRIT_WRITER)
 #include "strata_store_done.h"
+#endif
 
 namespace smdn {
 

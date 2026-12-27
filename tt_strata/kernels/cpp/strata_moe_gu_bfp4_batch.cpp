@@ -20,7 +20,10 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_BGU_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_BGU_BUCKETS || STRATA_CB_BGU_BUCKET_META || STRATA_CB_BGU_INPUT)
 #include "strata_store_done.h"
+#endif
 
 namespace smoe_b {
 
@@ -166,10 +169,9 @@ void kernel_main() {
 
         // Notify compute of bp for this bucket
         cb_reserve_back(cb_meta, 1);
-        const uint32_t meta = get_write_ptr(cb_meta);
-        reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_BGU_BUCKET_META, uint32_t>*>(meta)[0] = bp;
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = bp;
 #if STRATA_CB_BGU_BUCKET_META
-        strata::store_done(meta);
+        strata::store_done(get_write_ptr(cb_meta));
 #else
         asm volatile("fence" ::: "memory");
 #endif

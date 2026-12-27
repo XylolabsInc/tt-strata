@@ -45,7 +45,12 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_GU_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_GU_S15_EXP || STRATA_CB_GU_COMPACT_SCALES || STRATA_CB_GU_ONES || \
+    STRATA_CB_GU_META || STRATA_CB_GU_SHIFTED_INPUT || STRATA_CB_GU_5TRIT_READER || \
+    STRATA_CB_GU_5TRIT_WRITER)
 #include "strata_store_done.h"
+#endif
 
 namespace smoe {
 

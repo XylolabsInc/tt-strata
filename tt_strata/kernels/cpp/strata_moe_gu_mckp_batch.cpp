@@ -33,7 +33,11 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_BMGU_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_BMGU_COMPACT_SCALES || STRATA_CB_BMGU_BUCKETS || STRATA_CB_BMGU_BUCKET_META || \
+    STRATA_CB_BMGU_INPUT || STRATA_CB_BMGU_5TRIT)
 #include "strata_store_done.h"
+#endif
 
 namespace smoe_m {
 
@@ -100,8 +104,6 @@ inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t col
     if (cols > 0u && r_act > 0u) {
         strata::store_done(dst_cb + (cols - 1u) * BF_TILE + row_off(r_act - 1u) + 540u);
     }
-#else
-    asm volatile("fence" ::: "memory");
 #endif
 }
 
@@ -223,10 +225,9 @@ void kernel_main() {
     if (j_exp < n_buckets) my_nb = 1u + (n_buckets - 1u - j_exp) / EXP_CPB;
 
     cb_reserve_back(cb_meta, 1);
-    const uint32_t hm = get_write_ptr(cb_meta);
-    reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_BMGU_BUCKETS, uint32_t>*>(hm)[0] = my_nb;
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = my_nb;
 #if STRATA_CB_BMGU_BUCKETS
-    strata::store_done(hm);
+    strata::store_done(get_write_ptr(cb_meta));
 #else
     asm volatile("fence" ::: "memory");
 #endif
@@ -323,6 +324,9 @@ void kernel_main() {
                     noc_async_read_barrier();
                     invalidate_l1_cache();
                     smoe_m::unpack_compact_scales(scale_stg_l1, dst_pass, cols, R_ACT_LAST);
+#if !STRATA_CB_BMGU_COMPACT_SCALES
+                    asm volatile("fence" ::: "memory");
+#endif
                 } else {
                     const uint32_t src = sbase + pass_off + col_off * BF_TILE;
                     smoe_m::read_dram_chunked(bank, src, dst_pass, cols * BF_TILE, vc);

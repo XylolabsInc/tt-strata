@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-#pragma once
+#ifndef STRATA_CB_ORDER_H
+#define STRATA_CB_ORDER_H
 
 // Each policy can be overridden separately when compiling the kernel.
+#define STRATA_CB_VOLATILE_0
+#define STRATA_CB_VOLATILE_1 volatile
+#define STRATA_CB_VOLATILE_IMPL(enabled) STRATA_CB_VOLATILE_##enabled
+#define STRATA_CB_VOLATILE(enabled) STRATA_CB_VOLATILE_IMPL(enabled)
 
 // bh_glm53_mhc_collapse.cpp
 #ifndef STRATA_CB_MHC_COLLAPSE_X
@@ -207,3 +212,5 @@
 #ifndef STRATA_CB_BMGU_5TRIT
 #define STRATA_CB_BMGU_5TRIT 0
 #endif
+
+#endif  // STRATA_CB_ORDER_H

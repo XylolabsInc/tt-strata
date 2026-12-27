@@ -4,7 +4,10 @@
 // Supports K_PER = 8 (16 cores, 32 rows) or K_PER = 4 (32 cores, 16 rows + zero-pad rows 16..31).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_MHC_PARTIAL_ONES || STRATA_CB_MHC_PARTIAL_HPACK || STRATA_CB_MHC_PARTIAL_H)
 #include "strata_store_done.h"
+#endif
 
 void kernel_main() {
     constexpr uint32_t KT_H = get_compile_time_arg_val(0);   // H / 32 (e.g. 128)

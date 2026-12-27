@@ -20,6 +20,7 @@ constexpr uint32_t cb_out = 6;    // 8 BF16 tiles collapsed output staging (Writ
 
 #if !defined(MHC_COL_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
 #include "strata_store_done.h"
 
 namespace mhc_col {

@@ -7,6 +7,7 @@ constexpr uint32_t BF_TILE = 2048;
 
 #if !defined(STRATA_FWHT_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
 #include "strata_store_done.h"
 
 namespace sfwht {

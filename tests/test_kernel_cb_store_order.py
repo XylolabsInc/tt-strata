@@ -10,6 +10,7 @@ from test_kernel_noc_store_order import COMMENTS, CPP, compact, kernel_paths
 PACKER_FILES = {
     "bh_clamped_swiglu_compute.cpp",
     "bh_gdn_gates_sfpu_compute.cpp",
+    "bh_kda_1pass_compute.cpp",
     "bh_kda_gnorm_compute.cpp",
     "bh_kda_step_compute.cpp",
     "bh_mhc_mix_compute.cpp",
@@ -39,6 +40,7 @@ SWITCH = re.compile(
     r"(?P<enabled>[^#]*?)"
     r"(?:^#else\n[^#]*?)?^#endif$"
 )
+OFF_ONLY = re.compile(r"(?m)^#if !STRATA_CB_[A-Z0-9_]+\n[^#]*?^#endif$")
 DEFAULT = re.compile(r"(?m)^#ifndef (STRATA_CB_[A-Z0-9_]+)\n#define \1 ([01])\n#endif$")
 POLICY = CPP / "strata_cb_order.h"
 
@@ -305,6 +307,24 @@ GUARDED_FRAGMENTS = {
 
 NOC = "A completed NoC read supplied the payload."
 EXCEPTIONS = {
+    "bh_kda_1pass_reader.cpp": (
+        ("These same-tile handovers belong to the separate one-pass update.", (
+            "cb_push_back(cb_c,3)",
+            "cb_push_back(cb_win,12)",
+            "cb_push_back(cb_b,1)",
+        )),
+        (NOC, (
+            "cb_push_back(cb_tap,12)",
+            "cb_push_back(cb_f,4)",
+            "cb_push_back(cb_dt,4)",
+            "cb_push_back(cb_ea,4)",
+            "cb_push_back(cb_g,4)",
+            "cb_push_back(cb_ow,4)",
+        )),
+    ),
+    "bh_kda_1pass_writer.cpp": (
+        (NOC, ("cb_push_back(cb_s0,4)",)),
+    ),
     "bh_clamped_swiglu_reader.cpp": (
         (NOC, (
             "cb_push_back(cb_g,1)",
@@ -465,7 +485,7 @@ def enabled_source(path, switches, failures):
             failures.append(f"{path.name} has no read-back under {name}")
         return body
 
-    forced = SWITCH.sub(enable, source)
+    forced = OFF_ONLY.sub("", SWITCH.sub(enable, source))
     if re.search(r"^#if STRATA_CB_", forced, re.MULTILINE):
         failures.append(f"{path.name} has an unrecognized handover switch")
     return forced
@@ -513,6 +533,9 @@ def test_cb_publications_are_ordered_when_enabled():
     switches = Counter()
     defaults = Counter(name for name, _ in DEFAULT.findall(POLICY.read_text())) if POLICY.is_file() else Counter()
     for path in kernel_paths():
+        if "candidate" in path.relative_to(CPP).parts:
+            # Candidate handovers belong to their feature branches.
+            continue
         source = enabled_source(path, switches, failures)
         positions = [i for i, char in enumerate(source) if not char.isspace()]
         covered = {positions[i] for i in checked_fragments(path.name, compact(source), failures)}

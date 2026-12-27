@@ -8,18 +8,24 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_RMS_ONES || STRATA_CB_RMS_PACK || STRATA_CB_RMS_OWN || \
+    STRATA_CB_RMS_GAMMA || STRATA_CB_RMS_RESIDUAL)
 #include "strata_store_done.h"
+#endif
 
 namespace frms {
 
 constexpr uint32_t BF_TILE = 2048;
 constexpr uint32_t FP32_TILE = 4096;
 
+#if (STRATA_CB_RMS_PACK || STRATA_CB_RMS_OWN || STRATA_CB_RMS_GAMMA || STRATA_CB_RMS_RESIDUAL)
 inline uint32_t right_row_last_word(uint32_t row, uint32_t tile_bytes = BF_TILE) {
     const uint32_t face = (row & 16u) ? 3u : 1u;
     const uint32_t row_end = face * 16u + (row & 15u) + 1u;
     return (row >> 5) * tile_bytes + row_end * (tile_bytes / 64u) - sizeof(uint32_t);
 }
+#endif
 
 inline void zero_bytes(uint64_t z, uint32_t dst, uint32_t bytes) {
     for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {
@@ -128,8 +134,10 @@ void kernel_main() {
         const uint32_t off_r = pt * frms::BF_TILE + (fl + 1u) * 512u + fr * 32u;
         const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u);
         const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u + 64u);
-        auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_PACK, uint32_t>*>(lp + off_l);
-        auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_PACK, uint32_t>*>(lp + off_r);
+        STRATA_CB_VOLATILE(STRATA_CB_RMS_PACK) tt_l1_ptr uint32_t* dl =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_PACK) tt_l1_ptr uint32_t*>(lp + off_l);
+        STRATA_CB_VOLATILE(STRATA_CB_RMS_PACK) tt_l1_ptr uint32_t* dr =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_PACK) tt_l1_ptr uint32_t*>(lp + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sl[q];
@@ -154,8 +162,10 @@ void kernel_main() {
         const uint32_t off_r = dt * frms::BF_TILE + (fl + 1u) * 512u + fr * 32u;
         const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u);
         const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u + 64u);
-        auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_OWN, uint32_t>*>(lx + off_l);
-        auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_OWN, uint32_t>*>(lx + off_r);
+        STRATA_CB_VOLATILE(STRATA_CB_RMS_OWN) tt_l1_ptr uint32_t* dl =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_OWN) tt_l1_ptr uint32_t*>(lx + off_l);
+        STRATA_CB_VOLATILE(STRATA_CB_RMS_OWN) tt_l1_ptr uint32_t* dr =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_OWN) tt_l1_ptr uint32_t*>(lx + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sl[q];
@@ -178,8 +188,10 @@ void kernel_main() {
             const uint32_t off_l = dt * frms::BF_TILE + fl * 512u + fr * 32u;
             const uint32_t off_r = dt * frms::BF_TILE + (fl + 1u) * 512u + fr * 32u;
             const tt_l1_ptr uint32_t* sw = reinterpret_cast<const tt_l1_ptr uint32_t*>(lwscr + i * 64u);
-            auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_GAMMA, uint32_t>*>(lw + off_l);
-            auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_GAMMA, uint32_t>*>(lw + off_r);
+            STRATA_CB_VOLATILE(STRATA_CB_RMS_GAMMA) tt_l1_ptr uint32_t* dl =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_GAMMA) tt_l1_ptr uint32_t*>(lw + off_l);
+            STRATA_CB_VOLATILE(STRATA_CB_RMS_GAMMA) tt_l1_ptr uint32_t* dr =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_GAMMA) tt_l1_ptr uint32_t*>(lw + off_r);
 #pragma GCC unroll 8
             for (uint32_t q = 0; q < 8; ++q) {
                 dl[q] = sw[q];
@@ -205,8 +217,10 @@ void kernel_main() {
                 const uint32_t off_r = dt * frms::FP32_TILE + (fl + 1u) * 1024u + fr * 64u;
                 const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lrscr + i * 128u);
                 const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lrscr + i * 128u + 64u);
-                auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_RESIDUAL, uint32_t>*>(lres + off_l);
-                auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_RESIDUAL, uint32_t>*>(lres + off_r);
+                STRATA_CB_VOLATILE(STRATA_CB_RMS_RESIDUAL) tt_l1_ptr uint32_t* dl =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_RESIDUAL) tt_l1_ptr uint32_t*>(lres + off_l);
+                STRATA_CB_VOLATILE(STRATA_CB_RMS_RESIDUAL) tt_l1_ptr uint32_t* dr =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_RESIDUAL) tt_l1_ptr uint32_t*>(lres + off_r);
 #pragma GCC unroll 8
                 for (uint32_t q = 0; q < 16; ++q) {
                     dl[q] = sl[q];
@@ -217,8 +231,10 @@ void kernel_main() {
                 const uint32_t off_r = dt * frms::BF_TILE + (fl + 1u) * 512u + fr * 32u;
                 const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lrscr + i * 128u);
                 const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lrscr + i * 128u + 64u);
-                auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_RESIDUAL, uint32_t>*>(lres + off_l);
-                auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_RESIDUAL, uint32_t>*>(lres + off_r);
+                STRATA_CB_VOLATILE(STRATA_CB_RMS_RESIDUAL) tt_l1_ptr uint32_t* dl =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_RESIDUAL) tt_l1_ptr uint32_t*>(lres + off_l);
+                STRATA_CB_VOLATILE(STRATA_CB_RMS_RESIDUAL) tt_l1_ptr uint32_t* dr =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RMS_RESIDUAL) tt_l1_ptr uint32_t*>(lres + off_r);
 #pragma GCC unroll 8
                 for (uint32_t q = 0; q < 8; ++q) {
                     dl[q] = sl[q];

@@ -20,7 +20,10 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_BDN_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_BDN_META)
 #include "strata_store_done.h"
+#endif
 
 namespace smdn_b {
 inline void read_dram_chunked(uint32_t bank, uint32_t src_off, uint32_t dst_l1, uint32_t bytes, uint32_t vc) {

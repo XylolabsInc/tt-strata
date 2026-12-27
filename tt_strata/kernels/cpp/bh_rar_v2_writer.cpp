@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
 #include "strata_store_done.h"
 
 namespace rar2_w {
@@ -140,7 +141,8 @@ void kernel_main() {
     // Build cb_one while y2, y3, w reads are in flight!
     cb_reserve_back(cb_one, 1);
     {
-        auto* op = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_V2_ONES, uint32_t>*>(get_write_ptr(cb_one));
+        STRATA_CB_VOLATILE(STRATA_CB_RAR_V2_ONES) tt_l1_ptr uint32_t* op =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RAR_V2_ONES) tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
         for (uint32_t i = 0; i < 512; ++i) op[i] = 0x3F803F80u;
     }
 #if STRATA_CB_RAR_V2_ONES
@@ -168,8 +170,10 @@ void kernel_main() {
         const uint32_t off_l = fl * 512u + fr * 32u;
         const uint32_t off_r = (fl + 1u) * 512u + fr * 32u;
         const tt_l1_ptr uint32_t* sw = reinterpret_cast<const tt_l1_ptr uint32_t*>(lwscr + i * 64u);
-        auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_V2_GAMMA, uint32_t>*>(lw + off_l);
-        auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_V2_GAMMA, uint32_t>*>(lw + off_r);
+        STRATA_CB_VOLATILE(STRATA_CB_RAR_V2_GAMMA) tt_l1_ptr uint32_t* dl =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RAR_V2_GAMMA) tt_l1_ptr uint32_t*>(lw + off_l);
+        STRATA_CB_VOLATILE(STRATA_CB_RAR_V2_GAMMA) tt_l1_ptr uint32_t* dr =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_RAR_V2_GAMMA) tt_l1_ptr uint32_t*>(lw + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sw[q];

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
 #include "strata_store_done.h"
 
 namespace {

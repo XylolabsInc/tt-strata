@@ -3,7 +3,11 @@
 // 0-semaphore 1-core Reader for FPU/SFPU Sinkhorn reduce: packs 16 partial rows + params into 5 FP32 tiles.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_SINKHORN_PART || STRATA_CB_SINKHORN_ONES || STRATA_CB_SINKHORN_BCAST || \
+    STRATA_CB_SINKHORN_SCALE || STRATA_CB_SINKHORN_BIAS)
 #include "strata_store_done.h"
+#endif
 
 static inline void zero_l1(uint64_t z, uint32_t dst, uint32_t bytes) {
     for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {

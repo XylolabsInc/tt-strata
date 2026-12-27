@@ -31,7 +31,11 @@ constexpr uint32_t cb_out = 16;
 
 #if !defined(STRATA_BMDN_COMPUTE)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_BMDN_COMPACT_SCALES || STRATA_CB_BMDN_BUCKETS || STRATA_CB_BMDN_BUCKET_META || \
+    STRATA_CB_BMDN_5TRIT_FULL || STRATA_CB_BMDN_5TRIT_TAIL)
 #include "strata_store_done.h"
+#endif
 
 namespace smdn_m {
 inline void copy_words(uint32_t dst, uint32_t src, uint32_t nwords) {
@@ -85,8 +89,6 @@ inline void unpack_compact_scales(uint32_t src_l1, uint32_t dst_cb, uint32_t col
         const uint32_t right = row < 16u ? 512u : 1536u;
         strata::store_done(dst_cb + (cols - 1u) * BF_TILE + right + (row & 15u) * 32u + 28u);
     }
-#else
-    asm volatile("fence" ::: "memory");
 #endif
 }
 inline void init_s15_bfp8_lut(volatile tt_l1_ptr uint8_t* lut) {
@@ -226,10 +228,9 @@ void kernel_main() {
         const uint32_t hbase = dn_addr + dm[3];
 
         cb_reserve_back(cb_meta, 1);
-        const uint32_t meta = get_write_ptr(cb_meta);
-        reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_BMDN_BUCKET_META, uint32_t>*>(meta)[0] = codec;
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = codec;
 #if STRATA_CB_BMDN_BUCKET_META
-        strata::store_done(meta);
+        strata::store_done(get_write_ptr(cb_meta));
 #else
         asm volatile("fence" ::: "memory");
 #endif
@@ -248,6 +249,9 @@ void kernel_main() {
                 noc_async_read_barrier();
                 invalidate_l1_cache();
                 smdn_m::unpack_compact_scales(scale_stg_l1, dst_pass, ncols, R_ACT_LAST);
+#if !STRATA_CB_BMDN_COMPACT_SCALES
+                asm volatile("fence" ::: "memory");
+#endif
             } else {
                 smdn_m::read_dram_chunked(bank, sbase + pass_off + coff * BF_TILE, dst_pass, ncols * BF_TILE, vc);
             }

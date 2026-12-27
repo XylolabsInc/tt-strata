@@ -207,7 +207,10 @@ void kernel_main() {
 
 #elif defined(STRATA_MLA_KV_READER)
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_MLA_KV_ONES || STRATA_CB_MLA_KV_PACK)
 #include "strata_store_done.h"
+#endif
 
 inline void mla_zero_tile(uint64_t z, uint32_t dst) {
     for (uint32_t off = 0; off < BF_TILE; off += MEM_ZEROS_SIZE) {
@@ -304,10 +307,14 @@ void kernel_main() {
         const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u);
         const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u + 64u);
         const tt_l1_ptr uint32_t* sw = reinterpret_cast<const tt_l1_ptr uint32_t*>(lwscr + t * 64u);
-        auto* dpl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_MLA_KV_PACK, uint32_t>*>(lp + off_l);
-        auto* dpr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_MLA_KV_PACK, uint32_t>*>(lp + off_r);
-        auto* dwl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_MLA_KV_PACK, uint32_t>*>(lw + off_l);
-        auto* dwr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_MLA_KV_PACK, uint32_t>*>(lw + off_r);
+        STRATA_CB_VOLATILE(STRATA_CB_MLA_KV_PACK) tt_l1_ptr uint32_t* dpl =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_MLA_KV_PACK) tt_l1_ptr uint32_t*>(lp + off_l);
+        STRATA_CB_VOLATILE(STRATA_CB_MLA_KV_PACK) tt_l1_ptr uint32_t* dpr =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_MLA_KV_PACK) tt_l1_ptr uint32_t*>(lp + off_r);
+        STRATA_CB_VOLATILE(STRATA_CB_MLA_KV_PACK) tt_l1_ptr uint32_t* dwl =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_MLA_KV_PACK) tt_l1_ptr uint32_t*>(lw + off_l);
+        STRATA_CB_VOLATILE(STRATA_CB_MLA_KV_PACK) tt_l1_ptr uint32_t* dwr =
+            reinterpret_cast<STRATA_CB_VOLATILE(STRATA_CB_MLA_KV_PACK) tt_l1_ptr uint32_t*>(lw + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dpl[q] = sl[q];

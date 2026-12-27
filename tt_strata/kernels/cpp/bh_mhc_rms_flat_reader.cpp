@@ -7,7 +7,10 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_MHC_FLAT_ONES || STRATA_CB_MHC_FLAT_PACK)
 #include "strata_store_done.h"
+#endif
 
 namespace fmhc {
 

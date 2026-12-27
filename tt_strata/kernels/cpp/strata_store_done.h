@@ -3,14 +3,8 @@
 #pragma once
 
 #include <stdint.h>
-#include <type_traits>
-#include "strata_cb_order.h"
 
 namespace strata {
-
-template <bool Ordered, typename Word>
-using CbPayload = std::conditional_t<Ordered, volatile Word, Word>;
-
 
 // On Blackhole, reading the aligned word overlapping the last L1 store
 // orders this core's earlier L1 stores before a NoC command or CB credit.

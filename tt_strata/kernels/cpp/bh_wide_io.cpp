@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #include "api/dataflow/dataflow_api.h"
+#include "strata_cb_order.h"
+#if (STRATA_CB_WIDE_FACTORS)
 #include "strata_store_done.h"
+#endif
 
 // The three streams live in DRAM. A post-collective update can live in L1.
 void kernel_main() {
