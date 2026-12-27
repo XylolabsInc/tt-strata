@@ -19,6 +19,7 @@
 // @trit {"kernel":"gu_mckp_batch","name":"compute_codecs","left":"                    }\n                }\n","right":"            } else if (codec == CODEC_S15_5TRIT) {\n                for (uint32_t c = 0; c < cols; ++c) {\n","size":0}
             } else if (codec == strata_trit::CODEC_S15_5TRIT_T) {
                 static_assert(KT % 20u != 12u, "five-trit GU compute only receives column parity");
+                // The stock GU prologue's silu_tile_init sets the zero-increment address modifier 7.
                 for (uint32_t c = 0; c < cols; ++c) {
                     uint32_t front_end = 0;
                     for (uint32_t q = 0; q < N_FULL16; ++q) {

@@ -311,6 +311,7 @@ static __attribute__((noinline)) void decode_column(
 
 template <uint32_t K, uint32_t Output>
 ALWI void prefill_block(uint32_t col, uint32_t q, uint32_t& front_end) {
+    // Stock scale_and_mm_16 and scale_and_mm_8 leave pack L1 accumulation disabled.
     const uint32_t begin = 16u * q;
     const uint32_t end = begin + 16u < K ? begin + 16u : K;
     cb_reserve_back(Output, 16);
