@@ -8,6 +8,9 @@ import base64
 import json
 import os
 import sys
+from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -32,6 +35,7 @@ def tekken(tmp_path):
                 "special_tokens": [{"rank": i, "token_str": s} for i, s in (
                     (0, "<unk>"), (1, "<s>"), (2, "</s>"), (3, "[INST]"), (4, "[/INST]"),
                     (17, "[SYSTEM_PROMPT]"), (18, "[/SYSTEM_PROMPT]"),
+                    (34, "[THINK]"), (35, "[/THINK]"),
                     (36, "[MODEL_SETTINGS]"), (37, "[/MODEL_SETTINGS]"),
                 )],
                 "vocab": [
@@ -71,6 +75,46 @@ def test_v15_chat_encodes_default_settings_and_retains_each_turn(tekken):
         '<s>[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
         "[INST]Hello[/INST]Hi.</s>[INST]More?\n\nDo it.[/INST]"
     )
+
+
+@pytest.mark.parametrize("assistant", [
+    {"role": "assistant", "reasoning_content": " Wait. ", "content": "Two."},
+    {"role": "assistant", "content": [{"type": "thinking", "thinking": " Wait. "},
+                                     {"type": "text", "text": "Two."}]},
+])
+def test_v15_chat_encodes_assistant_thinking(tekken, assistant):
+    tok = TekkenV15Tokenizer(tekken)
+    messages = [{"role": "user", "content": "One?"}, assistant, {"role": "user", "content": "Three?"}]
+    ids = tok.encode_messages(messages)
+    assert ids[ids.index(34):ids.index(35) + 1] == [34, *tok.encode(" Wait. "), 35]
+    assert tok.decode(ids).endswith("[INST]One?[/INST][THINK] Wait. [/THINK]Two.</s>[INST]Three?[/INST]")
+
+
+def test_nemochonk_http_separates_thinking_by_token_id(tekken, monkeypatch):
+    from tt_strata.runners import nemochonk_runner
+
+    tok = TekkenV15Tokenizer(tekken)
+    ids = [34, *tok.encode("Think."), 35, *tok.encode("Answer [THINK]."), tok.eos_id]
+    host = SimpleNamespace(max_seq=256, generate=Mock(return_value=(ids, {})))
+    response = Mock()
+
+    def make_server(address, handler):
+        request = handler.__new__(handler)
+        body = b'{"messages":[{"role":"user","content":"Hi"}]}'
+        request.path = "/v1/chat/completions"
+        request.headers = {"Content-Length": str(len(body))}
+        request.rfile = BytesIO(body)
+        request._send = response
+        return SimpleNamespace(serve_forever=request.do_POST)
+
+    monkeypatch.setattr(nemochonk_runner, "ThreadingHTTPServer", make_server)
+    nemochonk_runner.run_server(host, tok, "test", "localhost", 0)
+    status, body = response.call_args.args
+    assert status == 200
+    assert body["choices"][0]["message"] == {
+        "role": "assistant", "content": "Answer [THINK].", "reasoning_content": "Think.",
+    }
+    assert tok.parse_chat([34, *tok.encode("still thinking")])["reasoning_content"] == "still thinking"
 
 
 def test_v15_chat_ids_match_the_published_tokenizer():

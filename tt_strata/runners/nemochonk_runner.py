@@ -36,7 +36,7 @@ from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
-    REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
+    REQUEST_ERRORS, TEXT_PARTS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
     template_options, validate_tools,
 )
 from .decode_options import enable_measured
@@ -102,6 +102,8 @@ class TekkenV15Tokenizer:
         self.inst_end = self.special_str_to_id.get("[/INST]", 4)
         self.sys_start = self.special_str_to_id.get("[SYSTEM_PROMPT]", 17)
         self.sys_end = self.special_str_to_id.get("[/SYSTEM_PROMPT]", 18)
+        self.think_start = self.special_str_to_id.get("[THINK]")
+        self.think_end = self.special_str_to_id.get("[/THINK]")
         self.reasoning_settings = data.get("model_settings_builder", {}).get("reasoning_effort", {})
 
         # The standard `re` module cannot read this pattern (\p{L} classes), and any other split gives wrong tokens.
@@ -143,6 +145,68 @@ class TekkenV15Tokenizer:
         messages.append({"role": "user", "content": user_prompt})
         return self.encode_messages(messages)
 
+    @staticmethod
+    def _message_chunks(message: dict) -> list[tuple[str, str, bool]]:
+        if message.get("tool_calls"):
+            raise ValueError("NemoChonk chat in this runner supports text messages")
+        content = message.get("content")
+        role = message["role"]
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        elif content is None and role == "assistant":
+            content = []
+        if not isinstance(content, list):
+            raise ValueError("NemoChonk chat in this runner supports text messages")
+
+        chunks = []
+        for part in content:
+            if not isinstance(part, dict):
+                raise ValueError("NemoChonk content must contain text or assistant thinking parts")
+            kind = part.get("type")
+            if kind in TEXT_PARTS and isinstance(part.get("text"), str):
+                chunks.append(("text", part["text"], True))
+            elif role == "assistant" and kind == "thinking" and isinstance(part.get("thinking"), str):
+                closed = part.get("closed", True)
+                if not isinstance(closed, bool):
+                    raise ValueError("A thinking part's closed field must be a boolean")
+                chunks.append((kind, part["thinking"], closed))
+            else:
+                raise ValueError("NemoChonk content must contain text or assistant thinking parts")
+        if role == "assistant":
+            thought = message.get("reasoning_content")
+            alias = message.get("reasoning")
+            if thought is not None and alias is not None and thought != alias:
+                raise ValueError("reasoning_content and reasoning must match when both are supplied")
+            thought = alias if thought is None else thought
+            if thought is not None:
+                if any(kind == "thinking" for kind, _, _ in chunks):
+                    raise ValueError("Use either reasoning_content or thinking parts for an assistant message")
+                chunks.insert(0, ("thinking", thought, True))
+        return chunks
+
+    def _encode_chat_group(self, messages) -> list[int]:
+        ids, pending = [], []
+
+        def flush_text():
+            ids.extend(self.encode("".join(pending)))
+            pending.clear()
+
+        for message in messages:
+            separator = "\n\n"
+            for kind, value, closed in self._message_chunks(message):
+                if kind == "thinking":
+                    flush_text()
+                    if self.think_start is None or self.think_end is None:
+                        raise ValueError("The Tekken tokenizer is missing its thinking tokens")
+                    ids.extend([self.think_start, *self.encode(value)])
+                    if closed:
+                        ids.append(self.think_end)
+                elif value:
+                    pending.append((separator if pending else "") + value)
+                    separator = ""
+        flush_text()
+        return ids
+
     def encode_messages(self, messages: list[dict], *, reasoning_effort: str | None = None) -> list[int]:
         settings = self.reasoning_settings
         effort = settings.get("default") if reasoning_effort is None else reasoning_effort
@@ -154,18 +218,7 @@ class TekkenV15Tokenizer:
         ids = [self.bos_id]
         first_user = True
         for role, group in groupby(messages, key=lambda message: message.get("role")):
-            parts = []
-            for message in group:
-                value = message.get("content")
-                if message.get("tool_calls"):
-                    raise ValueError("NemoChonk chat in this runner supports text messages")
-                if isinstance(value, list) and all(part.get("type") == "text" for part in value):
-                    value = "".join(part["text"] for part in value)
-                if not isinstance(value, str):
-                    raise ValueError("NemoChonk chat in this runner supports text messages")
-                if value:
-                    parts.append(value)
-            text = self.encode("\n\n".join(parts))
+            text = self._encode_chat_group(group)
             if role == "system":
                 ids.extend([self.sys_start, *text, self.sys_end])
             elif role == "user":
@@ -180,6 +233,21 @@ class TekkenV15Tokenizer:
             else:
                 raise ValueError(f"Unsupported NemoChonk chat role {role!r}")
         return ids
+
+    def parse_chat(self, ids: list[int]) -> dict:
+        reasoning, content = [], []
+        target = content
+        for token in ids:
+            if token == self.eos_id:
+                break
+            if token == self.think_start:
+                target = reasoning
+            elif token == self.think_end:
+                target = content
+            else:
+                target.append(token)
+        return {"role": "assistant", "content": self.decode(content, skip_special=True),
+                "reasoning_content": self.decode(reasoning, skip_special=True) or None}
 
     def decode(self, ids: list[int], *, skip_special: bool = False) -> str:
         out = bytearray()
@@ -1138,7 +1206,7 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
                     raise ValueError("NemoChonk chat in this runner supports text messages")
                 effort = request_effort(body, options, ("low", "high", "max"))
                 if is_chat:
-                    pids = tok.encode_messages(request_messages(body), reasoning_effort=effort)
+                    pids = tok.encode_messages(request_messages(body, thinking_parts=True), reasoning_effort=effort)
                 else:
                     if effort is not None:
                         raise ValueError("reasoning_effort requires /v1/chat/completions")
@@ -1152,10 +1220,12 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
             except ContextLimitError as exc:
                 self._send(400, {"error": str(exc)})
                 return
-            text = tok.decode(gids, skip_special=True)
             finish = "stop" if gids and gids[-1] == tok.eos_id else "length"
             choice = {"index": 0, "finish_reason": finish}
-            choice.update({"message": {"role": "assistant", "content": text}} if is_chat else {"text": text})
+            if is_chat:
+                choice["message"] = tok.parse_chat(gids)
+            else:
+                choice["text"] = tok.decode(gids, skip_special=True)
             self._send(
                 200,
                 {
