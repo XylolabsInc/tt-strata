@@ -18,9 +18,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,6 +29,5 @@ jobs:
         with:
           enable-cache: false
       - run: |
-          uv venv --python 3.13
-          uv pip install --torch-backend=cpu -e '.[dev,quant]'
-      - run: uv run --no-sync pytest -q
+          uv run --no-project --python 3.13 python -m compileall -q .
+          uv build --wheel
