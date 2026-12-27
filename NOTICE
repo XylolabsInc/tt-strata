@@ -3,8 +3,10 @@ Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 This product includes software developed at Xylolabs (https://github.com/XylolabsInc).
 
-The INTELLECT-4 format and reference conversations follow Prime Intellect's
-renderers (https://github.com/PrimeIntellect-ai/renderers/tree/61ce06f).
+The INTELLECT-4 parser in tt_strata/runners/intellect4_format.py and schema type
+handling in tt_strata/runners/chat_requests.py were adapted and modified from
+Prime Intellect's renderers (https://github.com/PrimeIntellect-ai/renderers/tree/61ce06f).
+The INTELLECT-4 reference conversations also use that renderer.
 Copyright 2026 Prime Intellect. Licensed under the Apache License, Version 2.0.
 
 The bundled DeepSeek-V4.1-Flash-1214 chat template is Copyright (c) 2023 DeepSeek.

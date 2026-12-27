@@ -204,6 +204,7 @@ def _check_schema(schema, path: str) -> None:
             _check_schema(schema[key], f"{path}.{key}")
 
 
+# Adapted and modified from renderers at 61ce06f. Copyright 2026 Prime Intellect.
 def schema_types(schema) -> set[str] | None:
     if not isinstance(schema, dict):
         return None

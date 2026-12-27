@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-# INTELLECT-4 format specification from renderers. Copyright 2026 Prime Intellect.
+# Adapted and modified from Prime Intellect's renderers at 61ce06f.
+# Copyright 2026 Prime Intellect.
 """Token-level INTELLECT-4 chat format, documented by Prime Intellect (renderers 61ce06f)."""
 
 from __future__ import annotations
