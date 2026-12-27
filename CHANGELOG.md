@@ -3,11 +3,9 @@
 
 # Changelog
 
-## v0.1.5.1
+## Unreleased
 
-- DeepSeek-V4.1-Flash and Ling-3.2-flash could load without an end on four chips
-  when the host's IOMMU translates addresses. All runners now copy tensors from
-  the weights files into ordinary memory before an upload.
+- Report overflowing prefill buckets before dispatching expert kernels.
 
 ## v0.1.5
 

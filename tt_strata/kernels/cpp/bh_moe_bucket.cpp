@@ -5,7 +5,7 @@
 // Reads replicated ids_rm [T, 32] u16, w_rm [T, 32] bf16, and chip-sharded gu_meta [E*BANKS, 64] u8.
 // Detects local experts automatically via gu_meta[e*BANKS].codec != 255 (works for EP1, EP2, EP4!).
 // Packs local (token, weight) pairs into <=32-token buckets per expert:
-//   - bkt_hdr  [1, 32] u32          : hdr[0] = n_buckets
+//   - bkt_hdr  [1, 32] u32          : hdr[0] = n_buckets, hdr[1] = T, hdr[2] = required capacity
 //   - bkt_desc [MAX_BUCKETS, 64] u16: [0]=expert_id, [1]=m (1..32), [32..63]=tok[0..31] (0xFFFF pad)
 //   - bkt_w    [MAX_BUCKETS, 32] u16: bf16 routing weights w[0..31] (0x0000 pad)
 
@@ -103,13 +103,13 @@ void kernel_main() {
         const uint32_t c = cnt[e];
         if (c > 0u) {
             const uint32_t nb_e = (c + 31u) >> 5;
-            if (n_b + nb_e <= MAX_BUCKETS) {
-                bbase[e] = static_cast<uint16_t>(n_b);
-                n_b += nb_e;
-            } else {
-                is_local[e] = 0u;
-            }
+            bbase[e] = static_cast<uint16_t>(n_b);
+            n_b += nb_e;
         }
+    }
+    const uint32_t required = n_b;
+    if (required > MAX_BUCKETS) {
+        n_b = 0u;
     }
 
     // 4) Zero/init active bucket descriptors and weights.
@@ -126,7 +126,7 @@ void kernel_main() {
     }
 
     // 5) Pass 2: scatter (tok, weight) into local expert buckets.
-    for (uint32_t t = 0; t < T; ++t) {
+    for (uint32_t t = 0; n_b != 0u && t < T; ++t) {
         const uint32_t row = t * 32u;
         for (uint32_t s = 0; s < K; ++s) {
             const uint32_t e = ids16[row + s];
@@ -147,6 +147,7 @@ void kernel_main() {
     for (uint32_t j = 0; j < 32u; ++j) hp[j] = 0u;
     hp[0] = n_b;
     hp[1] = T;
+    hp[2] = required;
     asm volatile("fence" ::: "memory");
 
     // 6) Write header + active buckets to DRAM.

@@ -52,6 +52,30 @@ def _cb(cores, index: int, dtype, page_size: int, pages: int):
     )
 
 
+def _bucket_upper_bound(P, assignments):
+    """Bound the number of local buckets given at most `assignments` routes."""
+    global_experts = int(P["E"])
+    chips = int(P.get("chips", 1))
+    local = int(P.get("E_loc", global_experts))
+    # EP packs distribute base experts evenly. Appended experts can all land
+    # on one rank. TP4_I reports E_loc = E since all experts live on each rank.
+    local += max(0, global_experts - local * chips)
+    active = min(local, global_experts, assignments)
+    return active + (assignments - active) // TILE
+
+
+def _check_bucket_capacity(hdr, max_buckets):
+    # Read only the 128-byte header on each rank. The kernel flags an overflow
+    # and publishes no buckets on the rank where it occurred.
+    for rank, shard in enumerate(ttnn.get_device_tensors(hdr)):
+        needed = int(ttnn.to_torch(shard).reshape(-1)[2])
+        if needed > max_buckets:
+            raise ValueError(
+                f"Strata MoE prefill rank {rank} needs {needed} expert buckets, capacity is {max_buckets}. "
+                "Use smaller prompt pieces."
+            )
+
+
 def _fwht128_batched_tile(
     x_tile, h128, *, rows_pad: int, dim: int, tiled_output: bool = False, deallocate_input: bool = False,
 ):
@@ -111,7 +135,11 @@ def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: 
     """1-core BRISC on-NPU local expert bucketer -> (bkt_hdr, bkt_desc, bkt_w)."""
     dev = ids_rm.device()
     E, banks = int(P["E"]), int(P["banks"])
-    assert E <= 576 and T <= 512 and max_buckets <= 768
+    if not (1 <= E <= 576 and 1 <= T <= 512 and 1 <= k <= 32 and 1 <= max_buckets <= 768):
+        raise ValueError(f"Invalid Strata bucket dimensions E={E}, T={T}, k={k}, capacity={max_buckets}")
+    check_capacity = _bucket_upper_bound(P, T * k) > max_buckets
+    if check_capacity and ttnn.is_trace_capture_active(dev):
+        raise ValueError("Strata MoE bucket capacity cannot be verified during trace capture. Use smaller prompt pieces.")
     hdr = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, 32]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     desc = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, max_buckets, 64]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     bw = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, max_buckets, 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
@@ -150,6 +178,13 @@ def bucket_local_experts(ids_rm, w_rm, P: dict, *, T: int, k: int, max_buckets: 
         prog.kernels[0].runtime_args[0][0] = rt
 
     ttnn.generic_op([ids_rm, w_rm, P["gu_meta"], hdr, desc, bw], prog)
+    if check_capacity:
+        try:
+            _check_bucket_capacity(hdr, max_buckets)
+        except Exception:
+            for tensor in (hdr, desc, bw):
+                ttnn.deallocate(tensor)
+            raise
     return hdr, desc, bw
 
 
