@@ -497,6 +497,13 @@ class Ling32FlashHost:
             if (idx_l + 1) % 8 == 0 or (idx_l + 1) == len(self.layer_ids):
                 print(f"    [LING32-FLASH L{lid:02d}] {idx_l+1}/{len(self.layer_ids)} ({time.perf_counter()-t0:.1f}s) dram={dram_usage_summary(dev)}", flush=True)
 
+        if os.environ.get("STRATA_TRIT_SFPU") == "1":
+            from tt_strata.kernels.v2.trit import report_model
+
+            packs = (layer.mlp.P for layer in self.layers.values()
+                     if isinstance(layer.mlp, Ling32FlashStrataMoELayer))
+            report_model("Ling-3.2-flash", packs)
+
         self.final_norm = ops.norm_weight(dev, store.get("model.norm.weight"), offset=0.0)
         self.lm_head = tp4.sharded_col_lm_head(dev, store.get("lm_head.weight"), "bfp8", chips)
         self._mla_rope_layer = next(
