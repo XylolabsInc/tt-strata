@@ -7,6 +7,10 @@ The INTELLECT-4 format and reference conversations follow Prime Intellect's
 renderers (https://github.com/PrimeIntellect-ai/renderers/tree/61ce06f).
 Copyright 2026 Prime Intellect. Licensed under the Apache License, Version 2.0.
 
+The bundled DeepSeek-V4.1-Flash-1214 chat template is Copyright (c) 2023 DeepSeek.
+It comes from Hugging Face revision 1589ebaad349c28fa53ee02584ff0b48c1728522.
+The MIT license is in tt_strata/runners/templates/deepseek_v41/LICENSE.
+
 The following bundled Tensix compute helper header follows upstream Tenstorrent tt-metal
 (https://github.com/tenstorrent/tt-metal, Apache License, Version 2.0):
 

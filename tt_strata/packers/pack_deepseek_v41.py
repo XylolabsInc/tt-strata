@@ -36,6 +36,8 @@ import torch
 from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 
+from tt_strata.runners.deepseek_v41_assets import install_chat_template
+
 REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 REV = "1589ebaad349c28fa53ee02584ff0b48c1728522"
 TILE = 32
@@ -622,6 +624,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "experts").mkdir(exist_ok=True)
     args.dl_dir.mkdir(parents=True, exist_ok=True)
+    install_chat_template(args.out_dir)
 
     idx_p = Path(hf_hub_download(args.repo, "model.safetensors.index.json", revision=args.revision, local_dir=str(args.out_dir)))
     wm = json.loads(idx_p.read_text())["weight_map"]

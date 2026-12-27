@@ -43,6 +43,7 @@ from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
 )
+from .deepseek_v41_assets import published_chat_template
 from .prompt_pieces import groups_capacity, groups_mask, groups_starts, one_row, pages_from, prompt_pieces, warm_up_steps, window_mask, window_span
 
 _paths.ensure_kernels_on_path()
@@ -66,6 +67,16 @@ def _encode_chat(tok, msgs: list[dict[str, str]], *, enable_thinking: bool = Fal
     return tok.apply_chat_template(
         msgs, tokenize=True, return_dict=False, add_generation_prompt=True, enable_thinking=enable_thinking,
     )
+
+
+def _load_chat_tokenizer(store: Path):
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(store), trust_remote_code=False, local_files_only=True)
+    if not tokenizer.chat_template:
+        tokenizer.chat_template = published_chat_template().decode("utf-8")
+    _encode_chat(tokenizer, [{"role": "user", "content": "Hi"}])
+    return tokenizer
 
 
 def _to_dev_rep(dev, t: torch.Tensor, chips: int, *, dtype=None, layout=None, mc=None):
@@ -1704,7 +1715,6 @@ def main() -> None:
     os.environ.setdefault("STRATA_FAST_HEAD", "1")
     os.environ.setdefault("STRATA_CCL_MODE", "ag_r4")
     os.environ.setdefault("STRATA_CCL_L1", "1")
-    from transformers import AutoTokenizer
     from . import bh_tp4_ops as tp4
 
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1725,12 +1735,15 @@ def main() -> None:
     ap.add_argument("--model-name", default="DeepSeek-V4.1-Flash-1214-Strata")
     args = ap.parse_args()
 
+    from jinja2 import TemplateError
+
+    try:
+        tok = _load_chat_tokenizer(args.store)
+    except (OSError, TypeError, ValueError, TemplateError) as exc:
+        ap.error(f"Cannot load the DeepSeek-V4.1 tokenizer or chat template from {args.store}: {exc}")
     store = DeepSeekV41Store(args.store)
     if not args.bf16_embedding:
         _ = store.packed_embedding
-    tok = AutoTokenizer.from_pretrained(str(args.store), trust_remote_code=False)
-    if not tok.chat_template:
-        ap.error("The store must contain DeepSeek-V4.1's chat_template.jinja")
     stop_ids = {int(tok.eos_token_id)} if tok.eos_token_id is not None else set()
     engram_prov = HostMmapEngramProvider(store.cfg, tok, args.engram_dir, max_seq=args.max_seq) if args.engram_dir else None
 
