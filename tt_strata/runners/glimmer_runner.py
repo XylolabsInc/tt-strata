@@ -29,6 +29,7 @@ import torch
 from safetensors import safe_open
 
 from . import paths as _paths, server_stop, server_warmup
+from .generation_config import load_stop_ids
 from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
 from .trace_stats import out_of_dram, trace_stats
 
@@ -1010,7 +1011,8 @@ def main() -> None:
     store = GlimmerStore(args.store, upstream_dir=args.upstream_dir)
     tok_src = args.upstream_dir if (args.upstream_dir and (args.upstream_dir / "tokenizer.json").is_file()) else args.store
     tok = AutoTokenizer.from_pretrained(str(tok_src))
-    eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
+    eos_src = args.store if (args.store / "generation_config.json").is_file() else tok_src
+    eos = load_stop_ids(eos_src, tok.eos_token_id)
     server_stop.exit_on_sigterm()
     if not args.no_trace and _run(args, store, tok, eos, trace=True):
         return
