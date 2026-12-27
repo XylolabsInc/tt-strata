@@ -133,6 +133,12 @@ Each bundle ships `install.sh` and `run.sh`. For the generic runner, `--help` li
 The NemoChonk-Flash packer requires `--rtn` to pack experts from upstream weights or `--calib-codes DIR` to use
 calibrated experts. [Calibration guide](docs/calibration.md)
 
+### INTELLECT-4 chat template
+
+For GGUF or MLX, select `chat_template.jinja` as the runtime's chat template.
+The wheel ships it at `tt_strata/runners/templates/intellect4/chat_template.jinja`.
+[Source template](chat_template.jinja)
+
 ### NemoChonk request limits
 
 The Tekken v15 chat endpoint is text-only. End the history with a user message.
