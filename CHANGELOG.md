@@ -13,7 +13,7 @@
   line separates self-channel text and commentary in `reasoning_content`.
 - Mistral 5 Nano and Flash Preview (NemoChonk) use the Tekken v15 text chat
   format and separate thinking from the answer. Reasoning settings were
-  previously in the wrong place. V15 chat supports function calls, tool results
+  previously omitted. V15 chat supports function calls, tool results
   matched by ID, and assistant prefixes.
 - DeepSeek-V4.1-Flash-1214 uses the published chat template. Older stores without
   a template use the packaged copy, and new stores include it.
@@ -22,6 +22,9 @@
 - Native chat orders tool results by call ID before rendering and returns
   HTTP 400 for IDs outside the preceding assistant turn. Results without an ID
   keep their positions.
+- Optional chat settings accept null. DeepSeek, Ling and NemoChonk render
+  developer instructions as system messages. Literal tool markup stays in
+  completed answers when it contains no recognized call.
 - Malformed chat requests and prompts that leave no room for an answer return
   HTTP 400. Native chat responses report `length` when generation hits its cap.
 
