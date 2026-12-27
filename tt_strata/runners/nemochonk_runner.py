@@ -154,7 +154,7 @@ class TekkenV15Tokenizer:
         role = message["role"]
         if isinstance(content, str):
             content = [{"type": "text", "text": content}]
-        elif content is None and role == "assistant":
+        elif content is None:
             content = []
         if not isinstance(content, list):
             raise ValueError("NemoChonk chat in this runner supports text messages")
@@ -229,8 +229,8 @@ class TekkenV15Tokenizer:
                 raise ValueError("NemoChonk tool results must follow an assistant tool call")
             if role != "assistant" and message.get("tool_calls"):
                 raise ValueError("Only a NemoChonk assistant message can contain tool calls")
-            prefix = message.get("prefix", False)
-            if type(prefix) is not bool:
+            prefix = message.get("prefix")
+            if prefix is not None and type(prefix) is not bool:
                 raise ValueError("NemoChonk prefix must be a boolean")
             if prefix and (role != "assistant" or index != len(messages) - 1):
                 raise ValueError("Only the final NemoChonk assistant message can be a prefix")
@@ -309,7 +309,7 @@ class TekkenV15Tokenizer:
                 ids.extend([self.inst_start, *self._encode_chat_group(group), self.inst_end])
                 first_user = False
             else:
-                prefix = group[-1].get("prefix", False)
+                prefix = group[-1].get("prefix") is True
                 ids.extend(self._encode_chat_group(group, prefix=prefix))
                 calls, pending_calls = self._encode_tool_calls(group)
                 ids.extend(calls)
@@ -1315,13 +1315,14 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
                 effort = request_effort(body, options, ("low", "high", "max"))
                 if is_chat:
                     messages = request_messages(body, thinking_parts=True)
-                    continue_final = body.get("continue_final_message", False)
-                    if type(continue_final) is not bool:
+                    continue_final = body.get("continue_final_message")
+                    if continue_final is not None and type(continue_final) is not bool:
                         raise ValueError("continue_final_message must be a boolean")
                     if continue_final:
                         if messages[-1]["role"] != "assistant":
                             raise ValueError("continue_final_message requires a final assistant message")
-                        if "prefix" in messages[-1] and type(messages[-1]["prefix"]) is not bool:
+                        prefix = messages[-1].get("prefix")
+                        if prefix is not None and type(prefix) is not bool:
                             raise ValueError("NemoChonk prefix must be a boolean")
                         messages = [*messages[:-1], {**messages[-1], "prefix": True}]
                     pids = tok.encode_messages(messages, reasoning_effort=effort, tools=tools)
@@ -1330,7 +1331,7 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
                         raise ValueError("reasoning_effort requires /v1/chat/completions")
                     if functions:
                         raise ValueError("tools requires /v1/chat/completions")
-                    pids = tok.encode(body.get("prompt", ""), add_bos=True)
+                    pids = tok.encode(body.get("prompt") or "", add_bos=True)
                 max_toks = completion_budget(len(pids), host.max_seq, max_toks)
             except REQUEST_ERRORS as exc:
                 return self._send(400, {"error": str(exc)})

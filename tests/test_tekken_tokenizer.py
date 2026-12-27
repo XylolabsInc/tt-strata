@@ -106,11 +106,11 @@ def nemo_http(tekken, monkeypatch):
     host = SimpleNamespace(max_seq=2048, generate=Mock())
     response = Mock()
 
-    def send(messages, emitted_ids=None, **options):
+    def send(messages, emitted_ids=None, *, path="/v1/chat/completions", **options):
         def make_server(address, handler):
             request = handler.__new__(handler)
             body = json.dumps({"messages": messages, **options}).encode()
-            request.path = "/v1/chat/completions"
+            request.path = path
             request.headers = {"Content-Length": str(len(body))}
             request.rfile = BytesIO(body)
             request._send = response
@@ -246,10 +246,50 @@ def test_nemochonk_rejects_unmatched_tool_results(nemo_http, results):
     host.generate.assert_not_called()
 
 
+@pytest.mark.parametrize("role", ["system", "user", "assistant", "tool"])
+@pytest.mark.parametrize("field", ["prefix", "content"])
+def test_nemochonk_null_message_fields_use_the_default(nemo_http, role, field):
+    send, tok, host = nemo_http
+    messages = [
+        {"role": "system", "content": "Be brief"},
+        {"role": "user", "content": "Check both."},
+        {**_tool_turn(), "content": ""},
+        *_result_turns(),
+    ]
+    baseline = [
+        {**message, "content": ""} if field == "content" and message["role"] == role else message
+        for message in messages
+    ]
+    nullable = [{**message, field: None} if message["role"] == role else message for message in baseline]
+    assert send(baseline, [tok.eos_id], tools=TOOLS)[0] == 200
+    expected = host.generate.call_args.args[0]
+    code, body = send(nullable, [tok.eos_id], tools=TOOLS)
+    assert code == 200, body
+    assert host.generate.call_args.args[0] == expected
+
+
+def test_nemochonk_null_continue_final_message_uses_the_default(nemo_http):
+    send, tok, host = nemo_http
+    messages = [{"role": "user", "content": "Hi"}]
+    assert send(messages, [tok.eos_id])[0] == 200
+    expected = host.generate.call_args.args[0]
+    assert send(messages, [tok.eos_id], continue_final_message=None)[0] == 200
+    assert host.generate.call_args.args[0] == expected
+
+
+def test_nemochonk_null_completion_prompt_uses_the_default(nemo_http):
+    send, tok, host = nemo_http
+    path = "/v1/completions"
+    assert send([], [tok.eos_id], path=path)[0] == 200
+    expected = host.generate.call_args.args[0]
+    assert send([], [tok.eos_id], path=path, prompt=None)[0] == 200
+    assert host.generate.call_args.args[0] == expected
+
+
 def test_nemochonk_http_continues_plain_and_open_thinking_assistant_prefixes(nemo_http):
     send, tok, host = nemo_http
     user = {"role": "user", "content": "Hi"}
-    turns = [user, {"role": "assistant", "content": "The answer is   "}]
+    turns = [user, {"role": "assistant", "content": "The answer is   ", "prefix": None}]
     assert send(turns, [tok.eos_id], continue_final_message=True)[0] == 200
     prompt = host.generate.call_args.args[0]
     assert tok.decode(prompt).endswith("[/INST]The answer is")
