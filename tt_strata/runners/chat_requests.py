@@ -30,15 +30,14 @@ def read_request(reader, content_length: str | None) -> dict:
     request = json.loads(raw.decode("utf-8"))
     if not isinstance(request, dict):
         raise TypeError("Expected a JSON request object")
-    if "model" in request:
-        model = request["model"]
+    if (model := request.get("model")) is not None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a nonempty UTF-8 string")
         try:
             model.encode("utf-8")
         except UnicodeError as exc:
             raise ValueError("model must be a nonempty UTF-8 string") from exc
-    if "prompt" in request and not isinstance(request["prompt"], str):
+    if (prompt := request.get("prompt")) is not None and not isinstance(prompt, str):
         raise ValueError("prompt must be a string")
     _check_json(request, "Request")
     return request
@@ -53,9 +52,10 @@ def _check_json(value, path: str) -> None:
 
 def request_max_tokens(request: dict, default: int) -> int:
     for name in ("max_tokens", "max_completion_tokens"):
-        if name in request and (type(request[name]) is not int or request[name] < 1):
+        value = request.get(name)
+        if value is not None and (type(value) is not int or value < 1):
             raise ValueError(f"{name} must be a positive integer")
-    return request.get("max_tokens", request.get("max_completion_tokens", default))
+    return request.get("max_tokens") or request.get("max_completion_tokens") or default
 
 
 def completion_budget(prompt_tokens: int, context_limit: int, max_tokens: int) -> int:
@@ -69,7 +69,9 @@ def completion_budget(prompt_tokens: int, context_limit: int, max_tokens: int) -
 
 
 def template_options(request: dict, *, supports_depth: bool = False) -> dict:
-    options = request.get("chat_template_kwargs", {})
+    options = request.get("chat_template_kwargs")
+    if options is None:
+        return {}
     if not isinstance(options, dict):
         raise TypeError("chat_template_kwargs must be an object")
     if not supports_depth and "depth" in options:
@@ -90,10 +92,13 @@ def request_effort(request: dict, options: dict, choices: tuple[str, ...], *, nu
 
 
 def request_thinking(request: dict, options: dict, *, default: bool) -> bool:
+    thinking = default
     for path, fields in (("enable_thinking", request), ("chat_template_kwargs.enable_thinking", options)):
-        if "enable_thinking" in fields and type(fields["enable_thinking"]) is not bool:
-            raise ValueError(f"{path} must be a boolean")
-    return options.get("enable_thinking", request.get("enable_thinking", default))
+        if (value := fields.get("enable_thinking")) is not None:
+            if type(value) is not bool:
+                raise ValueError(f"{path} must be a boolean")
+            thinking = value
+    return thinking
 
 
 def tool_arguments(value, path: str) -> dict:
@@ -173,7 +178,8 @@ def template_ids(
 
 def request_messages(request: dict, *, default_prompt: str | None = None, thinking_parts: bool = False) -> list[dict]:
     if "messages" not in request and default_prompt is not None:
-        return [{"role": "user", "content": request.get("prompt", default_prompt)}]
+        prompt = request.get("prompt")
+        return [{"role": "user", "content": default_prompt if prompt is None else prompt}]
     messages = request.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ValueError("Expected a nonempty array of message objects in messages")

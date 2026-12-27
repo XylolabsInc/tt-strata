@@ -210,6 +210,47 @@ def test_bad_request_gets_a_clear_400_before_generation(chat_http, payload, fiel
     host.generate.assert_not_called()
 
 
+@pytest.mark.parametrize(("null_fields", "given_fields"), [
+    ({"max_tokens": None}, {"max_completion_tokens": 3}),
+    ({"max_completion_tokens": None}, {"max_tokens": 2}),
+    ({"chat_template_kwargs": None}, {}),
+    ({"enable_thinking": None}, {}),
+    ({"chat_template_kwargs": {"enable_thinking": None}}, {"enable_thinking": True}),
+    ({"model": None}, {}),
+    ({"prompt": None}, {}),
+    ({key: None for key in ("tools", "tool_choice", "stream", "stop", "temperature", "top_p", "n")}, {}),
+])
+def test_optional_null_fields_match_omission(chat_http, null_fields, given_fields):
+    send, host, _ = chat_http
+    request = {"messages": [{"role": "user", "content": "Hi"}], **given_fields}
+    assert send(request)[0] == 200
+    generation = host.generate.call_args
+    code, _, body = send({**request, **null_fields})
+    assert code == 200, body
+    assert host.generate.call_args == generation
+
+
+@pytest.mark.parametrize("chat_http", ["deepseek", "ling"], indirect=True)
+def test_null_template_thinking_keeps_the_top_level_switch(chat_http):
+    send, _, server = chat_http
+    status, _, body = send({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "enable_thinking": True,
+        "chat_template_kwargs": {"enable_thinking": None},
+    })
+    assert status == 200, body
+    assert server.tokenizer.apply_chat_template.call_args.kwargs["enable_thinking"] is True
+
+
+@pytest.mark.parametrize("chat_http", ["deepseek", "ling", "intellect4"], indirect=True)
+def test_null_legacy_prompt_uses_default(chat_http):
+    send, host, _ = chat_http
+    assert send({})[0] == 200
+    expected = host.generate.call_args
+    assert send({"prompt": None})[0] == 200
+    assert host.generate.call_args == expected
+
+
 def test_server_caps_generation_to_remaining_positions(chat_http):
     send, host, _ = chat_http
     host.prompt_tokens = host.max_seq - 1
