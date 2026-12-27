@@ -35,7 +35,7 @@ The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning 
 sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.1.4 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.5 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --torch-backend cpu -e ".[quant]"
@@ -59,6 +59,8 @@ tt-model check "Say hello in one sentence."
 ```
 
 `pull` gets the scripts. The first `serve` downloads the model and packs it; the packed copy takes about 260 GB of disk space. The [Models](#models) table lists the other bundles and, if you want to do these steps yourself, the packers and runners. Each explains its options with `--help`. [DEVELOPMENT.md](DEVELOPMENT.md) describes the code and its tests.
+
+Download the bundle again to get the v0.1.5 chat fixes. [Changelog](CHANGELOG.md)
 
 ## Results
 
@@ -119,8 +121,8 @@ NemoChonk-Flash splits every expert over the four chips, so all four work on eac
 | Ling-3.2-flash | `pack_ling32_flash` | `ling32_flash_runner` | [bundle](https://huggingface.co/Xylolabs/Ling-3.2-flash-Strata-tt-model), [store](https://huggingface.co/Xylolabs/Ling-3.2-flash-Strata) |
 | Qwen3.8-Flash-Next | `pack_qwen38_full` | `qwen38_runner` | [bundle](https://huggingface.co/Xylolabs/Qwen3.8-Flash-Next-Strata-tt-model) |
 | GLM-5.3-Flash, hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | [GLM bundle](https://huggingface.co/Xylolabs/GLM-5.3-Flash-Strata-tt-model), [hydra bundle](https://huggingface.co/Xylolabs/hydra-1-flash-Strata-tt-model) |
-| NemoChonk-Flash-422B-A24B-Preview | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile gdp_bfp8` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
-| NemoChonk-Nano-95B-A7B-Preview | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Strata-tt-model) |
+| Mistral 5 Flash Preview (NemoChonk-Flash-422B-A24B-Preview) | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile gdp_bfp8` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
+| Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview) | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Strata-tt-model) |
 | DeepSeek-V4.1-Flash-1214 | `pack_deepseek_v41` | `deepseek_v41_runner` | [bundle](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Strata-tt-model), [store](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Strata) |
 | INTELLECT-4 | `pack_intellect4` | `intellect4_runner` | [bundle](https://huggingface.co/Xylolabs/INTELLECT-4-Strata-tt-model) |
 | Muse-Glimmer-1.5-30B | `pack_muse_glimmer` | `glimmer_runner` | [bundle](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-Strata-tt-model) |
@@ -132,6 +134,9 @@ The NemoChonk-Flash packer requires `--rtn` to pack experts from upstream weight
 calibrated experts. [Calibration guide](docs/calibration.md)
 
 ### NemoChonk request limits
+
+The Tekken v15 chat endpoint is text-only. End the history with a user message.
+Set `reasoning_effort` to `low`, `high` or `max`. The default is `high`.
 
 The Nano and Flash DSA prefill takes 1 to 2,048 tokens, up to the configured `--max-seq`.
 The prompt count includes the chat template and any special tokens. Decode positions are zero-based and must
