@@ -57,7 +57,7 @@ def test_trace_startup_keeps_the_error_and_closes_once(monkeypatch, tmp_path, mo
         model_args = ["--mode", "serve"] if model == "glimmer" else ["--serve", "--bf16-embedding"]
         host_name, store_name = (("GlimmerStrataHost", "GlimmerStore") if model == "glimmer"
                                  else ("Ling32FlashHost", "Ling32FlashStore"))
-        tokenizer = SimpleNamespace(eos_token_id=None)
+        tokenizer = SimpleNamespace(eos_token_id=None, convert_tokens_to_ids=Mock(return_value=[200022, 200023, 200007]))
         loader = Mock(return_value=tokenizer)
         monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=loader)))
         monkeypatch.setattr(module, host_name, load)
