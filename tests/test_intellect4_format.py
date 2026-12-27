@@ -256,3 +256,20 @@ def test_server_rejects_invalid_or_oversized_requests(server, invalid, field):
     assert status == 400
     assert field in data["error"]
     assert model.prompts == []
+
+
+@pytest.mark.parametrize(("schema", "field"), [
+    ({"properties": {"x": {"type": [{}]}}}, "properties.x.type"),
+    ({"properties": {"x": {"anyOf": [{"type": "string"}, {"type": "broken"}]}}}, "anyOf[1].type"),
+    ({"properties": []}, "properties"),
+    ({"required": [False]}, "required"),
+])
+def test_server_rejects_invalid_tool_schema_before_generation(server, schema, field):
+    model, request = server
+    model.emissions = [1]
+    status, data = request({"prompt": "hello", "tools": [{"type": "function", "function": {
+        "name": "run", "parameters": schema,
+    }}]})
+    assert status == 400
+    assert field in data["error"]
+    assert model.prompts == []

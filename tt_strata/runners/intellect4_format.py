@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
+from .chat_requests import validate_tools
 from .generation_config import load_stop_ids
 
 BOS = "<｜begin▁of▁sentence｜>"
@@ -155,8 +156,7 @@ class Intellect4Format:
     ) -> list[int]:
         if not isinstance(messages, list) or not messages or any(not isinstance(m, Mapping) for m in messages):
             raise ValueError("Expected a nonempty array of message objects")
-        if tools is not None and (not isinstance(tools, list) or any(not isinstance(t, Mapping) for t in tools)):
-            raise ValueError("Expected an array of tool definitions")
+        validate_tools(tools)
         budget = _depth_budget(depth)
         ids = [self.bos]
 
