@@ -17,6 +17,7 @@ from .trace_stats import out_of_dram, trace_stats
 
 
 _MCKP_CAPTURE_ATTEMPTS = 5  # Gate/up and down can each downgrade twice before a capture succeeds.
+_MCKP_PARITY_ROUNDS = 3  # Each round has two decode steps, leaving a round for replay after four downgrades.
 
 
 def window_pages(max_seq, window, trace):
@@ -432,7 +433,7 @@ class CompressedDecode:
                 first = eager(prefill(prompt), len(prompt))
                 expected = first, eager(first, len(prompt) + 1)
                 before = self._trace_replays
-                for _ in range(_MCKP_CAPTURE_ATTEMPTS):
+                for _ in range(_MCKP_PARITY_ROUNDS):
                     # Recreate both the prefill and its cache after a capture downgrade.
                     self.begin_prompt()
                     reset()

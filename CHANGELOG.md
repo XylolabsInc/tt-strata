@@ -8,6 +8,7 @@
 - Clear GLM trace state when ending a capture fails and resume eager decode
   once the queue is out of capture.
 - Discard the per-shape unpack choice when an eager stock enqueue fails.
+- Limit compressed-decode prompt parity to three warm-up rounds.
 - Report overflowing prefill buckets before dispatching expert kernels.
 - Initialize the down accumulator for experts with only a tail.
 - Keep prefill down writes contiguous on uneven EP worker splits.

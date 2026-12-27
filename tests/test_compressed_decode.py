@@ -291,7 +291,8 @@ def test_warm_rejects_missing_or_wrong_replay_after_downgrade(tt, monkeypatch, c
     assert stats["trace_replays"] == 0 and not stats["trace"]
     assert tt.events.count("replay") == 1 + int(bad_replay)
     if not bad_replay:
-        assert tt.events.count("begin") == 1 + 2 * cd._MCKP_CAPTURE_ATTEMPTS
+        assert tt.events.count("prefill") == 4  # One baseline and three replay rounds.
+        assert tt.events.count("begin") == 7  # One width check and two attempts per round.
     message = "replay disagrees with eager" if bad_replay else "decode did not replay its trace"
     assert message in capsys.readouterr().out
 
