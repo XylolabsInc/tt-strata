@@ -345,6 +345,7 @@ def observe_programs(dev, records, link_only, watcher_size=False, *, output_hook
             (trits,) = markers
             cbs = sum(cb.total_size for cb in program.cbs)
             ctas = [list(k.compile_time_args) for k in program.kernels]
+            fast_mode = (ctas[2][-1] if "#define STRATA_MCKP_FAST 1" in str(program.kernels[2].kernel_source) else 0)
             if tag in ("STRATA_BMGU_READER", "STRATA_BMDN_READER"):
                 config = program.kernels[2].config
                 assert config.fp32_dest_acc_en and config.dst_full_sync_en
@@ -360,7 +361,7 @@ def observe_programs(dev, records, link_only, watcher_size=False, *, output_hook
             if first:
                 seen.add(key)
                 view = ttnn.get_memory_view(dev, ttnn.BufferType.L1)
-                row = dict(role=tag, trits=trits, cb_bytes=cbs, compile_args=ctas,
+                row = dict(role=tag, trits=trits, fast_mode=fast_mode, cb_bytes=cbs, compile_args=ctas,
                            l1_total=view.total_bytes_per_bank, l1_live=view.total_bytes_allocated_per_bank,
                            l1_free=view.largest_contiguous_bytes_free_per_bank)
                 records.append(row)
@@ -524,6 +525,8 @@ def capture(args):
         raise ValueError("Watcher sizing needs link-only mode 1 with Watcher and hardware code generation")
     if args.clock_ticks and (args.chips != 1 or args.replays == 0 or args.link_only):
         raise ValueError("device-clock timing needs one chip and trace replays")
+    if args.exercise_fast_mckp and simulator not in ("libttsim_bh.so", "libttsim_bh_x4.so"):
+        raise ValueError("the forced fast selector is a simulator qualification option")
     if args.mode and args.layer not in SAMPLES[args.model]:
         raise ValueError("choose one of the preflight layers")
     prefix = args.store / "experts" / f"layer_{args.layer:02d}.mckp"
@@ -545,6 +548,17 @@ def capture(args):
              native_layer(dev, image))
         layout = require_layout(P, args.model, args.layer, args.mode)
         require_device_codecs(P, image, rank=args.rank if args.chips == 1 else None)
+        if args.exercise_fast_mckp:
+            from tt_strata.kernels.mckp_dispatch import ModeSelector
+
+            # These released runners have no fast selector. Exercise a
+            # qualified EP4 selector here without changing runner eligibility.
+            routed = {int(code) for table in image.arrays[1::2]
+                      for code in np.unique(table.view("<u4")[..., 0])} - {trit.SKIP}
+            P.setdefault("routed_codecs", routed)
+            selector = ModeSelector("glm53", "ep", 4)
+            selector.attach(P)
+            assert P.get("fast_mckp_selector") is selector, "fast expert unpack did not opt in"
         h128 = moe.fwht128_matrix(dev)
         if args.clock_ticks:
             clock = DeviceClock(dev)
@@ -561,6 +575,10 @@ def capture(args):
                 np.savez(args.out / f"{name}.npz", **arrays)
                 cases[name] = summary
         require_program_mode(programs, parts=layout["parts"])
+        if args.exercise_fast_mckp:
+            roles = {program["role"] for program in programs}
+            fast = {program["role"] for program in programs if program["fast_mode"]}
+            assert roles == fast, f"missing fast launches for {sorted(roles - fast)}"
         (args.out / "receipt.json").write_text(json.dumps(
             dict(model=args.model, layer=args.layer, mode=args.mode, ranks=args.chips,
                  layout=layout, programs=programs, cases=cases),
@@ -1206,6 +1224,8 @@ def main():
     p.add_argument("--link-only", action="store_true")
     p.add_argument("--silicon", action="store_true")
     p.add_argument("--watcher-size", action="store_true")
+    p.add_argument("--exercise-fast-mckp", action="store_true",
+                   help="use an eligible EP4 fast selector on the simulator fixture")
     p.set_defaults(callback=capture)
     p = sub.add_parser("compare")
     p.add_argument("--old", nargs="+", required=True, type=Path)
