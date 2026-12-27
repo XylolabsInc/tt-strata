@@ -90,31 +90,81 @@ def test_v15_chat_encodes_assistant_thinking(tekken, assistant):
     assert tok.decode(ids).endswith("[INST]One?[/INST][THINK] Wait. [/THINK]Two.</s>[INST]Three?[/INST]")
 
 
-def test_nemochonk_http_separates_thinking_by_token_id(tekken, monkeypatch):
+@pytest.fixture
+def nemo_http(tekken, monkeypatch):
     from tt_strata.runners import nemochonk_runner
 
     tok = TekkenV15Tokenizer(tekken)
-    ids = [34, *tok.encode("Think."), 35, *tok.encode("Answer [THINK]."), tok.eos_id]
-    host = SimpleNamespace(max_seq=256, generate=Mock(return_value=(ids, {})))
+    host = SimpleNamespace(max_seq=256, generate=Mock())
     response = Mock()
 
-    def make_server(address, handler):
-        request = handler.__new__(handler)
-        body = b'{"messages":[{"role":"user","content":"Hi"}]}'
-        request.path = "/v1/chat/completions"
-        request.headers = {"Content-Length": str(len(body))}
-        request.rfile = BytesIO(body)
-        request._send = response
-        return SimpleNamespace(serve_forever=request.do_POST)
+    def send(messages, emitted_ids=None, **options):
+        def make_server(address, handler):
+            request = handler.__new__(handler)
+            body = json.dumps({"messages": messages, **options}).encode()
+            request.path = "/v1/chat/completions"
+            request.headers = {"Content-Length": str(len(body))}
+            request.rfile = BytesIO(body)
+            request._send = response
+            return SimpleNamespace(serve_forever=request.do_POST)
 
-    monkeypatch.setattr(nemochonk_runner, "ThreadingHTTPServer", make_server)
-    nemochonk_runner.run_server(host, tok, "test", "localhost", 0)
-    status, body = response.call_args.args
+        host.generate.return_value = (emitted_ids, {})
+        monkeypatch.setattr(nemochonk_runner, "ThreadingHTTPServer", make_server)
+        nemochonk_runner.run_server(host, tok, "test", "localhost", 0)
+        return response.call_args.args
+
+    return send, tok, host
+
+
+def test_nemochonk_http_separates_thinking_by_token_id(nemo_http):
+    send, tok, _ = nemo_http
+    ids = [34, *tok.encode("Think."), 35, *tok.encode("Answer [THINK]."), tok.eos_id]
+    status, body = send([{"role": "user", "content": "Hi"}], ids)
     assert status == 200
     assert body["choices"][0]["message"] == {
         "role": "assistant", "content": "Answer [THINK].", "reasoning_content": "Think.",
     }
     assert tok.parse_chat([34, *tok.encode("still thinking")])["reasoning_content"] == "still thinking"
+
+
+def test_nemochonk_keeps_one_wrapper_per_system_message(tekken):
+    tok = TekkenV15Tokenizer(tekken)
+    messages = [{"role": "system", "content": "Use metric."}, {"role": "system", "content": "Use commas."},
+                {"role": "user", "content": "Hi"}]
+    assert tok.decode(tok.encode_messages(messages)).startswith(
+        "<s>[SYSTEM_PROMPT]Use metric.[/SYSTEM_PROMPT][SYSTEM_PROMPT]Use commas.[/SYSTEM_PROMPT][MODEL_SETTINGS]"
+    )
+
+
+@pytest.mark.parametrize(("roles", "field"), [
+    (["user", "assistant", "system", "user"], "system message cannot follow"),
+    (["user", "assistant"], "end with a user"),
+    (["user", "tool", "user"], "Unsupported NemoChonk chat role"),
+])
+def test_invalid_nemochonk_role_order_returns_400(nemo_http, roles, field):
+    send, _, host = nemo_http
+    status, body = send([{"role": role, "content": "Hi"} for role in roles])
+    assert status == 400 and field in body["error"]
+    host.generate.assert_not_called()
+
+
+def test_nemochonk_system_and_thinking_match_the_live_maker():
+    asset = os.environ.get("NEMOCHONK_TOKENIZER")
+    if not asset:
+        pytest.skip("Set NEMOCHONK_TOKENIZER to the maker's tekken.json")
+    request = pytest.importorskip("mistral_common.protocol.instruct.request")
+    mistral = pytest.importorskip("mistral_common.tokens.tokenizers.mistral")
+    maker = mistral.MistralTokenizer.from_file(asset)
+    tok = TekkenV15Tokenizer(asset)
+    messages = [
+        {"role": "system", "content": "Use metric."}, {"role": "system", "content": "Use commas."},
+        {"role": "user", "content": "가방에는 뭐가 들어 있나요?"},
+        {"role": "assistant", "reasoning_content": " Sort the bag. ", "content": "핸드폰, 열쇠."},
+        {"role": "user", "content": [{"type": "text", "text": "Now"}, {"type": "text", "text": " count them."}]},
+    ]
+    for effort in (None, "low", "high", "max"):
+        chat_request = request.ChatCompletionRequest.from_openai(messages, reasoning_effort=effort)
+        assert tok.encode_messages(messages, reasoning_effort=effort) == maker.encode_chat_completion(chat_request).tokens
 
 
 def test_v15_chat_ids_match_the_published_tokenizer():

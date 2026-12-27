@@ -214,24 +214,36 @@ class TekkenV15Tokenizer:
             raise ValueError(f"Unsupported NemoChonk reasoning_effort {effort!r}")
         if not any(m.get("role") == "user" for m in messages):
             raise ValueError("NemoChonk chat needs a user message")
+        if messages[-1].get("role") != "user":
+            raise ValueError("NemoChonk text chat must end with a user message")
+        previous_role = None
+        for message in messages:
+            role = message.get("role")
+            if role not in ("system", "user", "assistant"):
+                raise ValueError(f"Unsupported NemoChonk chat role {role!r}")
+            if role == "system" and previous_role == "assistant":
+                raise ValueError("A NemoChonk system message cannot follow an assistant message")
+            if message.get("prefix", False) is not False:
+                raise ValueError("Assistant prefixes are unsupported in NemoChonk text chat")
+            previous_role = role
 
         ids = [self.bos_id]
         first_user = True
         for role, group in groupby(messages, key=lambda message: message.get("role")):
-            text = self._encode_chat_group(group)
             if role == "system":
-                ids.extend([self.sys_start, *text, self.sys_end])
-            elif role == "user":
+                for message in group:
+                    ids.extend([self.sys_start, *self._encode_chat_group([message]), self.sys_end])
+                continue
+            text = self._encode_chat_group(group)
+            if role == "user":
                 if first_user and effort is not None:
                     ids.append(self.special_str_to_id["[MODEL_SETTINGS]"])
                     ids.extend(self.encode(json.dumps({"reasoning_effort": effort})))
                     ids.append(self.special_str_to_id["[/MODEL_SETTINGS]"])
                 ids.extend([self.inst_start, *text, self.inst_end])
                 first_user = False
-            elif role == "assistant":
-                ids.extend([*text, self.eos_id])
             else:
-                raise ValueError(f"Unsupported NemoChonk chat role {role!r}")
+                ids.extend([*text, self.eos_id])
         return ids
 
     def parse_chat(self, ids: list[int]) -> dict:
@@ -1206,6 +1218,8 @@ def run_server(host: NemoChonkHost, tok: TekkenV15Tokenizer, model_name: str, bi
                     raise ValueError("NemoChonk chat in this runner supports text messages")
                 effort = request_effort(body, options, ("low", "high", "max"))
                 if is_chat:
+                    if body.get("continue_final_message", False) is not False:
+                        raise ValueError("Assistant prefixes are unsupported in NemoChonk text chat")
                     pids = tok.encode_messages(request_messages(body, thinking_parts=True), reasoning_effort=effort)
                 else:
                     if effort is not None:
