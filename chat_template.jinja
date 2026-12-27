@@ -4,8 +4,52 @@
     INTELLECT-4 has no assistant prefix. Use HF-style tojson (Unicode and input key order).
     Pass tool call arguments as objects if the host does not decode their JSON strings.
     A plain rendered string cannot distinguish a literal reserved token from a control token.
-    Such inputs need a host that tracks field boundaries and tokenizes field text separately.
+    Use the native renderer for inputs that contain reserved tokens as literal text.
 -#}
+{%- set reserved = (
+    '<｜begin▁of▁sentence｜> <｜end▁of▁sentence｜> <｜▁pad▁｜> '
+    ~ '<｜environment｜> </｜environment｜> <｜system｜> </｜system｜> <｜user｜> </｜user｜> '
+    ~ '<｜tool｜> </｜tool｜> <｜name｜> </｜name｜> <｜content｜> </｜content｜> '
+    ~ '<｜metadata｜> </｜metadata｜> <｜arg｜> </｜arg｜> <｜return｜> '
+    ~ '<｜fim▁hole｜> <｜fim▁begin｜> <｜fim▁end｜> <｜User｜> <｜Assistant｜> <|EOT|> '
+    ~ '<｜tool▁calls▁begin｜> <｜tool▁calls▁end｜> <｜tool▁call▁begin｜> <｜tool▁call▁end｜> '
+    ~ '<｜tool▁outputs▁begin｜> <｜tool▁outputs▁end｜> <｜tool▁output▁begin｜> <｜tool▁output▁end｜> <｜tool▁sep｜> '
+    ~ '<｜begin▁of▁repo▁name｜> <｜end▁of▁repo▁name｜> <｜begin▁of▁file▁name｜> <｜end▁of▁file▁name｜> '
+    ~ '<｜begin▁of▁file｜> <｜end▁of▁file｜> <think> </think> <｜place▁holder▁for▁copy｜> '
+    ~ '<｜place▁holder▁for▁pointer▁replace｜> ｜DSML｜ <｜begin▁sys｜> <｜end▁sys｜> <｜latest_reminder｜> '
+    ~ '<｜action｜> <｜query｜> <｜authority｜> <｜domain｜> <｜task｜> <｜political｜> <｜entity｜> '
+    ~ '<｜title｜> <｜safety｜> <｜answer｜> <｜search｜> <dsml: </dsml: <｜search▁begin｜> <｜search▁end｜> '
+    ~ '<｜extracted_url｜> <｜read_url｜> <｜end_of_query｜> <｜rl_image_pad｜> <｜rl_image_start｜> <｜image2｜> '
+    ~ '<｜/table>｜ <｜table｜> <｜/td｜> <｜td｜> <｜/tr｜> <｜tr｜> <｜/polygon｜> <｜polygon｜> '
+    ~ '<｜/point｜> <｜point｜> <｜/box｜> <｜box｜> <｜/ref｜> <｜ref｜> <｜image｜>'
+).split(' ') -%}
+{%- set literal_error = 'Literal reserved token in chat input. Use the native INTELLECT-4 renderer.' -%}
+{%- macro reject_numbered(value, prefix, suffix, first, last, padded=false) -%}
+    {%- for tail in value.split(prefix)[1:] -%}
+        {%- set parts = tail.split(suffix, 1) -%}
+        {%- set number = parts[0] | int(-1) -%}
+        {%- set digits = ('0000' ~ number)[-4:] if padded else number | string -%}
+        {%- if parts | length == 2 and first <= number <= last and parts[0] == digits -%}
+            {{- raise_exception(literal_error) -}}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- macro reject_reserved(value) -%}
+    {%- if value is string and ('<' in value or '｜DSML｜' in value) -%}
+        {%- for token in reserved if token in value -%}
+            {{- raise_exception(literal_error) -}}
+        {%- endfor -%}
+        {{- reject_numbered(value, '<｜place▁holder▁no▁', '｜>', 17, 799) -}}
+        {{- reject_numbered(value, '<|place_holder_mm_span_', '|>', 21, 435, true) -}}
+    {%- elif value is mapping -%}
+        {%- for key, item in value.items() -%}
+            {{- reject_reserved(key) ~ reject_reserved(item) -}}
+        {%- endfor -%}
+    {%- elif value is iterable and value is not string -%}
+        {%- for item in value -%}{{- reject_reserved(item) -}}{%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
 {%- macro field(tag, value) -%}
     {{- '<｜' ~ tag ~ '｜>' ~ value ~ '</｜' ~ tag ~ '｜>' -}}
 {%- endmacro -%}
@@ -14,12 +58,15 @@
     {%- if value is string -%}
         {{- value -}}
     {%- elif value is not none -%}
-        {%- for part in value -%}
-            {%- if part.type not in ['text', 'input_text', 'output_text'] -%}
-                {{- raise_exception('INTELLECT-4 supports only text content parts') -}}
-            {%- endif -%}
-            {{- part.text -}}
-        {%- endfor -%}
+        {%- set joined -%}
+            {%- for part in value -%}
+                {%- if part.type not in ['text', 'input_text', 'output_text'] -%}
+                    {{- raise_exception('INTELLECT-4 supports only text content parts') -}}
+                {%- endif -%}
+                {{- part.text -}}
+            {%- endfor -%}
+        {%- endset -%}
+        {{- reject_reserved(joined) ~ joined -}}
     {%- endif -%}
 {%- endmacro -%}
 {%- macro raw_or_json(value) -%}
@@ -85,6 +132,7 @@
     {{- raise_exception('Expected a nonempty messages array') -}}
 {%- endif -%}
 {%- set tools = tools or [] -%}
+{{- reject_reserved(messages) ~ reject_reserved(tools) -}}
 {%- set state = namespace(environment=false, calls=[], output_index=0) -%}
 {{- '<｜begin▁of▁sentence｜>' -}}
 {%- if messages[0].role not in ['system', 'developer'] and (tools or budget is not none) -%}

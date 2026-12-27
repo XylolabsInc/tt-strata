@@ -61,16 +61,17 @@ def _template_inputs(case):
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
 def test_template_ids(case, tokenizer):
-    pytest.importorskip("jinja2")
+    jinja2 = pytest.importorskip("jinja2")
     inputs = _template_inputs(case)
+    if case["literal_specials"]:
+        with pytest.raises(jinja2.TemplateError, match="native INTELLECT-4 renderer"):
+            tokenizer.apply_chat_template(**inputs, tokenize=False, add_generation_prompt=True)
+        return
     rendered = tokenizer.apply_chat_template(**inputs, tokenize=False, add_generation_prompt=True)
     assert rendered == tokenizer.decode(case["token_ids"], skip_special_tokens=False)
     ids = tokenizer.encode(rendered, add_special_tokens=False)
-    if case["literal_specials"]:
-        assert ids != case["token_ids"]
-    else:
-        assert ids == case["token_ids"]
-        assert tokenizer.apply_chat_template(**inputs, tokenize=True, return_dict=False) == ids
+    assert ids == case["token_ids"]
+    assert tokenizer.apply_chat_template(**inputs, tokenize=True, return_dict=False) == ids
 
 
 def _wire_calls(message):
