@@ -30,6 +30,7 @@ PACKER_ROLES = {
     "bh_glm53_mhc_collapse.cpp": ("MHC_COL_COMPUTE",),
     "bh_group_router_logits.cpp": ("STRATA_GRL_COMPUTE",),
     "bh_mla_prep_pack.cpp": ("STRATA_MLA_QROPE_COMPUTE", "STRATA_MLA_KV_COMPUTE"),
+    "bh_moe_scatter_mm.cpp": ("STRATA_SCATTER_MM_COMPUTE",),
     "strata_fwht128.cpp": ("STRATA_FWHT_COMPUTE",),
     "strata_moe_dn.cpp": ("STRATA_DN_COMPUTE",),
     "strata_moe_dn_bfp4_batch.cpp": ("STRATA_BDN_COMPUTE",),
@@ -377,6 +378,11 @@ EXCEPTIONS = {
             "cb_push_back(cb_x1,1)",
             "cb_push_back(cb_cos,1)",
             "cb_push_back(cb_sin,1)",
+        )),
+    ),
+    "bh_moe_scatter_mm.cpp": (
+        (NOC, (
+            "cb_push_back(cb_y,K_GRP)",
         )),
     ),
     "bh_rar_v2_reader.cpp": (

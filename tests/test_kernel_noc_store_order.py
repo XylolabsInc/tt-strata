@@ -203,6 +203,11 @@ EXCEPTIONS = {
             "noc_async_write_page(ROPE_OFF+1u,out_acc,rd+BF_TILE)",
         )),
     ),
+    "bh_moe_scatter_mm.cpp": (
+        (PACKER, (
+            "noc_async_write_page((rt0+lrt)*HT+ct,yo_acc,get_read_ptr(cb_out))",
+        )),
+    ),
     "bh_wide_io.cpp": (
         (PACKER, (
             "noc_async_write_tile(t,out,ptr+s*bytes)",

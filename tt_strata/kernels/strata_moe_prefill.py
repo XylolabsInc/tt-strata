@@ -23,6 +23,7 @@ import ttnn
 from tt_strata.format.mckp_metadata import BATCHED_MCKP_CODECS
 from tt_strata.format.tensix_format import CODEC_NAME
 from tt_strata.kernels import mckp_dispatch
+from tt_strata.kernels import scatter_mm_layout as sml
 from tt_strata.kernels import strata_moe as sm
 from tt_strata.kernels.strata_moe import _uses_trits
 from tt_strata.kernels.strata_moe_tp4i import mckp_bucket_capacity
@@ -352,7 +353,111 @@ def _down_bfp4_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
     return y_bkt
 
 
+def _scatter_add_buckets_mm(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int, max_buckets: int):
+    if not (
+        0 <= T <= t_pad <= sml.MAX_SCATTER_MM_T
+        and t_pad >= TILE
+        and t_pad % TILE == 0
+        and H >= TILE
+        and H % TILE == 0
+        and 1 <= max_buckets <= sml.MAX_SCATTER_MM_BUCKETS
+    ):
+        raise ValueError(
+            f"Invalid scatter_mm dimensions T={T}, t_pad={t_pad}, H={H}, max_buckets={max_buckets}"
+        )
+    dev = y_bkt.device()
+    ht = H // TILE
+    rt_cnt = t_pad // TILE
+    y_out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, t_pad, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    g = dev.compute_with_storage_grid_size()
+    plan = sml.plan_scatter_mm_work(ht, rt_cnt, int(g.x), int(g.y))
+    scr_pages = sml.scratch_pages(max_buckets)
+
+    read_accessors = _accessor_args(y_bkt, hdr, desc, bw)
+    write_accessors = _accessor_args(y_out)
+    key = (
+        "bh_moe_scatter_mm", id(dev), ht, rt_cnt, int(max_buckets),
+        int(g.x), int(g.y), plan.max_seg_rt, read_accessors, write_accessors,
+    )
+    prog = _PROGRAMS.get(key)
+    yb_a = y_bkt.buffer_address()
+    h_a = hdr.buffer_address()
+    d_a = desc.buffer_address()
+    bw_a = bw.buffer_address()
+    yo_a = y_out.buffer_address()
+    if prog is None:
+        cores = ttnn.CoreRangeSet([
+            ttnn.CoreRange(ttnn.CoreCoord(cw.x, cw.y), ttnn.CoreCoord(cw.x, cw.y))
+            for cw in plan.cores
+        ])
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, BF_TILE, sml.S_SLOTS),
+            _cb(cores, 1, ttnn.bfloat16, BF_TILE, 2 * sml.K_GRP),
+            _cb(cores, 2, ttnn.float32, FP32_TILE, plan.max_seg_rt),
+            _cb(cores, 10, ttnn.bfloat16, BF_TILE, sml.META_PAGES),
+            _cb(cores, 11, ttnn.uint32, sml.SCR_PAGE, scr_pages),
+            _cb(cores, 16, ttnn.bfloat16, BF_TILE, sml.OUT_PAGES),
+        ]
+        ct_r = [ht, int(max_buckets), int(scr_pages), *read_accessors]
+        ct_w = [ht, *write_accessors]
+        ct_c = [int(plan.max_seg_rt)]
+
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for cw in plan.cores:
+            rd[cw.x][cw.y] = [yb_a, h_a, d_a, bw_a, int(T), rt_cnt, cw.tile_start, cw.tile_count]
+            wr[cw.x][cw.y] = [yo_a, rt_cnt, cw.tile_start, cw.tile_count]
+            cp[cw.x][cw.y] = [rt_cnt, cw.tile_start, cw.tile_count]
+
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        utd = [ttnn.UnpackToDestMode.Default] * 64
+        utd[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        ccfg.unpack_to_dest_mode = utd
+
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("bh_moe_scatter_mm.cpp", "STRATA_SCATTER_MM_READER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_r, runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("bh_moe_scatter_mm.cpp", "STRATA_SCATTER_MM_WRITER"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_w, runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_source("bh_moe_scatter_mm.cpp", "STRATA_SCATTER_MM_COMPUTE"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores, compile_time_args=ct_c, runtime_args=cp,
+                    config=ccfg,
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+        for cw in plan.cores:
+            rd[cw.x][cw.y] = [yb_a, h_a, d_a, bw_a, int(T), rt_cnt, cw.tile_start, cw.tile_count]
+            wr[cw.x][cw.y] = [yo_a, rt_cnt, cw.tile_start, cw.tile_count]
+
+    ttnn.generic_op([y_bkt, hdr, desc, bw, y_out], prog)
+    return y_out
+
+
 def _scatter_add_buckets(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int, max_buckets: int):
+    if os.environ.get("STRATA_MATMUL_SCATTER", "0") == "1":
+        return _scatter_add_buckets_mm(y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets)
     dev = y_bkt.device()
     ht = H // TILE
     y_out = ttnn.allocate_tensor_on_device(

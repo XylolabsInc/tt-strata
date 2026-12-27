@@ -5,6 +5,9 @@
 
 ## Unreleased
 
+- Add prefill expert results to their token rows on the matrix engine with
+  `STRATA_MATMUL_SCATTER=1`. It takes blocks of up to 2,048 tokens. The software
+  loop stays the default.
 - Clear GLM trace state when ending a capture fails and resume eager decode
   once the queue is out of capture.
 - Discard the per-shape unpack choice when an eager stock enqueue fails.
