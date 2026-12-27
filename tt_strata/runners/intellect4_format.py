@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
-from .chat_requests import template_options, tool_arguments, validate_tools
+from .chat_requests import JSON_TYPES, schema_types, template_options, tool_arguments, validate_tools
 from .generation_config import load_stop_ids
 
 BOS = "<｜begin▁of▁sentence｜>"
@@ -83,31 +83,8 @@ def _raw_or_json(value) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
-def _allowed_types(schema) -> set[str] | None:
-    if not isinstance(schema, Mapping):
-        return None
-    declared = schema.get("type")
-    if isinstance(declared, str):
-        return {declared}
-    if isinstance(declared, list):
-        return set(declared)
-    options = schema.get("anyOf") or schema.get("oneOf")
-    if not isinstance(options, list) or not options:
-        return None
-    allowed = set()
-    for option in options:
-        types = _allowed_types(option)
-        if types is None:
-            return None
-        allowed.update(types)
-    return allowed
-
-
-_JSON_TYPES = {type(None): "null", bool: "boolean", int: "integer", float: "number", list: "array", dict: "object"}
-
-
 def _read_argument(value: str, schema):
-    allowed = _allowed_types(schema)
+    allowed = schema_types(schema)
     if schema is None or allowed == {"string"}:
         return value
     try:
@@ -116,7 +93,7 @@ def _read_argument(value: str, schema):
         return value
     if allowed is None or "string" not in allowed:
         return decoded
-    kind = _JSON_TYPES.get(type(decoded))
+    kind = JSON_TYPES.get(type(decoded))
     if kind in allowed or (kind == "integer" and "number" in allowed):
         return decoded
     return value

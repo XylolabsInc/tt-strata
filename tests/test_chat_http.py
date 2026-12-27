@@ -14,7 +14,11 @@ import pytest
 def chat_http(request, monkeypatch):
     pytest.importorskip("jinja2")
     from tt_strata.runners import (
-        deepseek_v41_runner, glimmer_runner, intellect4_runner, nemochonk_runner, server_stop,
+        deepseek_v41_runner,
+        glimmer_runner,
+        intellect4_runner,
+        nemochonk_runner,
+        server_stop,
     )
 
     def make_server(address, handler):
@@ -36,6 +40,8 @@ def chat_http(request, monkeypatch):
         return [42] * host.prompt_tokens
 
     tok = Mock(eos_token_id=1, eos_id=2, decode=Mock(return_value="answer"))
+    tok.parse_chat.return_value = {"role": "assistant", "content": "answer", "reasoning_content": None}
+    tok.convert_tokens_to_ids.return_value = [200022, 200023, 200007]
     tok.apply_chat_template.side_effect = tok.encode_messages.side_effect = prompt_ids
     chat = Mock(render=Mock(side_effect=prompt_ids), parse=Mock(return_value=({"content": "answer"}, "length")))
     host.generate.side_effect = lambda ids, **kwargs: ([42], {"prompt_tokens": len(ids), "gen_tokens": 1})

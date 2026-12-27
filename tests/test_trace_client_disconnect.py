@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-from io import BytesIO
 import json
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -56,5 +56,6 @@ def test_disconnect_releases_trace_before_the_next_request(monkeypatch):
     monkeypatch.setattr(server_stop, "serve", serve)
     monkeypatch.setattr(glimmer_runner, "_chat_ids", lambda tok, msgs, **_: [int(msgs[0]["content"])])
     host = SimpleNamespace(generate=generate, release_trace=release, max_seq=64)
-    glimmer_runner.run_server(host, SimpleNamespace(decode=lambda *a, **kw: "text"), set(), "test", "localhost", 0)
+    tokenizer = SimpleNamespace(decode=lambda *a, **kw: "text", convert_tokens_to_ids=lambda _: [200022, 200023, 200007])
+    glimmer_runner.run_server(host, tokenizer, set(), "test", "localhost", 0)
     assert events == [("decode", 1), ("release", 1), ("send", 1), ("decode", 2), ("release", 2), ("send", 2)]

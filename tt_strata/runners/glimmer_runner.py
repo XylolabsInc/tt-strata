@@ -17,23 +17,32 @@ Runs 100% on-NPU across 4-chip Blackhole `P300x2` (TP4+EP4) OR single-chip `p300
 from __future__ import annotations
 
 import argparse
-from http.server import BaseHTTPRequestHandler
 import json
 import math
 import os
-from pathlib import Path
 import threading
 import time
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
-from . import paths as _paths, server_stop, server_warmup
+from . import paths as _paths
+from . import server_stop, server_warmup
 from .chat_requests import (
-    REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens, request_messages,
-    template_options, validate_tools,
+    REQUEST_ERRORS,
+    completion_budget,
+    normalize_tool_history,
+    read_request,
+    request_effort,
+    request_max_tokens,
+    request_messages,
+    template_options,
+    validate_tools,
 )
 from .generation_config import load_stop_ids
+from .glimmer_format import GlimmerReply, check_tool_names
 from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_pieces, warm_up_steps
 from .trace_stats import out_of_dram, trace_stats
 
@@ -936,6 +945,7 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
 
     lock = threading.Lock()
     request_errors = (*REQUEST_ERRORS, TemplateError)
+    reply = GlimmerReply(tok)
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, obj: dict):
@@ -965,12 +975,11 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
                 msgs = request_messages(body)
                 max_toks = request_max_tokens(body, 128)
                 tools = body.get("tools")
-                validate_tools(tools)
-                if tools or any(message.get("tool_calls") or message["role"] == "tool" for message in msgs):
-                    raise ValueError("Muse-Glimmer tool calling is unavailable in this runner")
+                functions = validate_tools(tools, namespaces=True)
+                check_tool_names(functions)
                 effort = request_effort(body, template_options(body), ("low", "medium", "high", "xhigh"))
                 options = {} if effort is None else {"reasoning_effort": effort}
-                pids = _chat_ids(tok, msgs, **options)
+                pids = _chat_ids(tok, normalize_tool_history(msgs), tools=tools, **options)
                 max_toks = completion_budget(len(pids), host.max_seq, max_toks)
             except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
@@ -979,15 +988,14 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
                     gids, stats = host.generate(pids, max_new_tokens=max_toks, eos_ids=eos)
             if not ready:
                 return self._send(503, {"error": "decoder unavailable"})
-            text = tok.decode(gids, skip_special_tokens=True)
-            finish = "stop" if gids and gids[-1] in eos else "length"
+            message, finish = reply.parse(gids, eos, functions)
             self._send(
                 200,
                 {
                     "id": f"chatcmpl-{int(time.time())}",
                     "object": "chat.completion",
                     "model": model_name,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
+                    "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                     "usage": {"prompt_tokens": stats["prompt_tokens"], "completion_tokens": stats["gen_tokens"], "total_tokens": stats["prompt_tokens"] + stats["gen_tokens"]},
                     "timings": stats,
                 },
