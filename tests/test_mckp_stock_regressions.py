@@ -50,3 +50,27 @@ def test_bucketer_rejects_an_800_bucket_request(device):
     packed = dict(E=576, E_loc=576, banks=8, gu_meta=meta)
     with pytest.raises(ValueError, match=r"rank 0 needs 800 expert buckets, capacity is 768"):
         prefill.bucket_local_experts(ids, weights, packed, T=512, k=16, max_buckets=768)
+
+
+def test_decode_tail_only_overwrites_previous_cb_contents(device):
+    H, I = 1024, 256
+    for codec in (CODEC_S2K, CODEC_S3K):
+        codes = torch.full((H, I), (1 << codec) - 1, dtype=torch.uint8)
+        scales = torch.ones(H, I // 64, dtype=torch.bfloat16)
+        gate = dict(codec=codec, q=torch.zeros(2 * I, H, dtype=torch.uint8),
+                    scales=torch.ones(2 * I, H // 64, dtype=torch.bfloat16))
+        packed = moe.pack_layer(device, [gate], [dict(codec=codec, q=codes, scales=scales)],
+                                torch.ones(1, I, dtype=torch.bfloat16), H=H, I=I, gu_ps=1, dn_cpb=4)
+        ids = upload(device, torch.zeros((1, 1, 1, 32), dtype=torch.int32), dtype=ttnn.uint16, l1=True)
+        for value in (1.0, 0.0, 0.0):
+            h = upload(device, torch.full((1, 1, 1, I), value, dtype=torch.bfloat16), tiled=True, l1=True)
+            result = moe.down(h, packed, ids, 1)
+            words = ttnn.to_torch(result)
+            assert torch.isfinite(words).all()
+            assert bool(torch.count_nonzero(words)) is bool(value), f"codec={codec}, input={value}"
+            ttnn.deallocate(result)
+            ttnn.deallocate(h)
+        ttnn.deallocate(ids)
+        for tensor in packed.values():
+            if isinstance(tensor, ttnn.Tensor):
+                ttnn.deallocate(tensor)

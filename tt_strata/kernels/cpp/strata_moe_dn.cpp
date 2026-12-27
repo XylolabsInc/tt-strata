@@ -1144,7 +1144,7 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_reconfig_l1_acc(1);
+                    pack_reconfig_l1_acc(N_FULL16 != 0u ? 1 : 0);
                     pack_tile<true>(0, cb_d, c);
                     pack_reconfig_l1_acc(0);
                     tile_regs_release();
@@ -1167,7 +1167,7 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_reconfig_l1_acc(1);
+                    pack_reconfig_l1_acc(N_FULL16 != 0u ? 1 : 0);
                     pack_tile<true>(0, cb_d, c);
                     pack_reconfig_l1_acc(0);
                     tile_regs_release();
@@ -1272,7 +1272,7 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_reconfig_l1_acc(1);
+                    pack_reconfig_l1_acc(first_q ? 0 : 1);
                     pack_tile<true>(0, cb_d, c);
                     pack_reconfig_l1_acc(0);
                     tile_regs_release();
@@ -1296,7 +1296,7 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_reconfig_l1_acc(1);
+                    pack_reconfig_l1_acc(first_q ? 0 : 1);
                     pack_tile<true>(0, cb_d, c);
                     pack_reconfig_l1_acc(0);
                     tile_regs_release();

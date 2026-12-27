@@ -6,6 +6,7 @@
 ## Unreleased
 
 - Report overflowing prefill buckets before dispatching expert kernels.
+- Initialize the down accumulator for experts with only a tail.
 
 ## v0.1.5
 
