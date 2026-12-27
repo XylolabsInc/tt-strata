@@ -52,6 +52,10 @@ def _cb(cores, index: int, dtype, page_size: int, pages: int):
     )
 
 
+def _accessor_args(*tensors):
+    return tuple(arg for tensor in tensors for arg in ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+
+
 def _bucket_upper_bound(P, assignments):
     """Bound the number of local buckets given at most `assignments` routes."""
     global_experts = int(P["E"])
@@ -480,7 +484,10 @@ def _gate_up_mckp_batch(
     )
     cpb = gu_ps * exp_cpb
     work = sm._place_cores(dev, banks, cpb)
-    key = ("strata_bmgu_mckp", id(dev), H, I, banks, gu_ps, exp_cpb, max_buckets, lim_bits, act_code, gt)
+    read_accessors = _accessor_args(x_rot_rm, P["gu_meta"], hdr, desc)
+    write_accessors = _accessor_args(h_bkt, hdr, desc)
+    key = ("strata_bmgu_mckp", id(dev), H, I, banks, gu_ps, exp_cpb, max_buckets, lim_bits, act_code, gt,
+           read_accessors, write_accessors)
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -500,12 +507,8 @@ def _gate_up_mckp_batch(
             _cb(cores, 12, ttnn.uint32, 4096, 1),
             _cb(cores, 16, ttnn.bfloat16, BF_TILE, out_pages),
         ]
-        ct_r = [kt, nc, exp_cpb, banks, pairs, gu_ps, gt]
-        for t in (x_rot_rm, P["gu_meta"], hdr, desc):
-            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_w = [exp_cpb, banks, pairs, gu_ps, act_code]
-        for t in (h_bkt, hdr, desc):
-            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_r = [kt, nc, exp_cpb, banks, pairs, gu_ps, gt, *read_accessors]
+        ct_w = [exp_cpb, banks, pairs, gu_ps, act_code, *write_accessors]
         ct_c = [kt, lim_bits, two_inv_bits, act_code, gt]
 
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -580,7 +583,10 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
     # the ring size, including EP banks split between different worker widths.
     stride = math.lcm(*(ncols for _, _, ncols, _ in core_slices if ncols))
     out_pages = ((max(2 * max_nc, 4) + stride - 1) // stride) * stride
-    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt, max_nc, out_pages, str(y_mc))
+    read_accessors = _accessor_args(h_rot_bkt, P["dn_meta"], hdr, desc)
+    write_accessors = _accessor_args(y_bkt, hdr)
+    key = ("strata_bmdn_mckp", id(dev), H, I, banks, cpb, max_buckets, gt, max_nc, out_pages,
+           read_accessors, write_accessors)
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -597,12 +603,8 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
             _cb(cores, 12, ttnn.uint32, 4096, 1),
             _cb(cores, 16, ttnn.bfloat16, BF_TILE, out_pages),
         ]
-        ct_r = [it, max_nc, banks, gt]
-        for t in (h_rot_bkt, P["dn_meta"], hdr, desc):
-            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_w = [ht]
-        for t in (y_bkt, hdr):
-            ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_r = [it, max_nc, banks, gt, *read_accessors]
+        ct_w = [ht, *write_accessors]
         ct_c = [it, max_nc, gt]
 
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()

@@ -102,3 +102,12 @@ def test_ep_down_ring_matches_every_worker_stride(device, monkeypatch):
     prog = call(down=True)
     output_cb = next(cb for cb in prog.cbs if cb.format_descriptors[0].buffer_index == 16)
     assert output_cb.total_size == 12 * 2048
+
+
+def test_prefill_cache_distinguishes_tensor_accessors(device, monkeypatch):
+    call = describe_batch(device, monkeypatch)
+    for down in (False, True):
+        dram = call(down=down)
+        l1 = call(down=down, l1=True)
+        assert list(dram.kernels[0].compile_time_args) != list(l1.kernels[0].compile_time_args)
+        assert list(dram.kernels[0].compile_time_args) == list(call(down=down).kernels[0].compile_time_args)
