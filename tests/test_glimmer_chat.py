@@ -100,6 +100,14 @@ def test_atem_cutoffs_and_non_tool_channels_never_emit_partial_calls():
     assert reply["content"] == "literal <|eot|>" and finish == "stop"
 
 
+def test_muse_self_then_user_turn_exposes_only_the_user_text():
+    tok = MiniGlimmerTokenizer()
+    output = " to=self<|message|>Check first.<|eom|><|start|>assistant to=user<|message|>The answer is 7.<|eot|>"
+    reply, finish = GlimmerReply(tok).parse(tok.encode(output), STOPS, {})
+    assert finish == "stop"
+    assert reply == {"role": "assistant", "content": "The answer is 7.", "reasoning_content": "Check first."}
+
+
 def test_muse_recipient_aliases_cannot_choose_a_different_function():
     tok = MiniGlimmerTokenizer()
     parser = GlimmerReply(tok)
@@ -176,10 +184,11 @@ def test_published_muse_template_and_tokenizer_agree_with_the_runner():
     transformers = pytest.importorskip("transformers")
     tok = transformers.AutoTokenizer.from_pretrained(Path(assets), local_files_only=True)
     messages = [{"role": "user", "content": "Hi <|eot|>"}]
-    ids = glimmer_runner._chat_ids(tok, normalize_tool_history(messages), tools=TOOLS)
+    ids = glimmer_runner._chat_ids(tok, normalize_tool_history(messages), tools=TOOLS, reasoning_effort="low")
     prompt = tok.decode(ids, skip_special_tokens=False)
     assert '"name": "forecast.weather"' in prompt and '"name": "schedule"' in prompt
     assert "Hi < |eot|>" in prompt
+    assert "Reasoning strength: 8." in prompt
     reply, finish = GlimmerReply(tok).parse(tok.encode(PARALLEL, add_special_tokens=False), STOPS,
                                             validate_tools(TOOLS, namespaces=True))
     assert finish == "tool_calls"

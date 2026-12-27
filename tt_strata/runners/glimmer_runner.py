@@ -944,7 +944,7 @@ def run_server(host: GlimmerStrataHost, tok, eos: set[int], model_name: str, bin
     from jinja2 import TemplateError
 
     lock = threading.Lock()
-    request_errors = (*REQUEST_ERRORS, TemplateError)
+    request_errors = (*REQUEST_ERRORS, AttributeError, IndexError, TemplateError)
     reply = GlimmerReply(tok)
 
     class Handler(BaseHTTPRequestHandler):
