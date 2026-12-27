@@ -1,0 +1,285 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""Require an overlapping L1 read-back before every exposed NoC publication."""
+
+from collections import Counter
+from pathlib import Path
+import os
+import re
+
+CPP = Path(__file__).resolve().parents[1] / "tt_strata" / "kernels" / "cpp"
+SKIP_KERNELS = {"bh_kda_1pass_compute.cpp", "bh_kda_1pass_reader.cpp", "bh_kda_1pass_writer.cpp"}
+CALL = re.compile(
+    r"\b(strata::store_done|noc_async_write\w*|noc_semaphore_(?:inc|set)\w*)"
+    r"\s*(?:<[^;(){}]+>)?\s*\("
+)
+COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+# These sends have address setup, control flow or adjacent publications between
+# the read-back and the command. Match the sequence so a stray load cannot
+# satisfy a send in a different branch.
+ORDERED_SENDS = {
+    "bh_gdn_gates.cpp": (
+        """
+        if constexpr (NV > 0u) {
+            strata::store_done(NV <= 16u ? bp0 + (NV - 1u) : bp1 + (NV - 17u));
+        }
+        noc_async_write_page(0, gdec_acc, gdec_l1);
+        noc_async_write_page(0, beta_acc, beta_l1);
+        """,
+    ),
+    "bh_glm53_mhc_collapse.cpp": (
+        """
+        strata::store_done(tx + 24u);
+        cb_pop_front(cb_proj, 1);
+        const uint64_t dst_slot = get_noc_addr(c0_x, c0_y, red_base + cid * 128u);
+        noc_async_write(tx_l1, dst_slot, 128u);
+        """,
+        """
+        strata::store_done(pb + 3u);
+        noc_async_write(tx_l1, pack_acc.get_noc_addr(0), 128u);
+        for (uint32_t c = 1u; c < NCORES; ++c) {
+            const uint32_t xy = get_arg_val<uint32_t>(a + c);
+            const uint32_t cx = xy >> 16;
+            const uint32_t cy = xy & 0xFFFFu;
+            noc_async_write(pre_l1, get_noc_addr(cx, cy, pre_l1), 64u);
+        """,
+        """
+        strata::store_done(out_l1 + (T_PER_CORE - 1u) * BF_TILE + 540u);
+        for (uint32_t lt = 0; lt < T_PER_CORE; ++lt) {
+            noc_async_write_page(cid * T_PER_CORE + lt, col_acc, out_l1 + lt * BF_TILE);
+        """,
+    ),
+    "bh_glm53_mhc_inject.cpp": (
+        """
+        strata::store_done(o_l1 + (T_PER_CORE - 1u) * BF_TILE + 512u + 3u * 32u + 28u);
+        for (uint32_t lt = 0; lt < T_PER_CORE; ++lt) {
+            noc_async_write_page(cid * T_PER_CORE + lt, o_acc, o_l1 + lt * BF_TILE);
+        """,
+    ),
+    "bh_kda_step_reader.cpp": (
+        """
+        strata::store_done(l_cs + 8u * 256u + 128u + 23u * sizeof(uint32_t));
+        auto write_rows03_slim = [&](uint32_t tid, uint32_t src256) {
+            uint64_t na = cstate_acc.get_noc_addr(tid);
+            noc_async_write(src256, na, 128u);
+            noc_async_write(src256 + 128u, na + 512u, 128u);
+        """,
+    ),
+    "bh_moe_bucket.cpp": (
+        """
+        strata::store_done(hp + 2u);
+        noc_async_write(hdr_l1, hdr_acc.get_noc_addr(0), 128u);
+        for (uint32_t b = 0; b < n_b; ++b) {
+            noc_async_write(desc_l1 + b * 128u, desc_acc.get_noc_addr(b), 128u);
+            noc_async_write(bw_l1 + b * 64u, bw_acc.get_noc_addr(b), 64u);
+        """,
+    ),
+    "bh_pack_decode_row.cpp": (
+        """
+        strata::store_done(dst + 2044u);
+        }
+        noc_async_write(dst, out.get_noc_addr(tile), 2048u);
+        """,
+    ),
+    "bh_rar_v2_writer.cpp": (
+        """
+        strata::store_done(dr + 7u);
+        const uint64_t oa = next_l1_addr(out_addr, bank, boff);
+        noc_async_write(dst, oa, BF_TILE);
+        """,
+    ),
+    "bh_sinkhorn_mhc_batch.cpp": (
+        """
+        strata::store_done(out_l1 + 23u * BF16_TILE + 1024u + 15u * 32u);
+        for (uint32_t ch = 0; ch < 24u; ++ch) {
+            noc_async_write_page(ch * rt_total + rt, out_acc, out_l1 + ch * BF16_TILE);
+        """,
+    ),
+    "ple_gather_160.cpp": (
+        """
+        gather_and_unpack(out_l1_base);
+        noc_async_write(out_l1_base, out_acc.get_noc_addr(0), OUT_ROW_BYTES);
+        """,
+        """
+        gather_and_unpack(out_slot);
+        noc_async_write(out_slot, out_acc.get_noc_addr(t), OUT_ROW_BYTES);
+        """,
+    ),
+}
+
+SEND_PRODUCERS = {
+    "ple_gather_160.cpp": """
+        if constexpr (H_COUNT > 0u) strata::store_done(out32 + H_COUNT * OUT_HEAD_WORDS - 1u);
+    };
+    """,
+}
+
+# Counter entries are consumed one time per source occurrence.
+NOC_READ = "A completed NoC read supplies the payload."
+PACKER = "The packer supplies the payload before cb_wait_front returns."
+EXCEPTIONS = {
+    "bh_clamped_swiglu_writer.cpp": (
+        (PACKER, (
+            "noc_async_write_page(t,out_acc,get_read_ptr(cb_out))",
+        )),
+    ),
+    "bh_gdn_gates_sfpu_writer.cpp": (
+        (PACKER, (
+            "noc_async_write_page(0,gdec_acc,get_read_ptr(cb_gdec))",
+            "noc_async_write_page(0,beta_acc,get_read_ptr(cb_beta))",
+        )),
+    ),
+    "bh_glm53_mhc_collapse.cpp": (
+        ("The corresponding NoC write barrier has already completed the transfer.", (
+            "noc_semaphore_inc(get_noc_addr(c0_x,c0_y,gather_sem_addr),1u)",
+            "noc_semaphore_inc(get_noc_addr(cx,cy,bcast_sem_addr),1u)",
+        )),
+        ("Private reset after the semaphore wait.", (
+            "noc_semaphore_set(gather_sem,0u)",
+            "noc_semaphore_set(bcast_sem,0u)",
+        )),
+    ),
+    "bh_kda_fscale_concat.cpp": (
+        (NOC_READ, (
+            "noc_async_write_page(t,out_acc,buf_l1)",
+        )),
+    ),
+    "bh_kda_gnorm_writer.cpp": (
+        (PACKER, (
+            "noc_async_write_page(h*4u+t,y_acc,y_ptr+t*BF_TILE)",
+        )),
+    ),
+    "bh_kda_step_writer.cpp": (
+        (PACKER, (
+            "noc_async_write_page(h*16u+kt*4u+vc,s_acc,sn_ptr+kt*FP32_TILE)",
+            "noc_async_write_page(h*4u+vc,o_acc,get_read_ptr(cb_o))",
+        )),
+    ),
+    "bh_mhc_mix_writer.cpp": (
+        (PACKER, (
+            "noc_async_write_page(t0+i,out_acc,get_read_ptr(cb_out))",
+        )),
+    ),
+    "bh_mla_prep_pack.cpp": (
+        (NOC_READ, (
+            "noc_async_write_page(tile_col,out_acc,dst)",
+        )),
+        (PACKER, (
+            "noc_async_write_page(ROPE_OFF,out_acc,rd)",
+            "noc_async_write_page(ROPE_OFF+1u,out_acc,rd+BF_TILE)",
+        )),
+    ),
+    "bh_wide_io.cpp": (
+        (PACKER, (
+            "noc_async_write_tile(t,out,ptr+s*bytes)",
+        )),
+    ),
+    "strata_moe_dn.cpp": (
+        (PACKER, (
+            "noc_async_write_page(col0+c,y_acc,rd+c*BF_TILE)",
+        )),
+    ),
+    "strata_moe_dn_bfp4_batch.cpp": (
+        (PACKER, (
+            "noc_async_write_page(b*HT+gcol0+c,y_acc,rd+c*BF_TILE)",
+        )),
+    ),
+    "strata_moe_dn_mckp_batch.cpp": (
+        (PACKER, (
+            "noc_async_write_page(b*HT+gcol0+c,y_acc,rd+c*BF_TILE)",
+        )),
+    ),
+    "strata_moe_gu.cpp": (
+        (PACKER, (
+            "noc_async_write_page(u_slot[u]*PAIRS+u_p0[u]+p,h_acc,rd+p*BF_TILE)",
+            "noc_async_write_page(u_slot[u]*(PAIRS*2u)+u_p0[u]*2u+j,h_acc,rd+j*BF_TILE)",
+        )),
+    ),
+    "strata_moe_gu_bfp4_batch.cpp": (
+        (PACKER, (
+            "noc_async_write_page(b*PAIRS+bp0+p0+p,h_acc,rd+p*BF_TILE)",
+            "noc_async_write_page(b*PAIRS+bp0+lp0+p,h_acc,rd+p*BF_TILE)",
+        )),
+    ),
+    "strata_moe_gu_mckp_batch.cpp": (
+        (PACKER, (
+            "noc_async_write_page(b*PAIRS+bp0_bank+ps_p0+lp+p,h_acc,rd+p*BF_TILE)",
+            "noc_async_write_page(col_base+c,h_acc,rd+c*BF_TILE)",
+        )),
+    ),
+}
+
+
+def compact(source):
+    return re.sub(r"\s+", "", source)
+
+
+def calls(source):
+    for match in CALL.finditer(source):
+        name = match[1]
+        if name.endswith(("_barrier", "_flushed")):
+            continue
+        depth = 1
+        end = match.end()
+        while depth:
+            depth += (source[end] == "(") - (source[end] == ")")
+            end += 1
+        yield name, match.start(), end, compact(source[match.start():end])
+
+
+def ordered_calls(path, source, failures):
+    positions = [i for i, char in enumerate(source) if not char.isspace()]
+    compact_source = compact(source)
+    ordered = set()
+    producer = SEND_PRODUCERS.get(path.name)
+    if producer and compact_source.count(compact(producer)) != 1:
+        failures.append(f"{path.name} lacks the gather_and_unpack read-back")
+        return ordered
+    for fragment in ORDERED_SENDS.get(path.name, ()):
+        pattern = compact(fragment)
+        hits = list(re.finditer(re.escape(pattern), compact_source))
+        if len(hits) != 1:
+            failures.append(f"{path.name} lacks an ordered send sequence: {pattern}")
+            continue
+        ordered.update(
+            positions[hits[0].start() + start]
+            for name, start, _, _ in calls(pattern) if name != "strata::store_done"
+        )
+    return ordered
+
+
+def kernel_paths():
+    for directory, dirs, files in os.walk(CPP):
+        dirs[:] = sorted(set(dirs) - {"candidate"})
+        for file in sorted(files):
+            path = Path(directory, file)
+            if path.suffix in {".cpp", ".cc", ".h", ".hpp"} and file not in SKIP_KERNELS:
+                yield path
+
+
+def test_noc_publications_are_ordered():
+    assert CPP.is_dir()
+    failures = []
+    for path in kernel_paths():
+        source = COMMENTS.sub(lambda match: "\n" * match[0].count("\n"), path.read_text())
+        ordered = ordered_calls(path, source, failures)
+        exceptions = Counter(call for _, group in EXCEPTIONS.get(path.name, ()) for call in group)
+        ordered_end = None
+        for name, start, end, call in calls(source):
+            trailer = source[end:].lstrip()
+            statement_end = len(source) - len(trailer) + 1 if trailer.startswith(";") else None
+            if name == "strata::store_done":
+                preceding = source[:start].rstrip()
+                ordered_end = statement_end if not preceding or preceding[-1] in ";{}" else None
+            elif start in ordered or (ordered_end is not None and not source[ordered_end:start].strip()):
+                ordered_end = statement_end
+            elif exceptions[call]:
+                exceptions[call] -= 1
+            else:
+                line = source.count("\n", 0, start) + 1
+                failures.append(f"{path.name}:{line} lacks a read-back for {call}")
+        for call, count in exceptions.items():
+            if count:
+                failures.append(f"{path.name} has {count} unused exceptions for {call}")
+    assert not failures, "\n".join(failures)
