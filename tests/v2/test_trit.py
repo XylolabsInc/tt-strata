@@ -255,6 +255,23 @@ def test_prepare_converts_both_projections_without_opening_files(tmp_path, exper
                                               old_bank[old_weight:old_weight + scale_bytes])
 
 
+@pytest.mark.parametrize("use_native", [False, True])
+def test_bad_bank_code_names_the_file_only_when_enabled(
+    tmp_path, expert_image, native_library, monkeypatch, use_native,
+):
+    manifest, ep, arrays, slices = expert_image
+    prefix = tmp_path / "broken.mckp"
+    arrays[0][0, 0, 0] = 243
+    monkeypatch.setenv("STRATA_TRIT_HOST_LIB", str(native_library) if use_native else "")
+    monkeypatch.setenv("STRATA_TRIT_SFPU", "0")
+    packed, metadata = trit.prepare(prefix, manifest, ep, arrays, slices, dn_cpb=4, appended=False)
+    assert packed is arrays and metadata == {}
+
+    monkeypatch.setenv("STRATA_TRIT_SFPU", "1")
+    with pytest.raises(trit.InvalidBankCode, match=r"broken\.mckp\.bh_ep4\.bin:.*invalid five-trit"):
+        trit.prepare(prefix, manifest, ep, arrays, slices, dn_cpb=4, appended=False)
+
+
 @pytest.mark.parametrize("error", (OverflowError, IndexError))
 def test_prepare_falls_back_as_one_layer_if_down_fails(tmp_path, expert_image, monkeypatch, error):
     manifest, ep, arrays, core_slices = expert_image
