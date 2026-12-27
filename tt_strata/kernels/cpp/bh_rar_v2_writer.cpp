@@ -140,10 +140,14 @@ void kernel_main() {
     // Build cb_one while y2, y3, w reads are in flight!
     cb_reserve_back(cb_one, 1);
     {
-        tt_l1_ptr uint32_t* op = reinterpret_cast<tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
+        auto* op = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_V2_ONES, uint32_t>*>(get_write_ptr(cb_one));
         for (uint32_t i = 0; i < 512; ++i) op[i] = 0x3F803F80u;
     }
+#if STRATA_CB_RAR_V2_ONES
+    strata::store_done(get_write_ptr(cb_one) + rar2_w::BF_TILE - 4u);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_one, 1);
 
     noc_async_read_barrier();
@@ -164,15 +168,23 @@ void kernel_main() {
         const uint32_t off_l = fl * 512u + fr * 32u;
         const uint32_t off_r = (fl + 1u) * 512u + fr * 32u;
         const tt_l1_ptr uint32_t* sw = reinterpret_cast<const tt_l1_ptr uint32_t*>(lwscr + i * 64u);
-        tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(lw + off_l);
-        tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(lw + off_r);
+        auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_V2_GAMMA, uint32_t>*>(lw + off_l);
+        auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_V2_GAMMA, uint32_t>*>(lw + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sw[q];
             dr[q] = sw[8u + q];
         }
     }
+#if STRATA_CB_RAR_V2_GAMMA
+    if (n_own > 0u) {
+        const uint32_t last = r0 + n_own - 1u;
+        const uint32_t right_face = last < 16u ? 1u : 3u;
+        strata::store_done(lw + right_face * 512u + (last & 15u) * 32u + 28u);
+    }
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_w, 1);
 
     // Zero output staging tiles while Compute finishes Steps 1-3!

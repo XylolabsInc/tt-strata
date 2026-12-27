@@ -8,10 +8,16 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace brar {
 
 constexpr uint32_t BF_TILE = 2048;
+
+inline uint32_t right_row_last_word(uint32_t row) {
+    const uint32_t face = (row & 16u) ? 3u : 1u;
+    return (row >> 5) * BF_TILE + face * 512u + (row & 15u) * 32u + 28u;
+}
 
 inline void zero_bytes(uint64_t z, uint32_t dst, uint32_t bytes) {
     for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {
@@ -20,6 +26,7 @@ inline void zero_bytes(uint64_t z, uint32_t dst, uint32_t bytes) {
     }
 }
 
+template <bool OrderStores>
 inline void pack_rows_to_dense(uint32_t src_base, uint32_t dst_base, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t pt = i >> 5;
@@ -30,8 +37,8 @@ inline void pack_rows_to_dense(uint32_t src_base, uint32_t dst_base, uint32_t co
         const uint32_t off_r = pt * BF_TILE + (fl + 1u) * 512u + fr * 32u;
         const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(src_base + i * 128u);
         const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(src_base + i * 128u + 64u);
-        tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(dst_base + off_l);
-        tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(dst_base + off_r);
+        auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<OrderStores, uint32_t>*>(dst_base + off_l);
+        auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<OrderStores, uint32_t>*>(dst_base + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sl[q];
@@ -112,12 +119,19 @@ void kernel_main() {
         invalidate_l1_cache();
 
         for (uint32_t c = 0; c < N_CHIPS; ++c) {
-            brar::pack_rows_to_dense(lyscr + c * n_own * 128u, lyo + c * nd * brar::BF_TILE, n_own);
+            brar::pack_rows_to_dense<STRATA_CB_RAR_OWN>(lyscr + c * n_own * 128u, lyo + c * nd * brar::BF_TILE, n_own);
         }
         if constexpr (HAS_RES) {
-            brar::pack_rows_to_dense(lxscr, lxo, n_own);
+            brar::pack_rows_to_dense<STRATA_CB_RAR_OWN>(lxscr, lxo, n_own);
         }
+#if STRATA_CB_RAR_OWN
+        if (n_own > 0u) {
+            const uint32_t last_base = HAS_RES ? lxo : lyo + (N_CHIPS - 1u) * nd * brar::BF_TILE;
+            strata::store_done(last_base + brar::right_row_last_word(n_own - 1u));
+        }
+#else
         asm volatile("fence" ::: "memory");
+#endif
         cb_push_back(cb_yown, N_CHIPS * nd);
         if constexpr (HAS_RES) cb_push_back(cb_xown, nd);
         return;
@@ -149,9 +163,13 @@ void kernel_main() {
 
     // Build ones tile & zero dense CBs while NOC reads are in flight
     cb_reserve_back(cb_one, 1);
-    tt_l1_ptr uint32_t* op = reinterpret_cast<tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
+    auto* op = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_ONES, uint32_t>*>(get_write_ptr(cb_one));
     for (uint32_t i = 0; i < 512; ++i) op[i] = 0x3F803F80u;
+#if STRATA_CB_RAR_ONES
+    strata::store_done(op + 511u);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_one, 1);
 
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
@@ -182,12 +200,12 @@ void kernel_main() {
 
     for (uint32_t c = 0; c < N_CHIPS; ++c) {
         const uint32_t base_c = lyscr + c * KT * 128u;
-        brar::pack_rows_to_dense(base_c, lya + c * NP * brar::BF_TILE, KT);
-        brar::pack_rows_to_dense(base_c + t0 * 128u, lyo + c * nd * brar::BF_TILE, n_own);
+        brar::pack_rows_to_dense<STRATA_CB_RAR_NORM_INPUTS>(base_c, lya + c * NP * brar::BF_TILE, KT);
+        brar::pack_rows_to_dense<STRATA_CB_RAR_NORM_INPUTS>(base_c + t0 * 128u, lyo + c * nd * brar::BF_TILE, n_own);
     }
     if constexpr (HAS_RES) {
-        brar::pack_rows_to_dense(lxscr, lxa, KT);
-        brar::pack_rows_to_dense(lxscr + t0 * 128u, lxo, n_own);
+        brar::pack_rows_to_dense<STRATA_CB_RAR_NORM_INPUTS>(lxscr, lxa, KT);
+        brar::pack_rows_to_dense<STRATA_CB_RAR_NORM_INPUTS>(lxscr + t0 * 128u, lxo, n_own);
     }
     for (uint32_t i = 0; i < n_own; ++i) {
         const uint32_t dt = i >> 5;
@@ -197,8 +215,8 @@ void kernel_main() {
         const uint32_t off_l = dt * brar::BF_TILE + fl * 512u + fr * 32u;
         const uint32_t off_r = dt * brar::BF_TILE + (fl + 1u) * 512u + fr * 32u;
         const tt_l1_ptr uint32_t* sw = reinterpret_cast<const tt_l1_ptr uint32_t*>(lwscr + i * 64u);
-        tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(lw + off_l);
-        tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(lw + off_r);
+        auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_NORM_INPUTS, uint32_t>*>(lw + off_l);
+        auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RAR_NORM_INPUTS, uint32_t>*>(lw + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sw[q];
@@ -206,7 +224,16 @@ void kernel_main() {
         }
     }
 
+#if STRATA_CB_RAR_NORM_INPUTS
+    if (n_own > 0u) {
+        strata::store_done(lw + brar::right_row_last_word(n_own - 1u));
+    } else if constexpr (KT > 0u) {
+        const uint32_t last_base = HAS_RES ? lxa : lya + (N_CHIPS - 1u) * NP * brar::BF_TILE;
+        strata::store_done(last_base + brar::right_row_last_word(KT - 1u));
+    }
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_yall, N_CHIPS * NP);
     if constexpr (HAS_RES) {
         cb_push_back(cb_xall, NP);

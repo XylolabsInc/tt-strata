@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 // The three streams live in DRAM. A post-collective update can live in L1.
 void kernel_main() {
@@ -17,7 +18,11 @@ void kernel_main() {
         auto* scale = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(1) + i * bytes);
         scale[0] = bits | (bits << 16);
     }
+#if STRATA_CB_WIDE_FACTORS
+    strata::store_done(get_write_ptr(1) + (factors - 1u) * bytes);
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(1, factors);
 #endif
     for (uint32_t t = first; t < first + tiles; ++t) {

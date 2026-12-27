@@ -8,11 +8,18 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "strata_store_done.h"
 
 namespace frms {
 
 constexpr uint32_t BF_TILE = 2048;
 constexpr uint32_t FP32_TILE = 4096;
+
+inline uint32_t right_row_last_word(uint32_t row, uint32_t tile_bytes = BF_TILE) {
+    const uint32_t face = (row & 16u) ? 3u : 1u;
+    const uint32_t row_end = face * 16u + (row & 15u) + 1u;
+    return (row >> 5) * tile_bytes + row_end * (tile_bytes / 64u) - sizeof(uint32_t);
+}
 
 inline void zero_bytes(uint64_t z, uint32_t dst, uint32_t bytes) {
     for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {
@@ -79,6 +86,9 @@ void kernel_main() {
     for (uint32_t i = 0; i < 512; ++i) {
         op[i] = 0x3F803F80u;
     }
+#if STRATA_CB_RMS_ONES
+    strata::store_done(op + 511u);
+#endif
     cb_push_back(cb_one, 1);
 
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
@@ -118,15 +128,19 @@ void kernel_main() {
         const uint32_t off_r = pt * frms::BF_TILE + (fl + 1u) * 512u + fr * 32u;
         const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u);
         const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u + 64u);
-        tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(lp + off_l);
-        tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(lp + off_r);
+        auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_PACK, uint32_t>*>(lp + off_l);
+        auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_PACK, uint32_t>*>(lp + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sl[q];
             dr[q] = sr[q];
         }
     }
+#if STRATA_CB_RMS_PACK
+    if constexpr (KT > 0u) strata::store_done(lp + frms::right_row_last_word(KT - 1u));
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_pack, NP);
 
     // 4. Pack this core's n_own rows into ND dense tiles in c_1 (and c_2 / c_8).
@@ -140,15 +154,19 @@ void kernel_main() {
         const uint32_t off_r = dt * frms::BF_TILE + (fl + 1u) * 512u + fr * 32u;
         const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u);
         const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lscr + t * 128u + 64u);
-        tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(lx + off_l);
-        tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(lx + off_r);
+        auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_OWN, uint32_t>*>(lx + off_l);
+        auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_OWN, uint32_t>*>(lx + off_r);
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < 8; ++q) {
             dl[q] = sl[q];
             dr[q] = sr[q];
         }
     }
+#if STRATA_CB_RMS_OWN
+    if (n_own > 0u) strata::store_done(lx + frms::right_row_last_word(n_own - 1u));
+#else
     asm volatile("fence" ::: "memory");
+#endif
     cb_push_back(cb_xown, nd);
 
     if constexpr (HAS_W) {
@@ -160,15 +178,19 @@ void kernel_main() {
             const uint32_t off_l = dt * frms::BF_TILE + fl * 512u + fr * 32u;
             const uint32_t off_r = dt * frms::BF_TILE + (fl + 1u) * 512u + fr * 32u;
             const tt_l1_ptr uint32_t* sw = reinterpret_cast<const tt_l1_ptr uint32_t*>(lwscr + i * 64u);
-            tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(lw + off_l);
-            tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(lw + off_r);
+            auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_GAMMA, uint32_t>*>(lw + off_l);
+            auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_GAMMA, uint32_t>*>(lw + off_r);
 #pragma GCC unroll 8
             for (uint32_t q = 0; q < 8; ++q) {
                 dl[q] = sw[q];
                 dr[q] = sw[8 + q];
             }
         }
+#if STRATA_CB_RMS_GAMMA
+        if (n_own > 0u) strata::store_done(lw + frms::right_row_last_word(n_own - 1u));
+#else
         asm volatile("fence" ::: "memory");
+#endif
         cb_push_back(cb_w, nd);
     }
 
@@ -183,8 +205,8 @@ void kernel_main() {
                 const uint32_t off_r = dt * frms::FP32_TILE + (fl + 1u) * 1024u + fr * 64u;
                 const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lrscr + i * 128u);
                 const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lrscr + i * 128u + 64u);
-                tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(lres + off_l);
-                tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(lres + off_r);
+                auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_RESIDUAL, uint32_t>*>(lres + off_l);
+                auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_RESIDUAL, uint32_t>*>(lres + off_r);
 #pragma GCC unroll 8
                 for (uint32_t q = 0; q < 16; ++q) {
                     dl[q] = sl[q];
@@ -195,8 +217,8 @@ void kernel_main() {
                 const uint32_t off_r = dt * frms::BF_TILE + (fl + 1u) * 512u + fr * 32u;
                 const tt_l1_ptr uint32_t* sl = reinterpret_cast<const tt_l1_ptr uint32_t*>(lrscr + i * 128u);
                 const tt_l1_ptr uint32_t* sr = reinterpret_cast<const tt_l1_ptr uint32_t*>(lrscr + i * 128u + 64u);
-                tt_l1_ptr uint32_t* dl = reinterpret_cast<tt_l1_ptr uint32_t*>(lres + off_l);
-                tt_l1_ptr uint32_t* dr = reinterpret_cast<tt_l1_ptr uint32_t*>(lres + off_r);
+                auto* dl = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_RESIDUAL, uint32_t>*>(lres + off_l);
+                auto* dr = reinterpret_cast<tt_l1_ptr strata::CbPayload<STRATA_CB_RMS_RESIDUAL, uint32_t>*>(lres + off_r);
 #pragma GCC unroll 8
                 for (uint32_t q = 0; q < 8; ++q) {
                     dl[q] = sl[q];
@@ -204,7 +226,14 @@ void kernel_main() {
                 }
             }
         }
+#if STRATA_CB_RMS_RESIDUAL
+        if (n_own > 0u) {
+            constexpr uint32_t tile_bytes = RES_FP32 ? frms::FP32_TILE : frms::BF_TILE;
+            strata::store_done(lres + frms::right_row_last_word(n_own - 1u, tile_bytes));
+        }
+#else
         asm volatile("fence" ::: "memory");
+#endif
         cb_push_back(cb_res, nd);
     }
 }
