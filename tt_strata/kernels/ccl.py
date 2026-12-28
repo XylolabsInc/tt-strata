@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """All-gather that has finished when the next op reads it."""
 
+import math
 import os
 
 from tt_strata.kernels._source import path_in_use
@@ -9,8 +10,9 @@ from tt_strata.kernels._source import path_in_use
 _SEMAPHORES = {}
 
 
-def _on_ring(ttnn, device):
-    """True on a mesh of four or more chips (an even number) that runs a 1D ring fabric."""
+def _on_ring(ttnn, device, tensor):
+    """True where TT-NN runs a gather of this tensor as a ring: 1D ring fabric, an even number of chips from
+    four, and a link from the last chip back to the first. A mesh graph that declares a line has no such link."""
     count = getattr(device, "get_num_devices", None)
     query = getattr(ttnn, "get_fabric_config", None)
     if not callable(count) or query is None or not hasattr(ttnn, "create_global_semaphore"):
@@ -18,11 +20,15 @@ def _on_ring(ttnn, device):
     chips = count()
     if not isinstance(chips, int) or chips < 4 or chips % 2:
         return False
-    return query(device) == ttnn.FabricConfig.FABRIC_1D_RING
+    if query(device) != ttnn.FabricConfig.FABRIC_1D_RING:
+        return False
+    shape = list(device.shape)
+    ring = ttnn.Topology.Ring
+    return chips in shape and ttnn.get_usable_topology(tensor, ring, shape.index(chips)) == ring
 
 
 def _semaphores(ttnn, device):
-    """Two sets a device, used in turn, so that consecutive gathers never share one."""
+    """Two sets a device, used in turn, so that one gather and the next in a program or trace never share one."""
     entry = _SEMAPHORES.get(device.id())
     if entry is None or entry[0] is not device:
         grid = device.compute_with_storage_grid_size()
@@ -51,16 +57,20 @@ def all_gather(tensor, *, dim, memory_config=None, **options):
     import ttnn
 
     device = tensor.device() if hasattr(tensor, "device") else None
-    if os.environ.get("STRATA_CCL_ASYNC_GATHER", "1") == "0" or not _on_ring(ttnn, device):
+    if os.environ.get("STRATA_CCL_ASYNC_GATHER", "1") == "0" or not _on_ring(ttnn, device, tensor):
         return ttnn.all_gather(tensor, dim=dim, memory_config=memory_config, **options)
     path_in_use("STRATA_CCL_ASYNC_GATHER")
     done, barrier = _semaphores(ttnn, device)
+    # Up to 64 tiles a chip, one worker a link is faster than TT-NN's own choice (16 against 25 us for a row of 2,048).
+    tiles = math.prod(tensor.padded_shape) // 1024
+    workers = {"num_workers_per_link": 1} if tiles <= 64 else {}
     return ttnn.experimental.all_gather_async(
         tensor,
         dim=dim,
         multi_device_global_semaphore=done,
         barrier_semaphore=barrier,
-        num_links=options.get("num_links") or 2,
+        num_links=options.get("num_links") or int(os.environ.get("STRATA_CCL_LINKS") or 2),
         memory_config=memory_config,
         topology=ttnn.Topology.Ring,
+        **workers,
     )
