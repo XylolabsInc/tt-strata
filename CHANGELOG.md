@@ -9,6 +9,11 @@
   memory; a tensor that arrived wrong is sent again, and loading stops if it never
   arrives right. `STRATA_CHECK_UPLOADS=0` turns it off. `STRATA_CHECK_FILES=1` also
   compares the weights files with the store's `SHA256SUMS` before loading.
+- Check the weights in host memory before they are used. A pack can carry
+  `weight_sums.json` with a sum for every tensor; a tensor that differs is read from
+  the disk again. `python -m tt_strata.packers.weight_sums STORE` writes the list.
+  Packs without it load as before, with a note.
+- Keep all mantissa bits in the fused router with `STRATA_ROUTER_FULL_BITS=1`.
 - Wait for both routes of a four-chip gather. On a ring, `ttnn.all_gather` (TT-NN
   0.83) signals completion on one of its two routes, so the next op could read a
   row before all of it had arrived. Gathers now use `all_gather_async` there.

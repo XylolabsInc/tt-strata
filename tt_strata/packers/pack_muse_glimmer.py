@@ -26,6 +26,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tt_strata.format import tensix_format as sf
+from tt_strata.packers import weight_sums as weight_sums_tool
 from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 
 P = "model.language_model."
@@ -174,6 +175,7 @@ def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", worker
         "elapsed_s": round(time.time() - t0, 1),
     }
     (out_dir / "pack_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    weight_sums_tool.write(out_dir)
     print("[pack_glimmer_mckp] DONE:", json.dumps(meta), flush=True)
     return meta
 

@@ -21,7 +21,7 @@ import sys
 import torch
 
 TILE = 32
-from ..kernels import ccl
+from ..kernels import ccl, weight_sums
 from ..kernels._source import path_in_use
 from . import paths as _paths
 
@@ -163,6 +163,7 @@ def _pack_fl_ranks(
     bank_t0 = [b * bank_nt for b in range(banks)]
     bank_valid = [max(0, min(bank_nt, nt_real - t0)) for t0 in bank_t0]
 
+    @weight_sums.agreed
     def _pack_one(w_sl: torch.Tensor, u_sl: torch.Tensor | None) -> torch.Tensor:
         w_cpu = w_sl.detach().cpu()
         u_cpu = u_sl.detach().cpu() if u_sl is not None else None

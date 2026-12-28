@@ -50,7 +50,8 @@ def test_prepack_checks_effective_worker_count(monkeypatch, tmp_path, stored, re
     sm = importlib.import_module("tt_strata.kernels.strata_moe")
     monkeypatch.setattr(sm, "_dram_banks", lambda *args: 8)
     monkeypatch.setenv("STRATA_DN_CPB", str(requested))
-    header = dict(banks=8, H=2560, I=768, E=4, chips=4, dn_cpb=stored, gu_r=1, dn_r=1, gu_wrow=1, dn_wrow=1)
+    header = dict(banks=8, H=2560, I=768, E=4, chips=4, dn_cpb=stored, gu_r=1, dn_r=1, gu_wrow=1, dn_wrow=1,
+                  tensors={"gu": {"off": 0, "nbytes": 1, "shape": [1]}})
     (tmp_path / "x.bh_ep4.json").write_text(json.dumps(header))
     (tmp_path / "x.bh_ep4.bin").touch()
     def load_file(path, *, mode, **kwargs):

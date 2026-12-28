@@ -35,6 +35,8 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from tt_strata.kernels import weight_sums
+from tt_strata.packers import weight_sums as weight_sums_tool
 from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 from tt_strata.runners import paths as _paths
 
@@ -228,8 +230,10 @@ def _write_layer(out_dir: Path, layer_id: int, packed, s3_count: int, **extra) -
     prefix = out_dir / f"layer_{layer_id:02d}.mckp"
     for old in out_dir.glob(f"{prefix.name}.bh_ep*"):
         old.unlink()
+        weight_sums.forget(old)
     for suffix in ("json", "bin"):
         Path(f"{prefix}.bh_tp4i.{suffix}").unlink(missing_ok=True)
+    weight_sums.forget(f"{prefix}.bh_tp4i.bin")
     meta_path.unlink(missing_ok=True)
     tmp = bin_path.with_suffix(".bin.part")
     with open(tmp, "wb") as fb:
@@ -560,6 +564,7 @@ def main(argv: list[str] | None = None):
     missing = set(range(FIRST_MOE_LAYER, N_LAYERS)) - set(state["done_layers_exp"])
     if not dense_only and missing:
         raise RuntimeError(f"{store} has incomplete expert layers {sorted(missing)}. Repack into a new --out-store.")
+    weight_sums_tool.write(store)
     print(f"PACK_GLM53_MCKP_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state['done_layers_exp'])}/42", flush=True)
 
 

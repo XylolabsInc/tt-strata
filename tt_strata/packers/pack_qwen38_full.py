@@ -39,6 +39,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tt_strata.format.tensix_format import bfp4_tiles_bytes, fwht128
+from tt_strata.packers import weight_sums as weight_sums_tool
 from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 from tt_strata.runners import paths as _paths
 
@@ -462,6 +463,7 @@ def main(argv: list[str] | None = None):
         }
         if any(missing.values()):
             raise RuntimeError(f"incomplete store: {({k: v for k, v in missing.items() if v})}")
+        weight_sums_tool.write(store)
     print(f"\nPACK_QWEN38_FULL_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state["done_layers_exp"])}/{len(exp_layers)}, ple={len(done_ple)}/{PLE_NUM_SHARDS}", flush=True)
 
 

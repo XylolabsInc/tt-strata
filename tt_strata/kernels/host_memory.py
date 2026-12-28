@@ -4,6 +4,8 @@
 
 from safetensors import safe_open
 
+from . import weight_sums
+
 
 class WeightsFile:
     """A safetensors file whose tensors are copies, never views of the mapped file.
@@ -13,6 +15,7 @@ class WeightsFile:
     """
 
     def __init__(self, path):
+        self.path = path
         self._file = safe_open(str(path), framework="pt", device="cpu")
 
     def keys(self):
@@ -22,7 +25,7 @@ class WeightsFile:
         return self._file.get_slice(key)
 
     def get_tensor(self, key):
-        return self._file.get_tensor(key).clone()
+        return weight_sums.tensor(self.path, key, lambda: self._file.get_tensor(key).clone())
 
 
 def check_not_mapped(tensor, name, maps="/proc/self/maps"):

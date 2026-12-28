@@ -22,6 +22,7 @@ import time
 import numpy as np
 import torch
 
+from . import weight_sums
 from ._source import load_cpp, path_in_use
 
 SMALL = 1 << 20        # bytes per chip; below this, reading the tensor back is quicker than a program
@@ -160,8 +161,17 @@ class UploadCheck:
 
     # Upload ------------------------------------------------------------------------------------------------------
 
-    def _right(self, tensor, parts, seen):
+    def _right(self, tensor, parts, seen, wanted=None):
         """The sums of the tensor if it equals the host's bytes, or else an earlier upload of the same tensor."""
+        found = self._equal(tensor, parts, seen)
+        if found and wanted:  # the pack's own sums: the host's copy may have changed since it was read
+            have = [sum(a for a, _ in chip) % 2**32 if isinstance(chip, tuple) else weight_sums.array_sums(p)[0]
+                    for chip, p in zip(found, parts, strict=True)]
+            if have != list(wanted):
+                return None
+        return found
+
+    def _equal(self, tensor, parts, seen):
         found = self.chip_sums(tensor)
         if parts is not None:
             for _ in range(2):  # the host's memory can be wrong for one reading, too
@@ -193,7 +203,10 @@ class UploadCheck:
             tensor = send()
             start = time.monotonic()
             parts = self.raw_parts(source, tensor)
-            right = self._right(tensor, parts, seen)
+            wanted = weight_sums.expected(source.numpy()) if parts is not None else None
+            if wanted is not None and len(wanted) != self.chips:
+                wanted = None
+            right = self._right(tensor, parts, seen, wanted)
             self.seconds += time.monotonic() - start
             if right:
                 self.digest.update(repr(right).encode())
@@ -210,7 +223,7 @@ class UploadCheck:
                 print(f"[upload check] {what} differs from {'the host' if parts is not None else 'the upload before'}, "
                       "sending it again", flush=True)
             ttnn.deallocate(tensor)
-        raise RuntimeError(f"no right upload in {ATTEMPTS} attempts: {what}")
+        raise weight_sums.WrongWeights(f"no right upload in {ATTEMPTS} attempts: {what}")
 
 
 def check_files(root: Path, sums: Path, threads: int = 8) -> int:
@@ -247,6 +260,7 @@ def checked_uploads(device):
         yield None
         return
     path_in_use("STRATA_CHECK_UPLOADS")
+    weight_sums.report()
     check, plain, busy = UploadCheck(device), {n: getattr(ttnn, n) for n in ("from_torch", "as_tensor")}, []
 
     def checked(make):
@@ -267,6 +281,7 @@ def checked_uploads(device):
         yield check
         print(f"[upload check] {check.tensors} tensors, {check.bytes / 2**30:.1f} GiB on the chips are right, "
               f"{check.repaired} sent again, {check.seconds:.0f} s, weights {check.digest.hexdigest()[:16]}", flush=True)
+        print(f"[host check] {weight_sums.report()}", flush=True)
     finally:
         for name, make in plain.items():
             setattr(ttnn, name, make)

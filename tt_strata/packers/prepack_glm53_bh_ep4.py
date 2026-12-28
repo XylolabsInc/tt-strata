@@ -20,6 +20,9 @@ import time
 
 import numpy as np
 
+from tt_strata.kernels import weight_sums
+from tt_strata.packers import weight_sums as weight_sums_tool
+
 TILE = 32
 CODEC_SKIP = 255
 BANKS = 8
@@ -241,6 +244,7 @@ def prepack_one_layer(mckp_json: Path, workers: int = 12, *, resume: bool = True
             offsets[name] = {"off": pos, "nbytes": len(b), "shape": list(arr.shape)}
             pos += len(b)
     out_json.unlink(missing_ok=True)
+    weight_sums.forget(out_bin)
     os.replace(tmp_bin, out_bin)
     meta = {
         "H": H, "I": I, "E": E, "banks": BANKS, "chips": CHIPS,
@@ -261,7 +265,7 @@ def ep4_codec_tables(path: Path, meta: dict):
     tables = []
     for name in ("gu_meta", "dn_meta"):
         spec = meta["tensors"][name]
-        tables.append(np.memmap(path, dtype=np.uint32, mode="r", offset=spec["off"], shape=(CHIPS, E, BANKS, 16)))
+        tables.append(weight_sums.part(path, spec, name, copy=True).view("<u4").reshape(CHIPS, E, BANKS, 16))
     local = np.arange(E) % CHIPS
     gu_codecs, dn_codecs = (m[local, np.arange(E), :, 0] for m in tables)
     if not (np.isin(gu_codecs, (2, 3)).all()
@@ -281,11 +285,9 @@ def transcode_ep4_to_tp4i(prefix: Path, shape: dict, *, workers: int = 8) -> dic
     meta = json.loads(Path(f"{prefix}.bh_ep4.json").read_text())
     path = Path(f"{prefix}.bh_ep4.bin")
     (gm, dm), codecs = ep4_codec_tables(path, meta)
-    raw = np.memmap(path, dtype=np.uint8, mode="r")
 
     def banks(projection):
-        spec = meta["tensors"][projection]
-        data = raw[spec["off"]:spec["off"] + spec["nbytes"]]
+        data = weight_sums.part(path, meta["tensors"][projection], projection)
         rows, width = (int(meta[f"{projection}_{key}"]) for key in ("r", "wrow"))
         return data.reshape(CHIPS, rows, BANKS, width).transpose(0, 2, 1, 3).reshape(CHIPS, BANKS, -1)
 
@@ -385,6 +387,7 @@ def main():
         if prepack(jp, workers=args.workers, resume=not args.no_resume):
             done += 1
     layout = "TP4_I" if args.sharding == "tp4_i" else "EP4"
+    weight_sums_tool.extend(Path(args.experts_dir).parent)
     print(f"[PREPACK {layout} DONE] packed {done}/{len(jsons)} layers in {time.perf_counter() - t0:.1f}s", flush=True)
 
 

@@ -151,3 +151,23 @@ def test_a_flipped_bit_on_the_chip_is_sent_again(device, monkeypatch, capsys, ti
                     ttnn.from_torch(x, device=device, **kw)
                 assert len(sent) == 4, name
         assert ttnn.from_torch is plain
+
+
+@silicon
+def test_a_host_copy_that_changed_before_the_upload_is_refused(device, monkeypatch):
+    import ttnn
+
+    from tt_strata.kernels import weight_sums as ws
+
+    monkeypatch.setattr(uc, "SMALL", 1 << 18)
+    for name, x, kw in cases(ttnn):
+        if not name.startswith("raw"):
+            continue
+        data = np.array(x.numpy())
+        ws.expect(data, ws.array_sums(data))
+        with uc.checked_uploads(device) as check:
+            ttnn.deallocate(ttnn.from_torch(torch.from_numpy(data), device=device, **kw))
+        assert (check.tensors, check.repaired) == (1, 0), name
+        data.reshape(-1)[321] ^= 32
+        with uc.checked_uploads(device), pytest.raises(ws.WrongWeights):
+            ttnn.from_torch(torch.from_numpy(data), device=device, **kw)

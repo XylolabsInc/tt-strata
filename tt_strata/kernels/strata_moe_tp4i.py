@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from tt_strata.kernels import weight_sums
 from tt_strata.format.mckp_metadata import MAX_PREFILL_BUCKETS, MAX_PREFILL_TOKENS, mckp_bucket_capacity
 from tt_strata.format.tensix_format import (
     CODEC_BFP4_R,
@@ -865,7 +866,7 @@ def small_page_sharded_layout(
     Preserves byte `k` in `[0, r0 * w0)` of every `(chip, bank)` verbatim so DRAM byte offsets
     in `gu_meta` / `dn_meta` remain exact.
     """
-    squeeze = arr_np.ndim == 2
+    source, squeeze = arr_np, arr_np.ndim == 2
     if squeeze:
         arr_np = arr_np[None, :, :]
     chips = int(arr_np.shape[0])
@@ -889,29 +890,29 @@ def small_page_sharded_layout(
             .transpose(0, 1, 3, 2, 4)
             .reshape(chips, r2, banks * w2)
         )
-        return (re[0] if squeeze else re), r2, w2
+        return weight_sums.carry(re[0] if squeeze else re, source), r2, w2
 
     if w0 <= max_page_bytes:
-        return (arr_np[0] if squeeze else arr_np), r0, w0
+        return source, r0, w0
 
     # Fallback when w0 > max_page_bytes has no exact 64B-aligned divisor: repack per-bank linear bytes
     # into 16 KiB rows (zero-padding only the unused tail past r0 * w0).
     w2 = min(16384, (max_page_bytes // 64) * 64)
     bank_bytes = r0 * w0
     r2 = (bank_bytes + w2 - 1) // w2
-    source = arr_np.reshape(chips, r0, banks, w0)
+    grouped = arr_np.reshape(chips, r0, banks, w0)
     pages = np.empty((chips, r2, banks, w2), dtype=np.uint8)
     full, tail = divmod(bank_bytes, w2)
     for chip in range(chips):
         for bank in range(banks):
-            linear = source[chip, :, bank, :].ravel()
+            linear = grouped[chip, :, bank, :].ravel()
             pages[chip, :full, bank] = linear[:full * w2].reshape(full, w2)
             if tail:
                 pages[chip, full, bank, :tail] = linear[full * w2:]
                 pages[chip, full, bank, tail:] = 0
             del linear
     re = pages.reshape(chips, r2, banks * w2)
-    return (re[0] if squeeze else re), r2, w2
+    return weight_sums.carry(re[0] if squeeze else re, source), r2, w2
 
 
 def _encode_gu_slice_banks(
@@ -1122,12 +1123,12 @@ def append_shared_bfp4_expert(packed: dict, w_gate, w_up, w_down) -> dict:
         ext = extra.reshape(chips, banks, extra_rows, width).transpose(0, 2, 1, 3).reshape(
             chips, extra_rows, banks * width,
         )
-        out[name] = np.concatenate((packed[name], ext), axis=1)
+        out[name] = weight_sums.joined(packed[name], ext, chips)
         entry = np.zeros((chips, banks, 16), dtype=np.uint32)
         entry[:, :, 0] = CODEC_BFP4_R
         entry[:, :, 1] = rows * width
         name_meta = f"{name}_meta"
-        out[name_meta] = np.concatenate((packed[name_meta], entry.view(np.uint8)), axis=1)
+        out[name_meta] = weight_sums.joined(packed[name_meta], entry.view(np.uint8), chips)
         meta[f"{name}_r"] = rows + extra_rows
     return out
 
@@ -1791,6 +1792,7 @@ def write_tp4i_sidecar(
             digest.update(mv)
             off_b += mv.nbytes
     json_path.unlink(missing_ok=True)
+    weight_sums.forget(bin_path)
     os.replace(tmp_bin, bin_path)
 
     meta = {**packed["meta"], **(extra_meta or {}), "tensors": tensors_meta, "payload_sha256": digest.hexdigest()}
@@ -1811,20 +1813,26 @@ def read_tp4i_sidecar(tp4i_prefix: str | Path) -> dict[str, Any]:
     bin_path = Path(f"{pref}.bh_tp4i.bin")
     meta = json.loads(json_path.read_text())
     check_sidecar_size(bin_path, meta)
-    raw = np.fromfile(str(bin_path), dtype=np.uint8)
+    parts = {name: weight_sums.part(bin_path, meta["tensors"][name], name, copy=True) for name in weight_sums.PARTS}
+    return {**parts, "meta": meta}
 
-    def _sl(name: str) -> np.ndarray:
-        t = meta["tensors"][name]
-        return raw[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
 
-    return {
-        "gu": _sl("gu"),
-        "gu_meta": _sl("gu_meta"),
-        "dn": _sl("dn"),
-        "dn_meta": _sl("dn_meta"),
-        "meta": meta,
-        "_raw": raw,
-    }
+SLICES_LAYOUT = "tp4_i-slices"
+
+
+def transcode_ep4_slice_files(slice_prefixes: Sequence[str | Path]) -> dict[str, Any]:
+    """The TP4_I layer of the EP slice images, one per chip."""
+    chips = len(slice_prefixes)
+    paths = [Path(f"{prefix}.bh_ep{chips}.bin") for prefix in slice_prefixes]
+    metas = [json.loads(path.with_suffix(".json").read_text()) for path in paths]
+    for path, meta in zip(paths, metas):
+        check_sidecar_size(path, meta)
+
+    def transcode():
+        packed = transcode_ep4_slices_to_tp4i_arrays(metas, [weight_sums.whole(p, m) for p, m in zip(paths, metas)])
+        return tuple(packed[name] for name in weight_sums.PARTS), packed
+
+    return weight_sums.derived(paths[0], SLICES_LAYOUT, transcode)[1]
 
 
 def transcode_ep4_layer_files(
@@ -1837,18 +1845,7 @@ def transcode_ep4_layer_files(
     """Transcode `chips` EP slice sidecars on disk directly to `{out_prefix}.bh_tp4i.{bin,json}`."""
     if len(slice_prefixes) != chips:
         raise ValueError(f"Expected {chips} EP slice prefixes, got {len(slice_prefixes)}")
-    metas: list[dict[str, Any]] = []
-    raws: list[np.ndarray] = []
-    for sp in slice_prefixes:
-        p = str(sp)
-        ep_json = Path(f"{p}.bh_ep{chips}.json")
-        ep_bin = Path(f"{p}.bh_ep{chips}.bin")
-        meta = json.loads(ep_json.read_text())
-        check_sidecar_size(ep_bin, meta)
-        metas.append(meta)
-        raws.append(np.memmap(str(ep_bin), dtype=np.uint8, mode="r"))
-    packed = transcode_ep4_slices_to_tp4i_arrays(metas, raws)
-    del raws
+    packed = transcode_ep4_slice_files(slice_prefixes)
     write_tp4i_sidecar(out_prefix, packed)
 
     m = packed["meta"]
@@ -1904,6 +1901,7 @@ def pack_tp4i_from_mckp_file(
     if (int(manifest["H"]), int(manifest["I"]), int(manifest["E"])) != (H, I_full, E):
         raise ValueError(f"{meta_path}: expected an MCKP layer with H={H}, I={I_full}, E={E}")
     mode = act_mode or str(manifest.get("act_mode", "swiglu"))
+    weight_sums.unlisted()
     mv = memoryview(np.memmap(bin_path, dtype=np.uint8, mode="r"))
     recs_by_e = {int(r["e"]): r for r in manifest["records"]}
     gu_rows = I_full if mode == "clamped_relu2" else 2 * I_full
@@ -2152,25 +2150,14 @@ def pack_layer_tp4i_from_mixed_store(
 
     bad_ep4 = None
     if ep4_slice_prefixes is not None and len(ep4_slice_prefixes) == chips:
-        metas = []
-        raws = []
         try:
-            for sp in ep4_slice_prefixes:
-                ep_json = Path(f"{sp}.bh_ep{chips}.json")
-                ep_bin = Path(f"{sp}.bh_ep{chips}.bin")
-                meta = json.loads(ep_json.read_text())
-                check_sidecar_size(ep_bin, meta)
-                metas.append(meta)
-                raws.append(np.memmap(str(ep_bin), dtype=np.uint8, mode="r"))
-            packed = transcode_ep4_slices_to_tp4i_arrays(metas, raws)
+            packed = transcode_ep4_slice_files(ep4_slice_prefixes)
         except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
             bad_ep4 = exc
         else:
             if bad_tp4i is not None:
                 print(f"Ignoring bad TP4_I sidecar and using EP4: {bad_tp4i}", flush=True)
             return upload_packed_layer(device, packed, dn_cpb_override=dn_cpb_use, alloc_inv_sxd=alloc_inv_sxd)
-        finally:
-            raws.clear()
 
     if mckp_prefix is not None:
         packed = pack_tp4i_from_mckp_file(

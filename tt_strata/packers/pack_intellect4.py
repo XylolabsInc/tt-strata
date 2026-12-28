@@ -31,6 +31,8 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tt_strata.format import tensix_format as sf
+from tt_strata.kernels import weight_sums
+from tt_strata.packers import weight_sums as weight_sums_tool
 from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 
 H = 4096
@@ -214,6 +216,7 @@ def pack_store(src_dir: Path, out_dir: Path, *, s3_frac: float = 0.70, workers: 
             for layout in ("bh_ep1", "bh_ep2", "bh_ep4", "bh_tp4i"):
                 for ext in ("json", "bin"):
                     Path(f"{prefix}.{layout}.{ext}").unlink(missing_ok=True)
+                weight_sums.forget(f"{prefix}.{layout}.bin")
             meta_p.unlink(missing_ok=True)
             tmp_bin.replace(bin_p)
             tmp_meta.replace(meta_p)
@@ -242,6 +245,7 @@ def pack_store(src_dir: Path, out_dir: Path, *, s3_frac: float = 0.70, workers: 
         "elapsed_s": round(time.time() - t0, 1),
     }
     (out_dir / "pack_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    weight_sums_tool.write(out_dir)
     print("[pack_intellect4_mckp] DONE:", json.dumps(meta), flush=True)
     return meta
 

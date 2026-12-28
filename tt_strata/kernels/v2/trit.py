@@ -27,6 +27,7 @@ from tt_strata.format.tensix_format import (
     CODEC_S3K,
     CODEC_S15_5TRIT,
 )
+from tt_strata.kernels import weight_sums
 from tt_strata.kernels._source import _cb_overrides
 from tt_strata.kernels.strata_moe_tp4i import align64, bank_blob_lengths
 
@@ -546,12 +547,8 @@ def read_image(prefix):
         raise ValueError("packed image does not match the released source digest")
     path = Path(f"{prefix}.bh_ep4.bin")
     check_sidecar_size(path, meta)
-    raw = np.memmap(path, dtype=np.uint8, mode="c")
-    arrays = []
-    for name in ("gu", "gu_meta", "dn", "dn_meta"):
-        part = meta["tensors"][name]
-        arrays.append(raw[part["off"]:part["off"] + part["nbytes"]].reshape(part["shape"]))
-    return LayerImage(prefix, manifest, meta, tuple(arrays))
+    arrays = tuple(weight_sums.part(path, meta["tensors"][name], name) for name in weight_sums.PARTS)
+    return LayerImage(prefix, manifest, meta, arrays)
 
 
 def _assert_declared(codes, declaration, part):
@@ -607,7 +604,7 @@ def try_upload_image(device, image, **options):
     """Try the converted EP4 upload. The stock loader retains the same mapping."""
     try:
         return upload_image(device, image, require_conversion=True, **options), {}
-    except InvalidBankCode:
+    except (InvalidBankCode, weight_sums.WrongWeights):
         raise
     except Exception as exc:
         return None, stock_notice(image.prefix, str(exc))
@@ -646,7 +643,9 @@ def upload_image(device, image, *, rank=None, alloc_inv_sxd=False, max_banks=Non
         except (AttributeError, IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
             schema = {"trit_fallback": str(exc)}
         else:
-            arrays, schema = prepare(image.prefix, image.manifest, meta, arrays, slices, dn_cpb=dn_cpb, appended=False)
+            arrays, schema = weight_sums.derived(
+                f"{image.prefix}.bh_ep4.bin", S15_5TRIT_T_LAYOUT,
+                lambda: prepare(image.prefix, image.manifest, meta, image.arrays, slices, dn_cpb=dn_cpb, appended=False))
     reason = schema.get("trit_fallback")
     if require_conversion and not schema.get("trit_parts"):
         raise ValueError(reason or "five-trit conversion is disabled")

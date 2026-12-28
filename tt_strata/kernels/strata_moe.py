@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
-from tt_strata.kernels import ccl, mckp_dispatch
+from tt_strata.kernels import ccl, mckp_dispatch, weight_sums
 from tt_strata.kernels._source import load_cpp, path_in_use
 from tt_strata.format.tensix_format import (
     CODEC_BFP4_R,
@@ -2125,14 +2125,10 @@ def _append_extra_bfp4_experts(
         .transpose(0, 2, 1, 3)
         .reshape(C, extra_dn_r, banks * dn_wrow)
     )
-    gu_new = np.ascontiguousarray(np.concatenate([gu_np, gu_ext], axis=1))
-    dn_new = np.ascontiguousarray(np.concatenate([dn_np, dn_ext], axis=1))
-    gu_meta_new = np.ascontiguousarray(
-        np.concatenate([gu_meta_np, gu_meta_ext.view(np.uint8).reshape(C, M * banks, 64)], axis=1)
-    )
-    dn_meta_new = np.ascontiguousarray(
-        np.concatenate([dn_meta_np, dn_meta_ext.view(np.uint8).reshape(C, M * banks, 64)], axis=1)
-    )
+    gu_new = weight_sums.joined(gu_np, gu_ext, C)
+    dn_new = weight_sums.joined(dn_np, dn_ext, C)
+    gu_meta_new = weight_sums.joined(gu_meta_np, gu_meta_ext.view(np.uint8).reshape(C, M * banks, 64), C)
+    dn_meta_new = weight_sums.joined(dn_meta_np, dn_meta_ext.view(np.uint8).reshape(C, M * banks, 64), C)
     if unsq:
         gu_new, gu_meta_new = gu_new[0], gu_meta_new[0]
         dn_new, dn_meta_new = dn_new[0], dn_meta_new[0]
@@ -2194,15 +2190,9 @@ def pack_layer_from_bfp4_store(
         ):
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
-            # The host never reads this mapping, so its pages stay small and can be pinned. The metadata is read, so it is copied.
-            raw_ep = np.memmap(bfp4_ep_bin, dtype=np.uint8, mode="c")
-            def _sl_np(name):
-                t = epm["tensors"][name]
-                return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            def _meta_np(name):
-                t = epm["tensors"][name]
-                return np.fromfile(bfp4_ep_bin, dtype=np.uint8, count=t["nbytes"], offset=t["off"]).reshape(t["shape"])
-            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _meta_np("gu_meta"), _sl_np("dn"), _meta_np("dn_meta")
+            # The host never reads these mappings, so their pages stay small and can be pinned. The metadata is read, so it is copied.
+            gu_arr, gum_arr, dn_arr, dnm_arr = (
+                weight_sums.part(bfp4_ep_bin, epm["tensors"][name], name, copy=name.endswith("_meta")) for name in weight_sums.PARTS)
             from tt_strata.format.mckp_metadata import validate_banked_codecs
 
             routed_codecs, local_experts = validate_banked_codecs(
@@ -2230,7 +2220,7 @@ def pack_layer_from_bfp4_store(
             dn_meta_dev = ttnn.from_torch(torch.from_numpy(dnm_arr), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=smap)
             inv_sxd_dev = ttnn.from_torch(torch.ones((E_tot, I), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rmap)
             ttnn.synchronize_device(device)
-            del raw_ep, gum_arr, dnm_arr
+            del gum_arr, dnm_arr
             per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + E_tot * I * 2
             if local_experts > E // chips:
                 # Preserve the bucket bound if a decode-only image is later used in prefill.
@@ -2242,6 +2232,7 @@ def pack_layer_from_bfp4_store(
                 "inv_sxd": inv_sxd_dev, "is_bfp4_only": True, "inv_sxd_unit": True, "routed_codecs": routed_codecs,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
+    weight_sums.unlisted()
     mm = np.memmap(str(bfp4_bin_path), dtype=np.uint8, mode="r", shape=(E, exp_b))
     assert E % chips == 0
     E_loc = E // chips
@@ -2716,15 +2707,9 @@ def pack_layer_from_mixed_store(
             core_slices = _dn_core_slices(bank_cols, dn_cpb)
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
-            # The host never reads this mapping, so its pages stay small and can be pinned. The metadata is read, so it is copied.
-            raw_ep = np.memmap(bh_ep_bin, dtype=np.uint8, mode="c")
-            def _sl_np(name):
-                t = epm["tensors"][name]
-                return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            def _meta_np(name):
-                t = epm["tensors"][name]
-                return np.fromfile(bh_ep_bin, dtype=np.uint8, count=t["nbytes"], offset=t["off"]).reshape(t["shape"])
-            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _meta_np("gu_meta"), _sl_np("dn"), _meta_np("dn_meta")
+            # The host never reads these mappings, so their pages stay small and can be pinned. The metadata is read, so it is copied.
+            gu_arr, gum_arr, dn_arr, dnm_arr = (
+                weight_sums.part(bh_ep_bin, epm["tensors"][name], name, copy=name.endswith("_meta")) for name in weight_sums.PARTS)
             gu_declared = epm.get("codecs")
             if gu_declared is None:
                 gu_declared = record_codec_declaration(records, E, label=str(meta_path))
@@ -2782,7 +2767,7 @@ def pack_layer_from_mixed_store(
                 if alloc_inv_sxd else None
             )
             ttnn.synchronize_device(device)
-            del raw_ep, gum_arr, dnm_arr
+            del gum_arr, dnm_arr
             per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + (E_tot * I * 2 if alloc_inv_sxd else 0)
             return {
                 "E": E_tot, "E_loc": local_experts, "chips": chips, "H": H, "I": I, "banks": banks,
@@ -2851,6 +2836,7 @@ def pack_layer_from_mixed_store(
             out[b::8] |= (((hi >> b) & 1) << 2).astype(np.uint8)
         return torch.from_numpy(out.copy())
 
+    weight_sums.unlisted()
     mv = memoryview(np.memmap(bin_path, dtype=np.uint8, mode="r"))
     gu_rows = I if mode == "clamped_relu2" else 2 * I
 

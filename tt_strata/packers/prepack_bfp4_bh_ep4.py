@@ -18,6 +18,8 @@ import time
 
 import numpy as np
 
+from tt_strata.kernels import weight_sums
+from tt_strata.packers import weight_sums as weight_sums_tool
 from tt_strata.packers.ling32_store_state import atomic_write, portable_pack_id, store_lock
 
 TILE = 32
@@ -185,6 +187,7 @@ def prepack_one(bin_path: Path, *, H: int, I: int, E: int, dn_cpb: int = 10, gu_
                 offsets[name] = {"off": pos, "nbytes": len(b), "shape": list(arr.shape)}
                 pos += len(b)
 
+    weight_sums.forget(out_bin)
     atomic_write(out_bin, write_image)
     meta = {
         "H": H, "I": I, "E": E, "banks": BANKS, "chips": CHIPS, "dn_cpb": dn_cpb, "gu_ps": gu_ps,
@@ -216,6 +219,7 @@ def main():
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             for msg in pool.map(lambda p: prepack_one(p, H=args.H, I=args.I, E=args.E, dn_cpb=args.dn_cpb, gu_ps=args.gu_ps), files):
                 print(" ", msg, flush=True)
+        weight_sums_tool.extend(root)
     print(f"DONE {len(files)} layers in {time.perf_counter() - t0:.1f}s", flush=True)
 
 

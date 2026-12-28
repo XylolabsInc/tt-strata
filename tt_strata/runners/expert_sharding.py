@@ -93,7 +93,13 @@ def tp4i_source(prefix: Path, shape: dict, *, report_fallback: bool = False) -> 
     )
 
 
+def tp4i_layout(shape: dict) -> str:
+    """The name of the split image in the pack's list of sums."""
+    return f"tp4_i-ps{shape['gu_ps']}"
+
+
 def pack_tp4i(prefix: Path, shape: dict, *, workers: int = 8) -> dict:
+    from tt_strata.kernels import weight_sums
     from tt_strata.kernels.strata_moe_tp4i import pack_tp4i_from_mckp_file, read_tp4i_sidecar
 
     source = tp4i_source(prefix, shape, report_fallback=True)
@@ -105,7 +111,11 @@ def pack_tp4i(prefix: Path, shape: dict, *, workers: int = 8) -> dict:
     if source == "bh_ep4":
         from tt_strata.packers.prepack_glm53_bh_ep4 import transcode_ep4_to_tp4i
 
-        return transcode_ep4_to_tp4i(prefix, shape, workers=workers)
+        def split():
+            packed = transcode_ep4_to_tp4i(prefix, shape, workers=workers)
+            return tuple(packed[name] for name in weight_sums.PARTS), packed
+
+        return weight_sums.derived(f"{prefix}.bh_ep4.bin", tp4i_layout(shape), split)[1]
     return pack_tp4i_from_mckp_file(
         prefix, H=shape["H"], I_full=shape["I_full"], E=shape["E"], chips=4, banks=shape["banks"],
         gu_ps=shape["gu_ps"], dn_cpb=shape["dn_cpb"], act_mode="swiglu", workers=workers,
