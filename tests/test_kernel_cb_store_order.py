@@ -469,6 +469,7 @@ EXCEPTIONS = {
             "cb_push_back(cb_code,3)",
             "cb_push_back(cb_code,3)",
             "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_part,n_recv)",
         )),
     ),
     "strata_moe_dn_bfp4_batch.cpp": (

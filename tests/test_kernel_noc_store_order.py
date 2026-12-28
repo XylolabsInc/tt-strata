@@ -242,6 +242,13 @@ EXCEPTIONS = {
     "strata_moe_dn.cpp": (
         (PACKER, (
             "noc_async_write_page(col0+c,y_acc,rd+c*BF_TILE)",
+            "noc_async_write(src+c*FP32_TILE,get_noc_addr(recv_x,recv_y,part_dst+c*FP32_TILE),FP32_TILE)",
+        )),
+        ("The corresponding NoC write barrier has already completed the transfer.", (
+            "noc_semaphore_inc(get_noc_addr(recv_x,recv_y,sem_addr),1u)",
+        )),
+        ("Private reset after the semaphore wait.", (
+            "noc_semaphore_set(sem_ptr,0u)",
         )),
     ),
     "strata_moe_dn_bfp4_batch.cpp": (

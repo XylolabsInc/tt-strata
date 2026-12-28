@@ -45,6 +45,14 @@ BFP4_TB = 576
 BFP8_TB = 1088
 BFP2_TB = 320
 BFP2_DB = 256
+S15_5TRIT_DB = 208
+_BH_L1_BYTES = 1_530_976
+_DN_MIN_FREE_L1 = 256 * 1024
+_DN_MAX_STAGE_BYTES = 17_600
+_DN_MAX_SPLITS = 8
+_DN_READ_BACKS = tuple(
+    f"STRATA_CB_DN_{name} 1" for name in ("S15_EXP", "COMPACT_SCALES", "ONES", "META", "5TRIT_READER", "5TRIT_WRITER")
+)
 
 _SOURCES: Dict[Tuple[str, str], str] = {}
 _PROGRAMS: Dict[tuple, ttnn.ProgramDescriptor] = {}
@@ -64,9 +72,26 @@ def _source(filename: str, role_define: str) -> str:
     return _SOURCES[key]
 
 
-def _row_split_source(source: str, codecs: int) -> str:
-    role, sep, body = source.partition("\n")
-    return f"{role}{sep}#define STRATA_GU_ROW_SPLIT {codecs}u\n{body}"
+def _dn_expert_split_enabled() -> bool:
+    val = os.environ.get("STRATA_DN_EXPERT_SPLIT", "0").strip()
+    if val not in ("0", "1"):
+        raise ValueError(f"STRATA_DN_EXPERT_SPLIT must be 0 or 1, got {val!r}")
+    return val == "1"
+
+
+def _dn_fault_double_partial_enabled() -> bool:
+    val = os.environ.get("STRATA_DN_FAULT_DOUBLE_PARTIAL", "0").strip()
+    if val not in ("0", "1"):
+        raise ValueError(f"STRATA_DN_FAULT_DOUBLE_PARTIAL must be 0 or 1, got {val!r}")
+    return val == "1"
+
+
+def _prepend_defines(src: str, defines: Sequence[str]) -> str:
+    if not defines:
+        return src
+    role, sep, body = src.partition("\n")
+    prefix = "".join(f"#define {name}\n" for name in defines)
+    return f"{role}{sep}{prefix}{body}"
 
 
 def _cb(cores, index: int, dtype, page_size: int, pages: int):
@@ -1280,6 +1305,336 @@ def gate_up(
     return h
 
 
+def _dn_cb_l1_bytes(
+    it: int,
+    kw: int,
+    nc_max: int,
+    nc_lcm: int,
+    max_splits: int,
+    wu_pages: int,
+) -> int:
+    nch = it // kw
+    w_pages = (2 if nch >= 4 else 1) * nc_lcm * kw
+    part_pages = (max_splits - 1) * nc_max if max_splits > 1 else 0
+    return (
+        2 * it * BF_TILE
+        + 2 * w_pages * BFP4_TB
+        + 2 * w_pages * BFP2_TB
+        + 6 * U32_TILE
+        + wu_pages * BFP8_TB
+        + nc_lcm * BF_TILE
+        + nc_lcm * FP32_TILE
+        + 2 * nc_max * FP32_TILE
+        + 2 * BF_TILE
+        + (22 + 18) * BF_TILE
+        + nc_max * BF_TILE
+        + part_pages * FP32_TILE
+    )
+
+
+def _dn_reslice_5trit_cols(bank_cols_b: int, orig_cpb: int, coff: int, nc: int) -> int:
+    q, r = divmod(bank_cols_b, orig_cpb)
+    c_end = coff + nc
+    orig_coff = 0
+    span = 0
+    for j in range(orig_cpb):
+        orig_nc = q + (1 if j < r else 0)
+        if orig_nc > 0:
+            orig_end = orig_coff + orig_nc
+            if max(orig_coff, coff) < min(orig_end, c_end):
+                span += orig_nc
+            orig_coff = orig_end
+    return span
+
+
+def _plan_dn_bank_split(
+    bnc: int,
+    k: int,
+    max_wpb: int,
+    orig_cpb: int,
+    max_nc: int,
+    *,
+    it: int,
+    kw: int,
+    allow_reslice: bool,
+    target_cap: Optional[int] = None,
+) -> Optional[Tuple[List[Tuple[int, int, int]], int]]:
+    if bnc <= 0 or k <= 1 or max_wpb <= 0:
+        return None
+    orig_q, orig_r = divmod(bnc, orig_cpb)
+    orig_ncs = [orig_q + (1 if j < orig_r else 0) for j in range(orig_cpb)]
+    orig_ncs = [nc for nc in orig_ncs if nc > 0]
+    stock_max = max(orig_ncs) * k
+    lower = max(1, (bnc * k + max_wpb - 1) // max_wpb)
+    max_s_allowed = min(k, _DN_MAX_SPLITS)
+    wu_check = 32 if it >= 32 else 16
+    l1_cap = _BH_L1_BYTES - _DN_MIN_FREE_L1
+
+    def _fits(slices_nc_s: Sequence[Tuple[int, int]]) -> Optional[Tuple[int, int, int, int]]:
+        tot_w = sum(s for _, s in slices_nc_s)
+        if tot_w > max_wpb:
+            return None
+        nc_max = max(nc for nc, _ in slices_nc_s)
+        nc_lcm = math.lcm(*(nc for nc, _ in slices_nc_s))
+        max_s = max(s for _, s in slices_nc_s)
+        if max_s > _DN_MAX_SPLITS:
+            return None
+        if _dn_cb_l1_bytes(it, kw, nc_max, nc_lcm, max_s, wu_check) > l1_cap:
+            return None
+        off = 0
+        max_span = nc_max
+        for nc, _ in slices_nc_s:
+            max_span = max(max_span, _dn_reslice_5trit_cols(bnc, orig_cpb, off, nc))
+            off += nc
+        stg = _align64(max(kw * nc_max * BFP2_DB, kw * max_span * S15_5TRIT_DB, 4096))
+        if stg > _DN_MAX_STAGE_BYTES:
+            return None
+        same_orig = [nc for nc, _ in slices_nc_s] == orig_ncs
+        return (max_s, nc_lcm, 0 if same_orig else 1, tot_w)
+
+    upper = max(stock_max, target_cap or stock_max)
+    for target in range(lower, upper):
+        best_rank = None
+        best_seq = None
+
+        # Candidate 1: keep original column slices, split experts only.
+        if all(nc <= max_nc for nc in orig_ncs):
+            seq = []
+            ok = True
+            for nc in orig_ncs:
+                s = 1
+                while s <= max_s_allowed and nc * ((k + s - 1) // s) > target:
+                    s += 1
+                if s > max_s_allowed:
+                    ok = False
+                    break
+                seq.append((nc, s))
+            if ok:
+                rk = _fits(seq)
+                if rk is not None:
+                    best_rank = rk
+                    best_seq = seq
+
+        # Candidate 2: re-slice columns across the bank (1..max_nc) to reduce max col-experts.
+        if allow_reslice:
+            opts = []
+            for nc in range(1, min(max_nc, bnc) + 1):
+                s = 1
+                while s <= max_s_allowed and nc * ((k + s - 1) // s) > target:
+                    s += 1
+                if s <= min(max_s_allowed, max_wpb):
+                    opts.append((nc, s))
+            # DP over (cols_covered, lcm_val) -> (min_workers, max_splits, tuple_of_(nc, s)).
+            # Non-increasing nc order places smaller tail slices at the end of the bank.
+            dp: Dict[Tuple[int, int, int], Tuple[int, int, Tuple[Tuple[int, int], ...]]] = {
+                (0, 1, max_nc): (0, 1, ())
+            }
+            for cols in range(bnc):
+                for (c, lcm_v, last_nc), (w_used, ms, seq_t) in list(dp.items()):
+                    if c != cols:
+                        continue
+                    for nc, s in opts:
+                        if nc > last_nc or c + nc > bnc or w_used + s > max_wpb:
+                            continue
+                        nl = math.lcm(lcm_v, nc)
+                        nw = w_used + s
+                        nms = max(ms, s)
+                        st = (c + nc, nl, nc)
+                        cand = (nw, nms, seq_t + ((nc, s),))
+                        prev = dp.get(st)
+                        if prev is None or (cand[1], cand[0]) < (prev[1], prev[0]):
+                            dp[st] = cand
+            for (c, _lcm_v, _last_nc), (_w_used, _ms, seq_t) in dp.items():
+                if c != bnc:
+                    continue
+                rk = _fits(seq_t)
+                if rk is not None and (best_rank is None or rk < best_rank):
+                    best_rank = rk
+                    best_seq = list(seq_t)
+
+        if best_seq is not None:
+            out = []
+            off = 0
+            for nc, s in best_seq:
+                out.append((off, nc, s))
+                off += nc
+            return out, target
+
+    return None
+
+
+def _plan_dn_expert_split(
+    H: int,
+    I: int,
+    banks: int,
+    orig_cpb: int,
+    k: int,
+    grid_cores: int,
+    *,
+    gt: int = 2,
+    routed_codecs=None,
+) -> Optional[dict]:
+    it = I // TILE
+    kw = default_dn_kw(I)
+    r_act = it // gt
+    if k <= 1 or r_act <= 0:
+        return None
+    max_nc = 6 if r_act == 32 else min(6, 6144 // (r_act * 64))
+    if max_nc < 1:
+        return None
+    bank_cols = _dn_bank_cols(H, banks)
+    orig_slices = _dn_core_slices(bank_cols, orig_cpb)
+    stock_max_col_exp = max(nc for _, _, nc, _ in orig_slices) * k
+    max_wpb = grid_cores // banks
+    if max_wpb <= orig_cpb and max(bnc for _, bnc in bank_cols) <= orig_cpb:
+        return None
+    s23_only = bool(routed_codecs) and set(routed_codecs).issubset({CODEC_S2K, CODEC_S3K})
+    allow_reslice = s23_only or (kw % 4 == 0)
+
+    bank_plans = []
+    split_max_col_exp = 0
+    for gc0, bnc in bank_cols:
+        res = _plan_dn_bank_split(
+            bnc,
+            k,
+            max_wpb,
+            orig_cpb,
+            max_nc,
+            it=it,
+            kw=kw,
+            allow_reslice=allow_reslice,
+            target_cap=stock_max_col_exp,
+        )
+        if res is None:
+            return None
+        slices, target = res
+        bank_plans.append([(coff, nc, s, gc0 + coff) for coff, nc, s in slices])
+        split_max_col_exp = max(split_max_col_exp, target)
+
+    if split_max_col_exp >= stock_max_col_exp:
+        return None
+
+    all_slices = [sl for bp in bank_plans for sl in bp]
+    total_workers = sum(s for _, _, s, _ in all_slices)
+    if total_workers > grid_cores:
+        return None
+    max_splits = max(s for _, _, s, _ in all_slices)
+    if max_splits <= 1 or max_splits > _DN_MAX_SPLITS:
+        return None
+    nc_max = max(nc for _, nc, _, _ in all_slices)
+    nc_lcm = math.lcm(*(nc for _, nc, _, _ in all_slices))
+    max_5trit_span = nc_max
+    for b, bp in enumerate(bank_plans):
+        bnc = bank_cols[b][1]
+        for coff, nc, _, _ in bp:
+            max_5trit_span = max(max_5trit_span, _dn_reslice_5trit_cols(bnc, orig_cpb, coff, nc))
+    stage_bytes = _align64(max(kw * nc_max * BFP2_DB, kw * max_5trit_span * S15_5TRIT_DB, 4096))
+    if stage_bytes > _DN_MAX_STAGE_BYTES:
+        return None
+
+    l1_mode1 = _dn_cb_l1_bytes(it, kw, nc_max, nc_lcm, max_splits, 16)
+    l1_mode3 = _dn_cb_l1_bytes(it, kw, nc_max, nc_lcm, max_splits, 32)
+    l1_req = l1_mode3 if it >= 32 else l1_mode1
+    if l1_req > _BH_L1_BYTES - _DN_MIN_FREE_L1:
+        return None
+
+    return {
+        "bank_plans": bank_plans,
+        "total_workers": total_workers,
+        "max_wpb": max(sum(s for _, _, s, _ in bp) for bp in bank_plans),
+        "nc_max": nc_max,
+        "nc_lcm": nc_lcm,
+        "max_splits": max_splits,
+        "stage_bytes": stage_bytes,
+        "stock_max_col_exp": stock_max_col_exp,
+        "split_max_col_exp": split_max_col_exp,
+        "l1_bytes_mode1": l1_mode1,
+        "l1_bytes_mode3": l1_mode3,
+        "sig": (orig_cpb, max_splits, tuple(tuple((coff, nc, s) for coff, nc, s, _ in bp) for bp in bank_plans)),
+    }
+
+
+def _place_dn_split_workers(device, banks: int, plan: dict):
+    """Place split workers near their DRAM bank and group peers near their reducer."""
+    bank_plans = plan["bank_plans"]
+    max_wpb = plan["max_wpb"]
+    g = device.compute_with_storage_grid_size()
+    if banks * max_wpb <= g.x * g.y:
+        raw = _place_cores(device, banks, max_wpb)
+        per_bank: List[List[ttnn.CoreCoord]] = [[] for _ in range(banks)]
+        for c, b, _j in raw:
+            per_bank[b].append(c)
+    else:
+        try:
+            best = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)
+        except (RuntimeError, AttributeError):
+            best = None
+        need = [sum(s for _, _, s, _ in bp) for bp in bank_plans]
+        per_bank = [[] for _ in range(banks)]
+        if best is None or len(best) < banks:
+            all_cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+            idx = 0
+            for b in range(banks):
+                for _ in range(need[b]):
+                    per_bank[b].append(all_cores[idx])
+                    idx += 1
+        else:
+            free = {(cx, cy) for cx in range(g.x) for cy in range(g.y)}
+            for j in range(max_wpb):
+                for b in range(banks):
+                    if j >= need[b]:
+                        continue
+                    o = best[b]
+                    cx, cy = min(free, key=lambda f, o=o: (abs(f[0] - o.x) + abs(f[1] - o.y), f[1], f[0]))
+                    free.discard((cx, cy))
+                    per_bank[b].append(ttnn.CoreCoord(cx, cy))
+
+    if (
+        hasattr(device, "get_device_ids")
+        and hasattr(device, "get_num_devices")
+        and len(device.get_device_ids()) != device.get_num_devices()
+    ):
+        return None
+    phys: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    try:
+        for b in range(banks):
+            need_b = sum(s for _, _, s, _ in bank_plans[b])
+            for c in per_bank[b][:need_b]:
+                p = device.worker_core_from_logical_core(c)
+                phys[(c.x, c.y)] = (int(p.x), int(p.y))
+    except AttributeError:
+        return None
+    except RuntimeError as exc:
+        if "returned value that differs from reference" not in str(exc):
+            raise
+        return None
+
+    workers = []
+    for b, bp in enumerate(bank_plans):
+        need_b = sum(s for _, _, s, _ in bp)
+        pool = list(per_bank[b][:need_b])
+        ordered_slices = sorted(bp, key=lambda sl: (-sl[2], -sl[1], sl[0]))
+        for coff, nc, split_cnt, gcol0 in ordered_slices:
+            c0 = pool.pop(0)
+            rx, ry = phys[(c0.x, c0.y)]
+            recv_xy = (rx << 16) | ry
+            group = [c0]
+            if split_cnt > 1:
+                pool.sort(
+                    key=lambda c, rx=rx, ry=ry, c0=c0: (
+                        abs(phys[(c.x, c.y)][0] - rx) + abs(phys[(c.x, c.y)][1] - ry),
+                        abs(c.x - c0.x) + abs(c.y - c0.y),
+                        c.y,
+                        c.x,
+                    )
+                )
+                for _ in range(split_cnt - 1):
+                    group.append(pool.pop(0))
+            for sid, c in enumerate(group):
+                workers.append((c, b, coff, nc, gcol0, sid, split_cnt, recv_xy))
+    return workers
+
+
 def down(
     h_rot,
     P: dict,
@@ -1305,7 +1660,23 @@ def down(
     assert nc_max <= 6, f"dn_cpb={cpb} gives nc_max={nc_max} > 6"
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
-    work = _place_cores(dev, banks, cpb)
+
+    split_plan = None
+    split_workers = None
+    if _dn_expert_split_enabled() and "dn" not in P.get("trit_parts", ()):
+        g = dev.compute_with_storage_grid_size()
+        cand_plan = _plan_dn_expert_split(
+            H, I, banks, cpb, k, int(g.x * g.y), gt=gt, routed_codecs=P.get("routed_codecs")
+        )
+        if cand_plan is not None:
+            placed = _place_dn_split_workers(dev, banks, cand_plan)
+            if placed is not None:
+                split_plan = cand_plan
+                split_workers = placed
+    use_split = split_plan is not None
+    fault_double_partial = use_split and _dn_fault_double_partial_enabled()
+
+    work = None if use_split else _place_cores(dev, banks, cpb)
     fidelity = _moe_fidelity()
     key = (
         "strata_dn_bh",
@@ -1323,15 +1694,29 @@ def down(
         str(ids.memory_config()),
         str(mc),
     )
+    if use_split:
+        codec_mask = sum(1 << c for c in P.get("routed_codecs", range(5)) if c < 5)  # 255 marks an expert of another chip
+        key = (*key, ("dn_split", split_plan["sig"], codec_mask))
+        if fault_double_partial:
+            key = (*key, ("dn_fault_double_partial", True))
 
     def build_program(fast_mode):
         cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
         prog = _PROGRAMS.get(cache_key)
         if prog is None:
-            cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
-            nc_lcm = math.lcm(*(nc for _, _, nc, _ in core_slices if nc))
+            if use_split:
+                cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, *_ in split_workers])
+                plan_nc_max = split_plan["nc_max"]
+                nc_lcm = split_plan["nc_lcm"]
+                stage_bytes = split_plan["stage_bytes"]
+                max_splits = split_plan["max_splits"]
+            else:
+                cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+                plan_nc_max = nc_max
+                nc_lcm = math.lcm(*(nc for _, _, nc, _ in core_slices if nc))
+                stage_bytes = _align64(max(kw * plan_nc_max * BFP2_DB, 4096))
+                max_splits = 1
             w_pages = (2 if nch >= 4 else 1) * nc_lcm * kw
-            stage_bytes = _align64(max(kw * nc_max * BFP2_DB, 4096))
             wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
             cbs = [
                 _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
@@ -1342,56 +1727,118 @@ def down(
                 _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
                 _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm),
                 _cb(cores, 7, ttnn.float32, FP32_TILE, nc_lcm),
-                _cb(cores, 8, ttnn.float32, FP32_TILE, nc_max),
+                _cb(cores, 8, ttnn.float32, FP32_TILE, plan_nc_max),
                 _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
                 _cb(cores, 10, ttnn.bfloat16, BF_TILE, 1),
                 _cb(cores, 11, ttnn.bfloat16, BF_TILE, 22),
-                _cb(cores, 12, ttnn.float32, FP32_TILE, nc_max),
+                _cb(cores, 12, ttnn.float32, FP32_TILE, plan_nc_max),
                 _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w_pages),
                 _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w_pages),
                 _cb(cores, 15, ttnn.bfloat16, BF_TILE, 18),
-                _cb(cores, 16, ttnn.bfloat16, BF_TILE, nc_max),
+                _cb(cores, 16, ttnn.bfloat16, BF_TILE, plan_nc_max),
             ]
-            ct_r = [k, it, kw, nc_max, banks, int(ids32), w_pages, nc_lcm, stage_bytes, gt]
+            if use_split:
+                cbs.append(_cb(cores, 18, ttnn.float32, FP32_TILE, (max_splits - 1) * plan_nc_max))
+            ct_r = [k, it, kw, plan_nc_max, banks, int(ids32), w_pages, nc_lcm, stage_bytes, gt]
             for t in (h_rot, ids, P["dn_meta"]):
                 ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
             ct_w = [k, it, kw, banks, int(ids32), w_pages, stage_bytes]
             for t in (y, ids, P["dn_meta"]):
                 ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            if use_split:
+                ct_r.append(cpb)
+                ct_w.append(cpb)
             ct_c = [k, it, kw]
 
             rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-            for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
-                assert sb == b
-                vc = b & 3
-                rd[c.x][c.y] = [
-                    h_rot.buffer_address(),
-                    P["dn"].buffer_address(),
-                    P["dn_meta"].buffer_address(),
-                    ids.buffer_address(),
-                    b,
-                    coff,
-                    ncols,
-                    bank_cols[b][1],
-                    vc,
-                ]
-                wr[c.x][c.y] = [
-                    y.buffer_address(),
-                    P["dn"].buffer_address(),
-                    P["dn_meta"].buffer_address(),
-                    ids.buffer_address(),
-                    b,
-                    coff,
-                    gcol0,
-                    ncols,
-                    vc,
-                ]
-                cp[c.x][c.y] = [coff]
+            if use_split:
+                for c, b, coff, ncols, gcol0, sid, scnt, recv_xy in split_workers:
+                    vc = b & 3
+                    rd[c.x][c.y] = [
+                        h_rot.buffer_address(),
+                        P["dn"].buffer_address(),
+                        P["dn_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        b,
+                        coff,
+                        ncols,
+                        bank_cols[b][1],
+                        vc,
+                        sid,
+                        scnt,
+                    ]
+                    wr[c.x][c.y] = [
+                        y.buffer_address(),
+                        P["dn"].buffer_address(),
+                        P["dn_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        b,
+                        coff,
+                        gcol0,
+                        ncols,
+                        vc,
+                        bank_cols[b][1],
+                        sid,
+                        scnt,
+                        recv_xy,
+                    ]
+                    cp[c.x][c.y] = [coff, sid, scnt]
+            else:
+                for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+                    assert sb == b
+                    vc = b & 3
+                    rd[c.x][c.y] = [
+                        h_rot.buffer_address(),
+                        P["dn"].buffer_address(),
+                        P["dn_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        b,
+                        coff,
+                        ncols,
+                        bank_cols[b][1],
+                        vc,
+                    ]
+                    wr[c.x][c.y] = [
+                        y.buffer_address(),
+                        P["dn"].buffer_address(),
+                        P["dn_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        b,
+                        coff,
+                        gcol0,
+                        ncols,
+                        vc,
+                    ]
+                    cp[c.x][c.y] = [coff]
+
+            ccfg = ttnn.ComputeConfigDescriptor(
+                math_fidelity=fidelity,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                dst_full_sync_en=True,
+            )
+            if use_split:
+                utd = [ttnn.UnpackToDestMode.Default] * 64
+                utd[12] = ttnn.UnpackToDestMode.UnpackToDestFp32
+                utd[18] = ttnn.UnpackToDestMode.UnpackToDestFp32
+                ccfg.unpack_to_dest_mode = utd
+            sems = (
+                [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)]
+                if use_split
+                else []
+            )
+            # The split kernels always read their circular-buffer writes back before the push.
+            split_defs = (f"STRATA_DN_SPLIT {codec_mask}u", *_DN_READ_BACKS) if use_split else ()
+            compute_defs = (
+                (*split_defs, "STRATA_DN_FAULT_DOUBLE_PARTIAL 1")
+                if fault_double_partial
+                else split_defs
+            )
 
             prog = ttnn.ProgramDescriptor(
                 kernels=[
                     ttnn.KernelDescriptor(
-                        kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_READER"),
+                        kernel_source=_prepend_defines(_source("strata_moe_dn.cpp", "STRATA_DN_READER"), split_defs),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=ct_r,
@@ -1399,7 +1846,7 @@ def down(
                         config=ttnn.ReaderConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
-                        kernel_source=_source("strata_moe_dn.cpp", "STRATA_DN_WRITER"),
+                        kernel_source=_prepend_defines(_source("strata_moe_dn.cpp", "STRATA_DN_WRITER"), split_defs),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=ct_w,
@@ -1407,50 +1854,81 @@ def down(
                         config=ttnn.WriterConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
-                        kernel_source=mckp_dispatch.compute_source(_source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"), fast_mode),
+                        kernel_source=mckp_dispatch.compute_source(
+                            _prepend_defines(_source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"), compute_defs),
+                            fast_mode,
+                        ),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=mckp_dispatch.compute_args(ct_c, fast_mode),
                         runtime_args=cp,
-                        config=ttnn.ComputeConfigDescriptor(
-                            math_fidelity=fidelity,
-                            math_approx_mode=False,
-                            fp32_dest_acc_en=True,
-                            dst_full_sync_en=True,
-                        ),
+                        config=ccfg,
                     ),
                 ],
-                semaphores=[],
+                semaphores=sems,
                 cbs=cbs,
             )
             _PROGRAMS[cache_key] = prog
         else:
             rd, wr, cp = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args, prog.kernels[2].runtime_args
-            for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
-                vc = b & 3
-                rd[c.x][c.y] = [
-                    h_rot.buffer_address(),
-                    P["dn"].buffer_address(),
-                    P["dn_meta"].buffer_address(),
-                    ids.buffer_address(),
-                    b,
-                    coff,
-                    ncols,
-                    bank_cols[b][1],
-                    vc,
-                ]
-                wr[c.x][c.y] = [
-                    y.buffer_address(),
-                    P["dn"].buffer_address(),
-                    P["dn_meta"].buffer_address(),
-                    ids.buffer_address(),
-                    b,
-                    coff,
-                    gcol0,
-                    ncols,
-                    vc,
-                ]
-                cp[c.x][c.y] = [coff]
+            if use_split:
+                for c, b, coff, ncols, gcol0, sid, scnt, recv_xy in split_workers:
+                    vc = b & 3
+                    rd[c.x][c.y] = [
+                        h_rot.buffer_address(),
+                        P["dn"].buffer_address(),
+                        P["dn_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        b,
+                        coff,
+                        ncols,
+                        bank_cols[b][1],
+                        vc,
+                        sid,
+                        scnt,
+                    ]
+                    wr[c.x][c.y] = [
+                        y.buffer_address(),
+                        P["dn"].buffer_address(),
+                        P["dn_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        b,
+                        coff,
+                        gcol0,
+                        ncols,
+                        vc,
+                        bank_cols[b][1],
+                        sid,
+                        scnt,
+                        recv_xy,
+                    ]
+                    cp[c.x][c.y] = [coff, sid, scnt]
+            else:
+                for (c, b, j), (sb, coff, ncols, gcol0) in zip(work, core_slices):
+                    vc = b & 3
+                    rd[c.x][c.y] = [
+                        h_rot.buffer_address(),
+                        P["dn"].buffer_address(),
+                        P["dn_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        b,
+                        coff,
+                        ncols,
+                        bank_cols[b][1],
+                        vc,
+                    ]
+                    wr[c.x][c.y] = [
+                        y.buffer_address(),
+                        P["dn"].buffer_address(),
+                        P["dn_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        b,
+                        coff,
+                        gcol0,
+                        ncols,
+                        vc,
+                    ]
+                    cp[c.x][c.y] = [coff]
         return prog
 
     try:
