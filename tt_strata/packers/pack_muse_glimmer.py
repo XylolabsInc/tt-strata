@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import shutil
 import sys
@@ -26,6 +27,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tt_strata.format import tensix_format as sf
+from tt_strata.kernels import weight_sums
 from tt_strata.packers import weight_sums as weight_sums_tool
 from tt_strata.packers._rtn import add_rtn_arg, require_rtn_or_calib
 
@@ -35,6 +37,8 @@ I_REAL = 19968
 E_VIRT = 16
 I_VIRT = 1280  # 16 * 1280 = 20480 (exact IT=40, PAIRS=40=8*5, KW=10, 4 experts/chip TP4)
 I_PAD = E_VIRT * I_VIRT
+SOURCE_REPO = "meta-models/Muse-Glimmer-1.5-30B"
+SOURCE_REVISION = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
 
 
 def _bitpack_codes(q_u8: torch.Tensor, codec: int) -> bytes:
@@ -62,7 +66,48 @@ def _pack_one_virtual_expert(wg_e: torch.Tensor, wu_e: torch.Tensor, wd_e: torch
     return _bitpack_codes(q_gu, codec), sc_gu_b, _bitpack_codes(q_dn, codec), sc_dn_b
 
 
-def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", workers: int = 16) -> dict:
+def _calib_bytes(store: dict, e: int, codec: int) -> tuple[bytes, bytes, bytes, bytes]:
+    from tt_strata.format.strata_calib import calib_expert_codes
+
+    q_gu, s_gu = calib_expert_codes(store, "w1", codec, e)
+    q_dn, s_dn = calib_expert_codes(store, "w2", codec, e)
+    return (_bitpack_codes(q_gu, codec), s_gu.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes(),
+            _bitpack_codes(q_dn, codec), s_dn.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes())
+
+
+def _check_calib_layer(directory: Path, layer: int, repo: str, revision: str, codec: int) -> bytes:
+    from tt_strata.format.strata_calib import load_calib_store
+
+    path = directory / f"codes_s{layer:02d}.pt"
+    with path.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if path.with_suffix(".pt.sha256").read_text().split() != [digest, path.name]:
+        raise ValueError(f"{path}: SHA-256 mismatch")
+    store = load_calib_store(directory, layer, mmap=True)
+    if store is None:
+        raise FileNotFoundError(path)
+    if store.get("source") != f"{repo}@{revision}":
+        raise ValueError(f"{path}: expected source {repo}@{revision}, found {store.get('source')!r}")
+    per_byte = 2 if codec == sf.CODEC_S3K else 4
+    for proj, (n, k) in (("w1", (2 * I_VIRT, H)), ("w2", (H, I_VIRT))):
+        entry = store.get(proj, {})
+        if tuple(entry.get("shape", ())) != (n, k):
+            raise ValueError(f"{path}: wrong {proj} shape, expected {(n, k)}")
+        codes = entry.get(codec, {})
+        q, s = codes.get("q"), codes.get("s")
+        if (not isinstance(q, torch.Tensor) or q.dtype != torch.uint8 or tuple(q.shape) != (E_VIRT, n * k // per_byte)
+                or not isinstance(s, torch.Tensor) or s.dtype != torch.bfloat16
+                or tuple(s.shape) != (E_VIRT, n, k // sf.GROUP_G)):
+            raise ValueError(f"{path}: wrong {proj} codec, packed shape or dtype")
+        experts = codes.get("experts")
+        if experts is not None and (not isinstance(experts, torch.Tensor) or experts.dtype != torch.int64
+                                    or experts.ndim != 1 or sorted(experts.tolist()) != list(range(E_VIRT))):
+            raise ValueError(f"{path}: wrong {proj} expert list")
+    return bytes.fromhex(digest)
+
+
+def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", workers: int = 16,
+               calib_codes: Path | None = None, repo: str = SOURCE_REPO, revision: str = SOURCE_REVISION) -> dict:
     torch.set_num_threads(1)
     t0 = time.time()
     codec = sf.CODEC_S3K if codec_name == "s3_k" else sf.CODEC_S2K
@@ -70,6 +115,14 @@ def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", worker
     tc = cfg["text_config"]
     n_layers = int(tc["num_hidden_layers"])
     assert int(tc["hidden_size"]) == H and int(tc["intermediate_size"]) == I_REAL
+
+    if calib_codes is not None:
+        from tt_strata.format.strata_calib import load_calib_store
+
+        calibration = hashlib.sha256()
+        for layer in range(n_layers):
+            calibration.update(_check_calib_layer(calib_codes, layer, repo, revision, codec))
+        (out_dir / "pack_meta.json").unlink(missing_ok=True)
 
     (out_dir / "dense").mkdir(parents=True, exist_ok=True)
     (out_dir / "experts").mkdir(parents=True, exist_ok=True)
@@ -120,37 +173,56 @@ def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", worker
             save_file(dense_l, str(out_dir / "dense" / f"layer_{l:02d}.safetensors"))
             del dense_l
 
-            # Slice dense MLP [19968, 6656] -> zero-padded [16, 1280, 6656]
-            wg = get_t(lp + "mlp.gate_proj.weight").float()
-            wu = get_t(lp + "mlp.up_proj.weight").float()
-            wd = get_t(lp + "mlp.down_proj.weight").float()
-            wg_p = torch.zeros((I_PAD, H), dtype=torch.float32); wg_p[:I_REAL] = wg
-            wu_p = torch.zeros((I_PAD, H), dtype=torch.float32); wu_p[:I_REAL] = wu
-            wd_p = torch.zeros((H, I_PAD), dtype=torch.float32); wd_p[:, :I_REAL] = wd
-            wg_e = wg_p.reshape(E_VIRT, I_VIRT, H)
-            wu_e = wu_p.reshape(E_VIRT, I_VIRT, H)
-            wd_e = wd_p.reshape(H, E_VIRT, I_VIRT).permute(1, 0, 2).contiguous()
+            if calib_codes is not None:
+                store = load_calib_store(calib_codes, l, mmap=True)
+                if store is None:
+                    raise FileNotFoundError(calib_codes / f"codes_s{l:02d}.pt")
 
-            def _job(e: int):
-                return e, _pack_one_virtual_expert(wg_e[e], wu_e[e], wd_e[e], codec)
+                def _job(e: int):
+                    return e, _calib_bytes(store, e, codec)
+            else:
+                # Slice dense MLP [19968, 6656] -> zero-padded [16, 1280, 6656]
+                wg = get_t(lp + "mlp.gate_proj.weight").float()
+                wu = get_t(lp + "mlp.up_proj.weight").float()
+                wd = get_t(lp + "mlp.down_proj.weight").float()
+                wg_p = torch.zeros((I_PAD, H), dtype=torch.float32); wg_p[:I_REAL] = wg
+                wu_p = torch.zeros((I_PAD, H), dtype=torch.float32); wu_p[:I_REAL] = wu
+                wd_p = torch.zeros((H, I_PAD), dtype=torch.float32); wd_p[:, :I_REAL] = wd
+                wg_e = wg_p.reshape(E_VIRT, I_VIRT, H)
+                wu_e = wu_p.reshape(E_VIRT, I_VIRT, H)
+                wd_e = wd_p.reshape(H, E_VIRT, I_VIRT).permute(1, 0, 2).contiguous()
+
+                def _job(e: int):
+                    return e, _pack_one_virtual_expert(wg_e[e], wu_e[e], wd_e[e], codec)
 
             bin_p = out_dir / "experts" / f"layer_{l:02d}.mckp.bin"
             meta_p = out_dir / "experts" / f"layer_{l:02d}.mckp.json"
             cur = 0
             records = []
-            with open(bin_p, "wb") as fb:
+            bin_write = bin_p if calib_codes is None else bin_p.with_suffix(".bin.part")
+            with open(bin_write, "wb") as fb:
                 for e, (qgu, sgu, qdn, sdn) in pool.map(_job, range(E_VIRT)):
                     rec = {"e": e, "codec": codec, "off": cur, "lens": [len(qgu), len(sgu), len(qdn), len(sdn)]}
                     fb.write(qgu); fb.write(sgu); fb.write(qdn); fb.write(sdn)
                     cur += sum(rec["lens"])
                     records.append(rec)
-            meta_p.write_text(json.dumps({
+            meta_write = meta_p if calib_codes is None else meta_p.with_suffix(".json.part")
+            meta_write.write_text(json.dumps({
                 "layer": l, "H": H, "I": I_VIRT, "E": E_VIRT,
                 "s3_count": E_VIRT if codec == sf.CODEC_S3K else 0,
                 "bytes": cur, "records": records,
             }))
             total_exp_bytes += cur
-            del wg, wu, wd, wg_p, wu_p, wd_p, wg_e, wu_e, wd_e
+            if calib_codes is None:
+                del wg, wu, wd, wg_p, wu_p, wd_p, wg_e, wu_e, wd_e
+            else:
+                bin_write.replace(bin_p)
+                meta_write.replace(meta_p)
+                for cached in bin_p.parent.glob(f"{bin_p.stem}.bh_ep*"):
+                    if cached.is_file():
+                        weight_sums.forget(cached)
+                        cached.unlink()
+                del store
             if (l + 1) % 8 == 0 or l == n_layers - 1:
                 print(
                     f"[pack_glimmer_mckp] L{l+1:02d}/{n_layers} ({codec_name}) "
@@ -159,8 +231,8 @@ def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", worker
                 )
 
     meta = {
-        "model": "meta-models/Muse-Glimmer-1.5-30B",
-        "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        "model": SOURCE_REPO,
+        "revision": SOURCE_REVISION,
         "arch": "muse_glimmer",
         "codec": codec_name,
         "codec_id": codec,
@@ -174,7 +246,14 @@ def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", worker
         "calibrated": False,
         "elapsed_s": round(time.time() - t0, 1),
     }
-    (out_dir / "pack_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    meta_path = out_dir / "pack_meta.json"
+    if calib_codes is None:
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    else:
+        meta.update(model=repo, revision=revision, calibrated=True, calib_sha256=calibration.hexdigest())
+        tmp = meta_path.with_suffix(".json.part")
+        tmp.write_text(json.dumps(meta, indent=2) + "\n")
+        tmp.replace(meta_path)
     weight_sums_tool.write(out_dir)
     print("[pack_glimmer_mckp] DONE:", json.dumps(meta), flush=True)
     return meta
@@ -183,19 +262,21 @@ def pack_store(src_dir: Path, out_dir: Path, *, codec_name: str = "s3_k", worker
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src", type=Path, default=None, help="Local upstream HF snapshot directory")
-    ap.add_argument("--repo", default="meta-models/Muse-Glimmer-1.5-30B", help="HF repo to download when --src is omitted")
-    ap.add_argument("--revision", default="4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa")
+    ap.add_argument("--repo", default=SOURCE_REPO, help="HF repo to download when --src is omitted")
+    ap.add_argument("--revision", default=SOURCE_REVISION)
     ap.add_argument("--out", "--out-dir", dest="out", type=Path, required=True)
     ap.add_argument("--codec", choices=("s3_k", "s2_k"), default="s3_k")
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--calib-codes", type=Path, help="Directory of calibrated layer code stores and SHA-256 files")
     add_rtn_arg(ap)
     args = ap.parse_args(argv)
-    require_rtn_or_calib(ap, args)
+    require_rtn_or_calib(ap, args, calib_arg="calib_codes")
     src_dir = args.src
     if src_dir is None:
         from huggingface_hub import snapshot_download
         src_dir = Path(snapshot_download(repo_id=args.repo, revision=args.revision))
-    pack_store(src_dir, args.out, codec_name=args.codec, workers=args.workers)
+    pack_store(src_dir, args.out, codec_name=args.codec, workers=args.workers,
+               calib_codes=args.calib_codes, repo=args.repo, revision=args.revision)
 
 
 if __name__ == "__main__":
