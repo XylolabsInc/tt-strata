@@ -115,6 +115,9 @@ def _fl_layout(dev, n_loc: int, k_loc: int, fmt: str, *, glu: bool = False, forc
     else:
         sbw = 1 if nt_per_bank <= 3 else (2 if nt_per_bank <= 12 else 4)
 
+    if sbw == 4 and nt_per_bank % 4 == 2 and os.environ.get("STRATA_FL_TIGHT", "0") == "1":
+        # Blocks of two tiles need no padding here; blocks of four do.
+        sbw = 2
     bank_nsb = math.ceil(nt_per_bank / sbw)
     return banks, sbw, bank_nsb
 
