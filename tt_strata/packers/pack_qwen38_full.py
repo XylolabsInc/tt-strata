@@ -136,6 +136,14 @@ CALIB_FORMAT = "strata-calib-bfp4r/1"
 
 def write_calibrated_experts(codes: Path, store: Path, layers: set[int], state: dict) -> None:
     """Write experts/layer_XX.bfp4.bin of every layer from its codes, after checking the sum, the source and the settings."""
+    if MTP_LAYER in layers:  # the runner norms the drafter's hidden streams the way its codes were calibrated
+        result = codes / "result.json"
+        kind = json.loads(result.read_text())["layers"].get("mtp_norm") if result.is_file() else None
+        if kind not in ("one", "each"):
+            raise ValueError(f"{result}: mtp_norm is {kind!r}, expected 'one' or 'each'")
+        if state.get("mtp_norm") not in (None, kind):
+            raise ValueError(f"{store} was started with mtp_norm {state['mtp_norm']!r}, the codes have {kind!r}; use another --store")
+        state["mtp_norm"] = kind
     files = {lay: codes / f"codes_s{lay:02d}.pt" for lay in sorted(layers)}
     missing = [lay for lay, p in files.items() if not (p.is_file() and Path(f"{p}.sha256").is_file())]
     if missing:

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import torch
 
+from ..format.qwen38_store import mtp_hidden_norm
 from ..kernels.host_memory import WeightsFile
 from ..kernels.kv_rollback import (
     MTP_DRAFT_ENV,
@@ -164,9 +165,7 @@ class Qwen38MTPDrafter:
         self.enorm = ops.norm_weight(
             self.device, self.mtp_store.get("mtp.pre_fc_norm_embedding.weight"), offset=1.0
         )
-        self.hnorm = ops.norm_weight(
-            self.device, self.mtp_store.get("mtp.pre_fc_norm_hidden.weight"), offset=1.0
-        )
+        self._load_hidden_norm(self.mtp_store.get("mtp.pre_fc_norm_hidden.weight"), mtp_hidden_norm(self.mtp_store.root))
         self.fc_embedding = tp4.replicated_matrix(
             self.device, self.mtp_store.get("mtp.fc_embedding.weight"), "bf16", self.chips
         )
@@ -193,6 +192,33 @@ class Qwen38MTPDrafter:
         self._trace_out = None
         self._trace_failed = False
         self._trace_replays = 0
+
+    def _load_hidden_norm(self, weight, kind: str) -> None:
+        import ttnn
+        from tensix_runner import ops
+
+        self.hidden_norm = kind
+        if kind == "one":
+            self.hnorm = ops.norm_weight(self.device, weight, offset=1.0)
+            return
+        scale = (weight.float() + 1).to(torch.bfloat16).reshape(1, 1, self.cfg.hc_count, self.cfg.dim)
+
+        def upload(x):
+            return ttnn.as_tensor(x.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device,
+                                  memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+        self.hnorm = upload(scale)  # one row per stream, for the decode step
+        self.hnorm_rows = [upload(scale[:, :, i:i + 1]) for i in range(self.cfg.hc_count)]  # for the rows of a prompt
+
+    def _norm_each(self, x, scale):
+        """RMS norm of every row on its own, then its stream's weight."""
+        import ttnn
+        from tensix_runner import ops
+
+        normed = ops.rms_norm(x, None, self.cfg.eps)
+        out = ttnn.multiply(normed, scale, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(normed)
+        return out
 
     def _embed_from_ids(self, tok_ids_dev):
         import ttnn
@@ -254,11 +280,14 @@ class Qwen38MTPDrafter:
 
         en = tp4.fast_rms_norm(emb, self.enorm, self.cfg.eps, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(emb)
-        flat = _4h_to_flat_decode(hidden, self.cfg.hc_count, self.cfg.dim)
-        hn = ops.rms_norm(flat, self.hnorm, self.cfg.eps)
-        ttnn.deallocate(flat)
-        hn4 = _flat_decode_to_4h(hn, self.cfg.hc_count, self.cfg.dim)
-        ttnn.deallocate(hn)
+        if self.hidden_norm == "each":
+            hn4 = self._norm_each(hidden, self.hnorm)
+        else:
+            flat = _4h_to_flat_decode(hidden, self.cfg.hc_count, self.cfg.dim)
+            hn = ops.rms_norm(flat, self.hnorm, self.cfg.eps)
+            ttnn.deallocate(flat)
+            hn4 = _flat_decode_to_4h(hn, self.cfg.hc_count, self.cfg.dim)
+            ttnn.deallocate(hn)
         e = ops.rows(tp4.local_linear(en, self.fc_embedding, "hifi4"), 1)
         ttnn.deallocate(en)
         h = ops.rows(tp4.local_linear(hn4, self.fc_hidden, "hifi4"), self.cfg.hc_count)
@@ -280,17 +309,23 @@ class Qwen38MTPDrafter:
         ttnn.deallocate(emb)
         e = ops.rows(tp4.local_linear(en, self.fc_embedding, "hifi4"), t)
         ttnn.deallocate(en)
-        flat = ttnn.concat(list(streams), dim=3)
-        hn = ops.rms_norm(flat, self.hnorm, self.cfg.eps)  # one RMS over all four streams of a row
-        ttnn.deallocate(flat)
+        hn = None
+        if self.hidden_norm == "one":
+            flat = ttnn.concat(list(streams), dim=3)
+            hn = ops.rms_norm(flat, self.hnorm, self.cfg.eps)  # one RMS over all four streams of a row
+            ttnn.deallocate(flat)
         out = []
         for s in range(self.cfg.hc_count):
-            part = ttnn.slice(hn, [0, 0, 0, s * dim], [1, 1, t, (s + 1) * dim])
+            if hn is None:
+                part = self._norm_each(streams[s], self.hnorm_rows[s])
+            else:
+                part = ttnn.slice(hn, [0, 0, 0, s * dim], [1, 1, t, (s + 1) * dim])
             h = ops.rows(tp4.local_linear(part, self.fc_hidden, "hifi4"), t)
             ttnn.deallocate(part)
             out.append(ttnn.add(h, e))
             ttnn.deallocate(h)
-        ttnn.deallocate(hn)
+        if hn is not None:
+            ttnn.deallocate(hn)
         ttnn.deallocate(e)
         return tuple(out)
 

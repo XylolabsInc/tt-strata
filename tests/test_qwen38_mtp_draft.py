@@ -744,8 +744,8 @@ def bh_device():
         ttnn.close_device(dev)
 
 
-@pytest.mark.parametrize("large_stream", [False, True])
-def test_mtp_join_global_rms(bh_device, large_stream):
+@pytest.mark.parametrize("kind,large_stream", [("one", False), ("one", True), ("each", False), ("each", True)])
+def test_mtp_join_hidden_norm(bh_device, kind, large_stream):
     ttnn = pytest.importorskip("ttnn")
     _paths.ensure_kernels_on_path()
     from tensix_runner import ops
@@ -766,7 +766,8 @@ def test_mtp_join_global_rms(bh_device, large_stream):
     drafter = object.__new__(Qwen38MTPDrafter)
     drafter.cfg = SimpleNamespace(hc_count=4, dim=dim, eps=1e-6)
     drafter.enorm = ops.norm_weight(bh_device, eg, offset=1.0)
-    drafter.hnorm = ops.norm_weight(bh_device, hg, offset=1.0)
+    drafter.device = bh_device
+    drafter._load_hidden_norm(hg, kind)
     drafter.fc_embedding = tp4.replicated_matrix(bh_device, ew, "bf16", 1)
     drafter.fc_hidden = tp4.replicated_matrix(bh_device, hw, "bf16", 1)
     hd = _to_tile(ttnn, hidden, ttnn.bfloat16, bh_device)
@@ -780,8 +781,9 @@ def test_mtp_join_global_rms(bh_device, large_stream):
         eg64 = (eg.float() + 1).to(torch.bfloat16).double()
         hg64 = (hg.float() + 1).to(torch.bfloat16).double().reshape(1, 1, 4, dim)
         en = e * torch.rsqrt(e.square().mean(dim=-1, keepdim=True) + 1e-6) * eg64
-        hn = h * torch.rsqrt(h.square().mean(dim=(-2, -1), keepdim=True) + 1e-6) * hg64
-        expected = en @ ew.double().T + hn @ hw.double().T
+        normed = {"one": h * torch.rsqrt(h.square().mean(dim=(-2, -1), keepdim=True) + 1e-6) * hg64,
+                  "each": h * torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + 1e-6) * hg64}
+        expected = en @ ew.double().T + normed[kind] @ hw.double().T
         assert torch.linalg.vector_norm(got - expected) / torch.linalg.vector_norm(expected) < 0.01
         rows = 40  # the same row between different ones, in the second tile
         other = torch.randn(4, rows, dim, generator=rng).to(torch.bfloat16)
@@ -795,11 +797,11 @@ def test_mtp_join_global_rms(bh_device, large_stream):
             ttnn.deallocate(x)
         assert torch.linalg.vector_norm(prompt_row - expected) / torch.linalg.vector_norm(expected) < 0.01
         if large_stream:
-            per_stream = h * torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + 1e-6) * hg64
-            wrong = en @ ew.double().T + per_stream @ hw.double().T
+            other_kind = normed["each" if kind == "one" else "one"]
+            wrong = en @ ew.double().T + other_kind @ hw.double().T
             assert torch.linalg.vector_norm(got - wrong) / torch.linalg.vector_norm(wrong) > 0.2
     finally:
-        for tensor in (hd, out, drafter.enorm, drafter.hnorm):
+        for tensor in (hd, out, drafter.enorm, drafter.hnorm, *getattr(drafter, "hnorm_rows", ())):
             if tensor is not None:
                 ttnn.deallocate(tensor)
         for weight in (drafter.fc_embedding, drafter.fc_hidden):

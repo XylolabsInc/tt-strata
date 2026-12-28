@@ -12,6 +12,7 @@ torch = pytest.importorskip("torch")
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from tt_strata.format.qwen38_store import mtp_hidden_norm
 from tt_strata.packers import pack_qwen38_full as P
 
 LM = "model.language_model."
@@ -124,6 +125,7 @@ def codes(small, tmp_path):
 
     for lay in blobs:
         write(lay)
+    (folder / "result.json").write_text(json.dumps({"layers": {"0": {}, "1": {}, "2": {}, "mtp_norm": "each"}}))
     return folder, blobs, write
 
 
@@ -139,7 +141,8 @@ def test_calibrated_codes_replace_only_the_experts(small, codes, tmp_path):
         assert b[f"experts/layer_{lay:02d}.bfp4.bin"] == x.numpy().tobytes()
     state = json.loads((store / "pack_state.json").read_text())
     assert state["calibrated"] is True and state["calib"]["list_sha256"] == "ab" and set(state["calib_codes"]) == {"0", "1", "2"}
-    assert json.loads((plain / "pack_state.json").read_text())["calibrated"] is False
+    assert state["mtp_norm"] == "each" == mtp_hidden_norm(store)
+    assert json.loads((plain / "pack_state.json").read_text())["calibrated"] is False and mtp_hidden_norm(plain) == "one"
     before = {f: f.stat().st_mtime_ns for f in (store / "experts").iterdir()}
     pack(store, reuse, "--calib-codes", str(folder))
     assert before == {f: f.stat().st_mtime_ns for f in (store / "experts").iterdir()} and contents(store) == b
@@ -189,3 +192,28 @@ def test_restart_with_codes_gives_the_same_store(small, codes, tmp_path, lost):
     kept.rename(reuse / names[lost - 1])
     pack(again, reuse, "--calib-codes", str(folder))
     assert contents(again) == contents(whole)
+
+
+def test_the_drafters_norm_must_be_known(small, codes, tmp_path):
+    _, reuse, _ = small
+    folder, _, _ = codes
+    result = folder / "result.json"
+    store = tmp_path / "store"
+    pack(store, reuse, "--calib-codes", str(folder))
+    result.write_text(json.dumps({"layers": {"mtp_norm": "one"}}))
+    with pytest.raises(ValueError, match="started with mtp_norm 'each'"):
+        pack(store, reuse, "--calib-codes", str(folder))
+    for n, text in enumerate(('{"layers": {}}', '{"layers": {"mtp_norm": "both"}}')):
+        result.write_text(text)
+        with pytest.raises(ValueError, match="expected 'one' or 'each'"):
+            pack(tmp_path / f"s{n}", reuse, "--calib-codes", str(folder))
+    result.unlink()
+    with pytest.raises(ValueError, match="mtp_norm is None"):
+        pack(tmp_path / "none", reuse, "--calib-codes", str(folder))
+    state = json.loads((store / "pack_state.json").read_text())
+    del state["mtp_norm"]
+    (store / "pack_state.json").write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="mtp_norm is None"):  # a calibrated store that doesn't say it
+        mtp_hidden_norm(store)
+    (store / "pack_state.json").unlink()
+    assert mtp_hidden_norm(store) == "one"
