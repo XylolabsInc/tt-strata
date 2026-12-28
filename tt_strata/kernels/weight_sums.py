@@ -243,8 +243,10 @@ def derived(path, layout: str, make):
     """`make()` returns the four arrays of an image in another layout, and anything else. It runs again if a sum is wrong."""
     want = [recorded(path, f"{name}@{layout}") for name in PARTS] if on() else [None]
     if None in want:
-        unlisted()
-        return make()
+        arrays, *more = make()
+        if any(expected(a) is None for a in arrays):  # else `make` left everything as it was
+            unlisted()
+        return arrays, *more
     result = []
 
     def attempt():

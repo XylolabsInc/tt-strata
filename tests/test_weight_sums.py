@@ -134,6 +134,8 @@ def test_a_derived_image_is_made_again(store):
 
     arrays, more = ws.derived(root / IMAGE, "other", make)
     assert len(made) == 2 and more == "more" and np.array_equal(arrays[2], parts["dn"])
+    ws.derived(root / IMAGE, "unlisted", lambda: (arrays,))
+    assert ws.stats["missing"] == 0
     ws.derived(root / IMAGE, "unlisted", make)
     assert ws.stats["missing"] == 1
 
