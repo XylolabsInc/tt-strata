@@ -127,9 +127,28 @@ SEND_PRODUCERS = {
 NOC_READ = "A completed NoC read supplies the payload."
 PACKER = "The packer supplies the payload before cb_wait_front returns."
 EXCEPTIONS = {
-    "bh_gated_add_pack_writer.cpp": (
+    "bh_kv_rollback.cpp": (
         (PACKER, (
-            "noc_async_write_page(pt,out_acc,get_read_ptr(cb_out))",
+            "noc_async_write(tiles_l1+t*CBYTES,cache_acc.get_noc_addr(page+t),CBYTES)",
+        )),
+    ),
+    "bh_gdn_ring_writer.cpp": (
+        ("Local start flag: the reader needs no payload with it.", (
+            "noc_semaphore_set(sem0,1)",
+        )),
+        ("Private reset after the semaphore wait.", (
+            "noc_semaphore_set(sem1,0)",
+        )),
+        ("The writing branch ends with its own read-back.", (
+            "noc_async_write(rb+o_cs_out+c*sx,cs_out_acc.get_noc_addr(page,0),3u*32u)",
+            "noc_async_write(rb+o_cs_out+c*sx+512u,cs_out_acc.get_noc_addr(page,512u),3u*32u)",
+        )),
+        (PACKER, (
+            "noc_async_write_page(bh*kv+t,d_acc,rd+t*ts)",
+        )),
+        (NOC_READ, (
+            "noc_async_write_page(b*HV*Vt+hv*Vt+t,o_acc,stage+t*to)",
+            "noc_async_write_page(b*HV*Vt+hv*Vt+t,o_acc,stage+t*to)",
         )),
     ),
     "bh_clamped_swiglu_writer.cpp": (

@@ -666,7 +666,84 @@ class BlackholeQwen38GDN:
             **extra_kw,
         )
 
-    def decode(self, h, cos, sin, pos, mcs, *, defer_reduce: bool = False):
+    def init_state_ring(self, R: int, *, ctrl=None):
+        """Allocate an (R + 1)-slot state and conv ring for traced multi-row verify (off unless STRATA_GDN_RING_VERIFY=1)."""
+        if os.environ.get("STRATA_GDN_RING_VERIFY", "0") != "1":
+            raise RuntimeError("init_state_ring requires STRATA_GDN_RING_VERIFY=1")
+        import ttnn
+        from tt_strata.kernels.gdn_ring_verify import GDNStateRing
+
+        old = getattr(self, "_state_ring", None)
+        if old is not None:
+            old.deallocate_extra()
+            if getattr(old, "_owns_ctrl", False) and old.ctrl is not ctrl:
+                ttnn.deallocate(old.ctrl)
+        ring = GDNStateRing(
+            self.model.device, R, self.state, self.conv_state_3d, chips=self.chips, ctrl=ctrl
+        )
+        self._state_ring = ring
+        return ring
+
+    def _run_verify_ring(self, qkvz_c, gdec_c, beta_c, R: int, ctrl=None):
+        """Run R-row GDN verify with rollback ring (only active when STRATA_GDN_RING_VERIFY=1)."""
+        if os.environ.get("STRATA_GDN_RING_VERIFY", "0") != "1":
+            raise RuntimeError("_run_verify_ring requires STRATA_GDN_RING_VERIFY=1")
+        import ttnn
+        from tt_strata.kernels.gdn_ring_verify import gated_delta_ring_verify
+
+        ring = getattr(self, "_state_ring", None)
+        if ring is None or ring.R != R:
+            ring = self.init_state_ring(R, ctrl=ctrl)
+        c = self.model.cfg
+        qkvz_3d = ttnn.reshape(qkvz_c, (1, R, int(qkvz_c.shape[-1])))
+        return gated_delta_ring_verify(
+            qkvz_3d, gdec_c, beta_c, ring.states, ctrl if ctrl is not None else ring.ctrl,
+            num_heads=self.kh_loc, num_v_heads=self.vh_loc,
+            head_k_dim=c.k_dim, head_v_dim=c.v_dim,
+            cols=(0, self.kd_loc // TILE, (2 * self.kd_loc) // TILE),
+            a_col=0, b_col=0,
+            raw_gates=None,
+            gate=qkvz_3d, gate_col=self.conv_loc // TILE,
+            norm_weight=self.norm_3d, norm_eps=self.eps,
+            out_dtype=ttnn.bfloat16,
+            conv_ring=(ring.conv_states, self.conv_taps_3d, None),
+            state_prefetch=2,
+            output_gate_type="sigmoid",
+        )
+
+    def decode_verify_ring(self, h, R: int, ctrl=None):
+        """Multi-row traced verify path for GDN (off by default; requires STRATA_GDN_RING_VERIFY=1)."""
+        if os.environ.get("STRATA_GDN_RING_VERIFY", "0") != "1":
+            raise RuntimeError("decode_verify_ring requires STRATA_GDN_RING_VERIFY=1")
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+        from tt_strata.kernels import strata_moe as sm
+
+        hr = ops.rows(h, R)
+        if self.fuse_ab:
+            w_qkvz_tot = self.conv_loc + self.vd_loc
+            qkvzab = ops.rows(tp4.local_linear(hr, self.w_qkvz, ops.fidelity_for(self.qkv_fmt)), R)
+            qkvz = ttnn.slice(qkvzab, [0, 0, 0, 0], [1, 1, R, w_qkvz_tot])
+            a = ttnn.slice(qkvzab, [0, 0, 0, w_qkvz_tot], [1, 1, R, w_qkvz_tot + self.pad_v])
+            b = ttnn.slice(qkvzab, [0, 0, 0, w_qkvz_tot + self.pad_v], [1, 1, R, w_qkvz_tot + 2 * self.pad_v])
+            ttnn.deallocate(qkvzab)
+            af = ttnn.typecast(a, ttnn.float32); ttnn.deallocate(a)
+            a_plus = ttnn.add(af, self.dt_bias_loc); ttnn.deallocate(af)
+            sp = ttnn.softplus(a_plus); ttnn.deallocate(a_plus)
+            gdec = ttnn.reshape(ttnn.multiply(sp, self.a_neg_loc), (1, R, self.pad_v)); ttnn.deallocate(sp)
+            bf = ttnn.typecast(b, ttnn.float32); ttnn.deallocate(b)
+            beta = ttnn.reshape(ttnn.sigmoid(bf), (1, R, self.pad_v)); ttnn.deallocate(bf)
+        else:
+            qkvz = ops.rows(tp4.local_linear(hr, self.w_qkvz, ops.fidelity_for(self.qkv_fmt)), R)
+            gdec, beta = self._gates_local(hr, R)
+        o_3d = self._run_verify_ring(qkvz, gdec, beta, R, ctrl=ctrl)
+        ttnn.deallocate(qkvz); ttnn.deallocate(gdec); ttnn.deallocate(beta)
+        y_part = tp4.local_linear(ttnn.reshape(o_3d, (1, 1, R, self.vd_loc)), self.w_out, ops.fidelity_for(self.out_fmt), mc=sm.ccl_mem_cfg())
+        ttnn.deallocate(o_3d)
+        return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), R)
+
+    def decode(self, h, cos, sin, pos, mcs):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -702,6 +779,9 @@ class BlackholeQwen38GDN:
         if pos_start == 0:
             z_st = ttnn.zeros_like(self.state); ttnn.copy(z_st, self.state); ttnn.deallocate(z_st)
             z_cs = ttnn.zeros_like(self.conv_state_3d); ttnn.copy(z_cs, self.conv_state_3d); ttnn.deallocate(z_cs)
+            ring = getattr(self, "_state_ring", None)
+            if ring is not None:
+                ring.set_active_slot(0)
 
         t_pad = int(h.shape[-2])
         if self.fuse_ab:
@@ -869,13 +949,18 @@ class BlackholeQwen38GatedAttnTP4:
             self.wqkv_fused = flw
         else:
             wt = torch.cat([x.T.contiguous() for x in per_rank_nk], dim=-1).contiguous()
+            mesh_kw = (
+                {}
+                if (self.chips <= 1 and os.environ.get("STRATA_Q38_MTP_DRAFT", "0") == "1")
+                else {"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=-1)}
+            )
             self.wqkv_fused = ttnn.as_tensor(
                 wt,
                 dtype=tr_weights.dtype(self.qkv_fmt),
                 layout=ttnn.TILE_LAYOUT,
                 device=dev,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=-1),
+                **mesh_kw,
             )
         self.wo = tp4.sharded_row_matrix(dev, ex.get(p + "o_proj.weight"), self.o_fmt, self.chips)
 
@@ -1617,6 +1702,8 @@ class Qwen38StageHost:
             except Exception:
                 pass
             self._trace_out = None
+        if getattr(self, "_mtp_drafter", None) is not None:
+            self._mtp_drafter.release_trace()
 
     def warm_up_steps(self):
         return warm_up_steps(
@@ -1854,6 +1941,33 @@ class Qwen38StageHost:
         for t in ins:
             ttnn.deallocate(t)
         return res
+
+    def init_mtp_drafter(self, **kw):
+        """Load MTP layer 48 drafter (off by default; requires STRATA_Q38_MTP_DRAFT=1)."""
+        if os.environ.get("STRATA_Q38_MTP_DRAFT", "0") != "1":
+            raise RuntimeError("init_mtp_drafter requires STRATA_Q38_MTP_DRAFT=1")
+        from .qwen38_mtp import Qwen38MTPDrafter
+
+        self._mtp_drafter = Qwen38MTPDrafter(self, **kw)
+        return self._mtp_drafter
+
+    def draft(self, hidden, token, position: int):
+        """Run one MTP layer 48 draft step on device (requires STRATA_Q38_MTP_DRAFT=1)."""
+        if os.environ.get("STRATA_Q38_MTP_DRAFT", "0") != "1":
+            raise RuntimeError("draft requires STRATA_Q38_MTP_DRAFT=1")
+        drafter = getattr(self, "_mtp_drafter", None)
+        if drafter is None:
+            drafter = self.init_mtp_drafter()
+        return drafter.draft(hidden, token, position)
+
+    def rollback_mtp(self, to_pos: int, *, immediate: bool = False):
+        """Roll back MTP layer 48's KV cache after rejected draft(s) (requires STRATA_Q38_MTP_DRAFT=1)."""
+        if os.environ.get("STRATA_Q38_MTP_DRAFT", "0") != "1":
+            raise RuntimeError("rollback_mtp requires STRATA_Q38_MTP_DRAFT=1")
+        drafter = getattr(self, "_mtp_drafter", None)
+        if drafter is None:
+            raise RuntimeError("rollback_mtp: MTP drafter not initialized")
+        return drafter.rollback(to_pos, immediate=immediate)
 
 
 def _stage_worker(stage_id: int, spec: dict, store_dir: str, max_seq: int, use_trace: bool, fast_kernels: bool, in_q, out_q, cmd_q):

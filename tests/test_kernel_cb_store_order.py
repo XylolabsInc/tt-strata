@@ -316,10 +316,10 @@ GUARDED_FRAGMENTS = {
 
 NOC = "A completed NoC read supplied the payload."
 EXCEPTIONS = {
-    "bh_gated_add_pack_reader.cpp": (
-        ("The writing branch ends with its own read-back.", (
-            "cb_push_back(cb_yr,1)",
-            "cb_push_back(cb_sh,1)",
+    "bh_gdn_ring_writer.cpp": (
+        (NOC, (
+            "cb_push_back(cb_S0,kv)",
+            "cb_push_back(cb_oasm,Vt)",
         )),
     ),
     "bh_kda_1pass_reader.cpp": (
