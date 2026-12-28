@@ -236,7 +236,7 @@ def step_clamp_order(enabled):
         if "CLAMP_AFTER_SILU = " in text:
             text, count = re.subn(r"CLAMP_AFTER_SILU = get_compile_time_arg_val\(\d+\) != 0;",
                                   "CLAMP_AFTER_SILU = true;", text)
-            if count != 1:
+            if count == 0:  # the row-split program in the same file has the constant too
                 raise ValueError("Step clamp source anchor changed upstream")
             return text
         # Move the clamp in the mixed prefill kernel.

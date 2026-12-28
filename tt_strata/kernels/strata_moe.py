@@ -49,6 +49,7 @@ BFP2_DB = 256
 _SOURCES: Dict[Tuple[str, str], str] = {}
 _PROGRAMS: Dict[tuple, ttnn.ProgramDescriptor] = {}
 _H128_DEV: Dict[int, object] = {}
+_ROW_SPLIT_XY: Dict[tuple, object] = {}
 
 
 def _kernel_text(filename: str) -> str:
@@ -61,6 +62,11 @@ def _source(filename: str, role_define: str) -> str:
         txt = _kernel_text(filename)
         _SOURCES[key] = f"#define {role_define} 1\n{txt}"
     return _SOURCES[key]
+
+
+def _row_split_source(source: str, codecs: int) -> str:
+    role, sep, body = source.partition("\n")
+    return f"{role}{sep}#define STRATA_GU_ROW_SPLIT {codecs}u\n{body}"
 
 
 def _cb(cores, index: int, dtype, page_size: int, pages: int):
@@ -112,6 +118,74 @@ def _place_cores(device, banks: int, cpb: int) -> List[Tuple[ttnn.CoreCoord, int
         for j in range(cpb):
             out.append((per_bank[b][j], b, j))
     return out
+
+
+def _place_row_split_cores(device, banks: int, n_workers: int) -> List[Tuple[ttnn.CoreCoord, int]]:
+    """Place `n_workers` cores grouped contiguously by nearest DRAM bank `0..banks-1`."""
+    g = device.compute_with_storage_grid_size()
+    assert g.x * g.y >= n_workers, f"Grid {g.x}x{g.y} too small for {n_workers} workers"
+    q, r = divmod(n_workers, banks)
+    bank_counts = [q + (1 if b < r else 0) for b in range(banks)]
+    try:
+        best = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)
+    except (RuntimeError, AttributeError):
+        best = None
+    if best is None or len(best) < banks:
+        all_cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+        out: List[Tuple[ttnn.CoreCoord, int]] = []
+        idx = 0
+        for b in range(banks):
+            for _ in range(bank_counts[b]):
+                out.append((all_cores[idx], b))
+                idx += 1
+        return out
+    free = {(cx, cy) for cx in range(g.x) for cy in range(g.y)}
+    per_bank: List[List[ttnn.CoreCoord]] = [[] for _ in range(banks)]
+    max_cnt = max(bank_counts)
+    for j in range(max_cnt):
+        for b in range(banks):
+            if j >= bank_counts[b]:
+                continue
+            o = best[b]
+            cx, cy = min(free, key=lambda f, o=o: (abs(f[0] - o.x) + abs(f[1] - o.y), f[1], f[0]))
+            free.discard((cx, cy))
+            per_bank[b].append(ttnn.CoreCoord(cx, cy))
+    out = []
+    for b in range(banks):
+        for c in per_bank[b]:
+            out.append((c, b))
+    return out
+
+
+def _row_split_xy_table(device, coords: Sequence[ttnn.CoreCoord]):
+    """Build or reuse a 512-byte DRAM lookup table of packed `(noc_x << 16) | noc_y` worker coords."""
+    is_mesh = hasattr(device, "get_num_devices") and int(device.get_num_devices()) > 1
+    if is_mesh and hasattr(device, "get_device_ids") and len(device.get_device_ids()) != int(device.get_num_devices()):
+        return None
+    key = (id(device), tuple((int(c.x), int(c.y)) for c in coords))
+    cached = _ROW_SPLIT_XY.get(key)
+    if cached is not None and cached.is_allocated():
+        return cached
+    try:
+        translated = [device.worker_core_from_logical_core(c) for c in coords]
+    except RuntimeError as exc:
+        if "returned value that differs from reference" not in str(exc):
+            raise
+        return None
+    xy_i32 = torch.zeros(128, dtype=torch.int32)
+    for idx, nc in enumerate(translated):
+        xy_i32[idx] = (int(nc.x) << 16) | int(nc.y)
+    xy_u8 = xy_i32.view(torch.uint8).reshape(1, 512).contiguous()
+    tbl = ttnn.from_torch(
+        xy_u8,
+        dtype=ttnn.uint8,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        **({"mesh_mapper": ttnn.ReplicateTensorToMesh(device)} if is_mesh else {}),
+    )
+    _ROW_SPLIT_XY[key] = tbl
+    return tbl
 
 
 def _fwht_work_x(device, n_blocks: int) -> List[Tuple[ttnn.CoreCoord, int, int]]:
@@ -836,12 +910,35 @@ def gate_up(
     nc = 6
     np_cnt = ((kt // gt) + 31) // 32
     g_sz = dev.compute_with_storage_grid_size()
-    max_exp_cpb = max(1, (int(g_sz.x) * int(g_sz.y)) // (banks * gu_ps))
+    grid_cores = int(g_sz.x) * int(g_sz.y)
+    max_exp_cpb = max(1, grid_cores // (banks * gu_ps))
+    from tt_strata.kernels.strata_moe_tp4i import (
+        GU_ROW_SPLIT_MAX_WORKERS,
+        gu_row_split_eligible,
+        gu_row_split_enabled,
+    )
+    row_split = (
+        gu_row_split_enabled()
+        and "gu" not in P.get("trit_parts", ())
+        and gu_row_split_eligible(
+            H, I, k, banks, gu_ps, mode, grid_cores=grid_cores, group_size=gt * TILE
+        )
+    )
+    rs_work = None
+    xy_table = None
+    if row_split:
+        n_workers = min(grid_cores, GU_ROW_SPLIT_MAX_WORKERS)
+        rs_work = _place_row_split_cores(dev, banks, n_workers)
+        xy_table = _row_split_xy_table(dev, [c for c, _ in rs_work])
+        if xy_table is None:
+            row_split = False
+            rs_work = None
     # On Flash a rank often routes to at most three experts. Let a bank's
     # twelve workers cover four column pairs each for three local experts.
     # Skip under TP4_I where every chip executes all k experts uniformly.
     balance = (
-        os.environ.get("STRATA_BALANCE_MCKP_GU") == "1" and act_mode_id == 1
+        not row_split
+        and os.environ.get("STRATA_BALANCE_MCKP_GU") == "1" and act_mode_id == 1
         and (H, I, banks, gu_ps) == (1536, 1792, 8, 2)
         and exp_cpb == 5 and max_exp_cpb >= 6
         and P.get("sharding", "ep") != "tp4_i"
@@ -852,8 +949,181 @@ def gate_up(
     total_cpb = gu_ps * exp_cpb
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     h = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, k * I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
-    work = _place_cores(dev, banks, total_cpb)
     fidelity = _moe_fidelity()
+    if row_split:
+        assert rs_work is not None and xy_table is not None
+        n_workers = len(rs_work)
+        codec_mask = sum(1 << c for c in P.get("routed_codecs", range(5)) if c < 5)  # 255 marks an expert of another chip
+        key = (
+            "strata_gu_bh_rs",
+            codec_mask,
+            str(fidelity),
+            id(dev),
+            H,
+            I,
+            banks,
+            gu_ps,
+            k,
+            n_workers,
+            gt,
+            bool(ids32),
+            lim_bits,
+            clamp_after_silu,
+            act_mode_id,
+            str(x_rot.memory_config()),
+            str(ids.memory_config()),
+            str(w.memory_config()),
+            str(xy_table.memory_config()),
+            str(mc),
+        )
+
+        def build_program_rs(fast_mode):
+            cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
+            prog = _PROGRAMS.get(cache_key)
+            if prog is None:
+                cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _ in rs_work])
+                w4_pages = 2 * kw * nc  # 96
+                w2_pages = 2 * kw * nc  # 96
+                wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
+                cbs = [
+                    _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
+                    _cb(cores, 1, ttnn.bfloat16, BF_TILE, kt),
+                    _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w4_pages),
+                    _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w2_pages),
+                    _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+                    _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
+                    _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
+                    _cb(cores, 7, ttnn.float32, FP32_TILE, 2 * nc),
+                    _cb(cores, 8, ttnn.float32, FP32_TILE, 2 * nc),
+                    _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
+                    _cb(cores, 10, ttnn.bfloat16, BF_TILE, 1),
+                    _cb(cores, 11, ttnn.bfloat16, BF_TILE, 14),
+                    _cb(cores, 12, ttnn.bfloat16, BF_TILE, 15),
+                    _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w4_pages),
+                    _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w2_pages),
+                    _cb(cores, 15, ttnn.float32, FP32_TILE, 3),
+                    _cb(cores, 16, ttnn.bfloat16, BF_TILE, 12),
+                    _cb(cores, 17, ttnn.float32, FP32_TILE, 2),
+                    _cb(cores, 18, ttnn.float32, FP32_TILE, 6),
+                ]
+                semaphores = [
+                    ttnn.SemaphoreDescriptor(
+                        id=0,
+                        core_type=ttnn.CoreType.WORKER,
+                        core_ranges=cores,
+                        initial_value=0,
+                    )
+                ]
+                ct_r = [kt, kw, nc, k, n_workers, banks, pairs, int(ids32), w2_pages, gu_ps, gt, 0]
+                for t in (x_rot, ids, w, P["gu_meta"]):
+                    ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+                ct_w = [kt, kw, nc, k, n_workers, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id, 0]
+                for t in (h, ids, P["gu_meta"], xy_table):
+                    ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+                ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits, gt, int(clamp_after_silu)]
+
+                ccfg = ttnn.ComputeConfigDescriptor(
+                    math_fidelity=fidelity,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=True,
+                )
+                utd = [ttnn.UnpackToDestMode.Default] * 64
+                utd[17] = ttnn.UnpackToDestMode.UnpackToDestFp32
+                ccfg.unpack_to_dest_mode = utd
+
+                rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                for wid, (c, home_bank) in enumerate(rs_work):
+                    vc = home_bank & 3
+                    rd[c.x][c.y] = [
+                        x_rot.buffer_address(),
+                        P["gu"].buffer_address(),
+                        P["gu_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        w.buffer_address(),
+                        wid,
+                        home_bank,
+                        vc,
+                    ]
+                    wr[c.x][c.y] = [
+                        h.buffer_address(),
+                        P["gu"].buffer_address(),
+                        P["gu_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        xy_table.buffer_address(),
+                        wid,
+                        home_bank,
+                        vc,
+                    ]
+
+                prog = ttnn.ProgramDescriptor(
+                    kernels=[
+                        ttnn.KernelDescriptor(
+                            kernel_source=_row_split_source(_source("strata_moe_gu.cpp", "STRATA_GU_READER"), codec_mask),
+                            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                            core_ranges=cores,
+                            compile_time_args=ct_r,
+                            runtime_args=rd,
+                            config=ttnn.ReaderConfigDescriptor(),
+                        ),
+                        ttnn.KernelDescriptor(
+                            kernel_source=_row_split_source(_source("strata_moe_gu.cpp", "STRATA_GU_WRITER"), codec_mask),
+                            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                            core_ranges=cores,
+                            compile_time_args=ct_w,
+                            runtime_args=wr,
+                            config=ttnn.WriterConfigDescriptor(),
+                        ),
+                        ttnn.KernelDescriptor(
+                            kernel_source=mckp_dispatch.compute_source(
+                                _row_split_source(_source("strata_moe_gu.cpp", "STRATA_GU_COMPUTE"), codec_mask),
+                                fast_mode,
+                            ),
+                            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                            core_ranges=cores,
+                            compile_time_args=mckp_dispatch.compute_args(ct_c, fast_mode),
+                            runtime_args=ttnn.RuntimeArgs(),
+                            config=ccfg,
+                        ),
+                    ],
+                    semaphores=semaphores,
+                    cbs=cbs,
+                )
+                _PROGRAMS[cache_key] = prog
+            else:
+                rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+                for wid, (c, home_bank) in enumerate(rs_work):
+                    vc = home_bank & 3
+                    rd[c.x][c.y] = [
+                        x_rot.buffer_address(),
+                        P["gu"].buffer_address(),
+                        P["gu_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        w.buffer_address(),
+                        wid,
+                        home_bank,
+                        vc,
+                    ]
+                    wr[c.x][c.y] = [
+                        h.buffer_address(),
+                        P["gu"].buffer_address(),
+                        P["gu_meta"].buffer_address(),
+                        ids.buffer_address(),
+                        xy_table.buffer_address(),
+                        wid,
+                        home_bank,
+                        vc,
+                    ]
+            return prog
+
+        try:
+            mckp_dispatch.launch(P, key, kt, [x_rot, P["gu"], P["gu_meta"], ids, w, xy_table, h], build_program_rs)
+        except Exception:
+            ttnn.deallocate(h)
+            raise
+        return h
+
+    work = _place_cores(dev, banks, total_cpb)
     key = (
         "strata_gu_bh",
         str(fidelity),

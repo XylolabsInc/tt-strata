@@ -224,15 +224,15 @@ GUARDED_FRAGMENTS = {
         ),
     ),
     "strata_moe_gu.cpp": (
-        "strata::store_done(o + 540u); } cb_push_back(cb_one, 1);",
+        ((), "strata::store_done(o + 540u); } cb_push_back(cb_one, 1);", 2),
         "strata::store_done(md + (n_units > 0u ? 4u * n_units + 3u : 1u)); } cb_push_back(cb_meta, 1);",
-        """
+        ((), """
         if constexpr (KT > 0u) {
             constexpr uint32_t row = ((KT - 1u) % KT_PER_PASS) / GT;
             strata::store_done(xs_ptr + (KT - 1u) * BF_TILE + smoe::row_off(row) + 540u);
         }
         cb_push_back(cb_xs, KT);
-        """,
+        """, 2),
         (
             (
                 "if (cols > 0u && r_act > 0u) { strata::store_done(dst_cb + (cols - 1u) * BF_TILE + row_off(r_act - 1u) + 540u); }",
@@ -471,6 +471,26 @@ EXCEPTIONS = {
         )),
     ),
     "strata_moe_gu.cpp": (
+        ("The writing branch ends with its own read-back.", (
+            "cb_push_back(cb_meta,1)",
+            "cb_push_back(cb_s,NC)",
+            "cb_push_back(cb_w2,CB_STEP)",
+            "cb_push_back(cb_xs,KT)",
+            "cb_push_back(cb_w2b,CB_STEP)",
+        )),
+        (NOC, (
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_x,KT)",
+            "cb_push_back(cb_w4,CB_STEP)",
+            "cb_push_back(cb_w4,CB_STEP)",
+            "cb_push_back(cb_w4,CB_STEP)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_w4b,CB_STEP)",
+            "cb_push_back(cb_w4b,CB_STEP)",
+            "cb_push_back(cb_w4b,CB_STEP)",
+        )),
         (NOC, (
             "cb_push_back(cb_x,KT)",
             "cb_push_back(cb_xs,KT)",

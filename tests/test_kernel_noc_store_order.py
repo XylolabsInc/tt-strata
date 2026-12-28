@@ -229,6 +229,18 @@ EXCEPTIONS = {
         )),
     ),
     "strata_moe_gu.cpp": (
+        ("Private reset after the semaphore wait.", (
+            "noc_semaphore_set(sem,0u)",
+        )),
+        (PACKER, (
+            "noc_async_write(tile,get_noc_addr(ox,oy,dst),64u)",
+            "noc_async_write(tile+1024u,get_noc_addr(ox,oy,dst+64u),64u)",
+            "noc_async_write_page(tk.slot*PAIRS+tk.out_p0+p,h_acc,rd+p*BF_TILE)",
+            "noc_async_write_page(tk.slot*(PAIRS*2u)+tk.out_p0*2u+j,h_acc,rd+j*BF_TILE)",
+        )),
+        ("A completed NoC write barrier has already ordered the transfer.", (
+            "noc_semaphore_inc(get_noc_addr(ox,oy,sem_addr),1u)",
+        )),
         (PACKER, (
             "noc_async_write_page(u_slot[u]*PAIRS+u_p0[u]+p,h_acc,rd+p*BF_TILE)",
             "noc_async_write_page(u_slot[u]*(PAIRS*2u)+u_p0[u]*2u+j,h_acc,rd+j*BF_TILE)",

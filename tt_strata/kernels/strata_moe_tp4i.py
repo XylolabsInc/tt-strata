@@ -129,6 +129,329 @@ def optimal_tp4i_gu_exp_cpb(
     return max(1, (k + min_waves - 1) // min_waves)
 
 
+GU_ROW_SPLIT_MAX_WORKERS = 128
+GU_ROW_SPLIT_MAX_TASKS = 32
+GU_ROW_SPLIT_MAX_HELPERS = 16
+GU_ROW_SPLIT_EXTRA_L1_BYTES = 47_104  # cb_mail(12 KiB) + cb_part(8 KiB) + cb_hpart(24 KiB) + cb_wscr(+2 KiB)
+
+
+def gu_row_split_enabled() -> bool:
+    """Return True when STRATA_GU_ROW_SPLIT=1 is set in the environment."""
+    val = os.environ.get("STRATA_GU_ROW_SPLIT", "0").strip()
+    if val not in ("0", "1"):
+        raise ValueError(f"STRATA_GU_ROW_SPLIT must be 0 or 1, got {val!r}")
+    return val == "1"
+
+
+def gu_row_split_codec_weight(codec: int, pc: int = 1) -> int:
+    """Per-q-step (16 K-tiles) compute cost weight matching strata_moe_gu.cpp."""
+    if codec == CODEC_S3K:
+        return 11 * pc
+    if codec in (CODEC_S2K, CODEC_S15_5TRIT):
+        return 8 * pc
+    if codec in (CODEC_BFP4_R, CODEC_S15):
+        return 2 * pc
+    return 8 * pc
+
+
+def gu_row_split_eligible(
+    H: int,
+    I_slice: int,
+    k: int,
+    banks: int,
+    gu_ps: int,
+    act_mode: str = "swiglu",
+    *,
+    grid_cores: int = BLACKHOLE_GRID_CORES,
+    group_size: int = GROUP_G,
+) -> bool:
+    """Check whether gate/up K-row splitting fits the grid, task table, and L1 budget."""
+    if act_mode not in ("swiglu", "clamped_relu2"):
+        return False
+    if H % (16 * TILE) != 0 or I_slice % TILE != 0:
+        return False
+    kt = H // TILE
+    it = I_slice // TILE
+    gt = group_size // TILE
+    if gt not in (2, 4) or kt < 32 or kt > 256 or kt % gt != 0:
+        return False
+    if act_mode == "clamped_relu2" and (it % 2) != 0:
+        return False
+    pairs = (it // 2) if act_mode == "clamped_relu2" else it
+    if pairs < banks or k < 1 or k > 16 or banks < 1 or gu_ps < 1:
+        return False
+    max_bp = (pairs + banks - 1) // banks
+    if (max_bp + gu_ps - 1) // gu_ps > 3:
+        return False
+    n_workers = min(int(grid_cores), GU_ROW_SPLIT_MAX_WORKERS)
+    if n_workers < banks * gu_ps:
+        return False
+    # Guarantee every worker stays well below GU_ROW_SPLIT_MAX_TASKS even on mixed codecs.
+    if k * pairs > 6 * n_workers:
+        return False
+    # Verify L1 budget with mode-3 (32-page cb_wu) leaves at least 256 KiB free.
+    np_cnt = ((kt // gt) + 31) // 32
+    if np_cnt > 4:
+        return False
+    kw, nc = 8, 6
+    w4_pages = 2 * kw * nc
+    w2_pages = 2 * kw * nc
+    stock_cb_bytes = (
+        2 * kt * 2048
+        + 2 * w4_pages * BFP4_TB
+        + 2 * w2_pages * 320
+        + 6 * U32_TILE
+        + 32 * 1088
+        + np_cnt * nc * 2048
+        + 4 * nc * 4096
+        + (1 + 1 + 14 + 14 + 12) * 2048
+    )
+    return (stock_cb_bytes + GU_ROW_SPLIT_EXTRA_L1_BYTES) <= (BLACKHOLE_WORKER_L1_BYTES - 256 * 1024)
+
+
+def simulate_gu_row_split_schedule(
+    H: int,
+    I_slice: int,
+    expert_ids: Sequence[int],
+    expert_codecs: Sequence[int],
+    *,
+    banks: int = 8,
+    gu_ps: int | None = None,
+    act_mode: str = "swiglu",
+    n_workers: int = BLACKHOLE_GRID_CORES,
+) -> dict[str, Any]:
+    """Exact host mirror of `smoe::plan_row_split` in `strata_moe_gu.cpp`.
+
+    Returns per-worker task lists and summary metrics (active workers, longest/shortest
+    worker tiles, split counts, cross-bank workers, and total partial bytes).
+    """
+    kt = H // TILE
+    it = I_slice // TILE
+    assert kt % 16 == 0, f"KT={kt} must be a multiple of 16"
+    n_full16 = kt // 16
+    pairs = (it // 2) if act_mode == "clamped_relu2" else it
+    gu_ps_use = default_gu_ps(pairs * TILE, banks) if gu_ps is None else int(gu_ps)
+    q_p, r_p = divmod(pairs, banks)
+    k = len(expert_ids)
+    assert len(expert_codecs) == k
+
+    items: list[dict[str, int]] = []
+    for b in range(banks):
+        for s in range(k):
+            e = int(expert_ids[s])
+            if e == 0xFFFF:
+                continue
+            c = int(expert_codecs[s])
+            if c == CODEC_SKIP:
+                continue
+            rank = (b + banks - (e % banks)) % banks
+            b_pairs = q_p + (1 if rank < r_p else 0)
+            b_p0 = rank * q_p + min(rank, r_p)
+            if c in (CODEC_S2K, CODEC_S3K):
+                for lp in range(b_pairs):
+                    items.append(
+                        {
+                            "bank": b,
+                            "slot": s,
+                            "codec": c,
+                            "b_pairs": b_pairs,
+                            "local_p0": lp,
+                            "pc": 1,
+                            "out_p0": b_p0 + lp,
+                            "u": gu_row_split_codec_weight(c, 1),
+                        }
+                    )
+            else:
+                sub_q, sub_r = divmod(b_pairs, gu_ps_use)
+                for ps in range(gu_ps_use):
+                    pc = sub_q + (1 if ps < sub_r else 0)
+                    lp = ps * sub_q + min(ps, sub_r)
+                    if pc == 0:
+                        continue
+                    items.append(
+                        {
+                            "bank": b,
+                            "slot": s,
+                            "codec": c,
+                            "b_pairs": b_pairs,
+                            "local_p0": lp,
+                            "pc": pc,
+                            "out_p0": b_p0 + lp,
+                            "u": gu_row_split_codec_weight(c, pc),
+                        }
+                    )
+
+    worker_tasks: list[list[dict[str, int]]] = [[] for _ in range(n_workers)]
+    total_q = len(items) * n_full16
+    if total_q == 0:
+        return {
+            "n_workers": n_workers,
+            "active_workers": 0,
+            "cap": 0,
+            "total_q": 0,
+            "max_worker_tiles": 0,
+            "min_active_worker_tiles": 0,
+            "max_worker_cost": 0,
+            "split_items": 0,
+            "total_helpers": 0,
+            "partial_bytes": 0,
+            "cross_bank_workers": 0,
+            "worker_tasks": worker_tasks,
+        }
+
+    min_u = min(it_d["u"] for it_d in items)
+    max_u = max(it_d["u"] for it_d in items)
+    total_cost = sum(n_full16 * it_d["u"] for it_d in items)
+
+    if min_u == max_u:
+        base_q, rem_q = divmod(total_q, n_workers)
+        cap = (base_q + (1 if rem_q > 0 else 0)) * min_u
+        w = 0
+        rem = base_q + (1 if 0 < rem_q else 0)
+        for it_d in items:
+            q = 0
+            cur_owner = -1
+            cur_owner_task_idx = -1
+            cur_hidx = 0
+            while q < n_full16:
+                if rem == 0:
+                    w += 1
+                    rem = base_q + (1 if w < rem_q else 0)
+                take = min(rem, n_full16 - q)
+                q0, q1 = q, q + take
+                if q0 == 0 and q1 == n_full16:
+                    role = 0  # SOLO
+                    owner_w = w
+                    hidx = 0
+                elif q0 == 0:
+                    role = 1  # OWNER
+                    owner_w = w
+                    hidx = 0
+                    cur_owner = w
+                    cur_owner_task_idx = len(worker_tasks[w])
+                    cur_hidx = 0
+                else:
+                    role = 2  # HELPER
+                    owner_w = cur_owner
+                    hidx = cur_hidx
+                    cur_hidx += 1
+                    worker_tasks[cur_owner][cur_owner_task_idx]["n_helpers"] += 1
+                worker_tasks[w].append(
+                    {
+                        **it_d,
+                        "q0": q0,
+                        "q1": q1,
+                        "role": role,
+                        "owner_w": owner_w,
+                        "helper_idx": hidx,
+                        "n_helpers": 0,
+                    }
+                )
+                rem -= take
+                q += take
+    else:
+        lo = max((total_cost + n_workers - 1) // n_workers, max_u)
+        hi = lo + max_u
+
+        def _feasible(cand: int) -> bool:
+            w_c = 0
+            rem_c = cand
+            for it_d in items:
+                u = it_d["u"]
+                q = 0
+                while q < n_full16:
+                    take = rem_c // u
+                    if take == 0:
+                        w_c += 1
+                        if w_c >= n_workers:
+                            return False
+                        rem_c = cand
+                        take = rem_c // u
+                    if take > n_full16 - q:
+                        take = n_full16 - q
+                    rem_c -= take * u
+                    q += take
+            return w_c < n_workers
+
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if _feasible(mid):
+                hi = mid
+            else:
+                lo = mid + 1
+        cap = lo
+
+        w = 0
+        rem = cap
+        for it_d in items:
+            u = it_d["u"]
+            q = 0
+            cur_owner = -1
+            cur_owner_task_idx = -1
+            cur_hidx = 0
+            while q < n_full16:
+                take = rem // u
+                if take == 0:
+                    w += 1
+                    rem = cap
+                    take = rem // u
+                if take > n_full16 - q:
+                    take = n_full16 - q
+                q0, q1 = q, q + take
+                if q0 == 0 and q1 == n_full16:
+                    role = 0  # SOLO
+                    owner_w = w
+                    hidx = 0
+                elif q0 == 0:
+                    role = 1  # OWNER
+                    owner_w = w
+                    hidx = 0
+                    cur_owner = w
+                    cur_owner_task_idx = len(worker_tasks[w])
+                    cur_hidx = 0
+                else:
+                    role = 2  # HELPER
+                    owner_w = cur_owner
+                    hidx = cur_hidx
+                    cur_hidx += 1
+                    worker_tasks[cur_owner][cur_owner_task_idx]["n_helpers"] += 1
+                worker_tasks[w].append(
+                    {
+                        **it_d,
+                        "q0": q0,
+                        "q1": q1,
+                        "role": role,
+                        "owner_w": owner_w,
+                        "helper_idx": hidx,
+                        "n_helpers": 0,
+                    }
+                )
+                rem -= take * u
+                q += take
+
+    worker_tiles = [sum((t["q1"] - t["q0"]) * 16 * 2 * t["pc"] for t in ts) for ts in worker_tasks]
+    worker_costs = [sum((t["q1"] - t["q0"]) * t["u"] for t in ts) for ts in worker_tasks]
+    active_tiles = [x for x in worker_tiles if x > 0]
+    split_items = sum(1 for ts in worker_tasks for t in ts if t["role"] == 1)
+    total_helpers = sum(1 for ts in worker_tasks for t in ts if t["role"] == 2)
+    partial_bytes = sum(t["pc"] * 2 * 128 for ts in worker_tasks for t in ts if t["role"] == 2)
+    cross_bank_workers = sum(1 for ts in worker_tasks if len({t["bank"] for t in ts}) > 1)
+    return {
+        "n_workers": n_workers,
+        "active_workers": len(active_tiles),
+        "cap": cap,
+        "total_q": total_q,
+        "max_worker_tiles": max(worker_tiles) if worker_tiles else 0,
+        "min_active_worker_tiles": min(active_tiles) if active_tiles else 0,
+        "max_worker_cost": max(worker_costs) if worker_costs else 0,
+        "split_items": split_items,
+        "total_helpers": total_helpers,
+        "partial_bytes": partial_bytes,
+        "cross_bank_workers": cross_bank_workers,
+        "worker_tasks": worker_tasks,
+    }
+
+
 def bank_blob_lengths(
     k_tiles: int,
     bnc: int,
@@ -430,6 +753,7 @@ def tp4i_plan_table(
     group_size: int = GROUP_G,
     dn_cpb: int | None = None,
     gu_exp_cpb: int | None = None,
+    gu_row_split: bool | None = None,
     grid_cores: int = BLACKHOLE_GRID_CORES,
     prefill_tokens: int = 512,
     codec: int = CODEC_S2K,
@@ -456,8 +780,11 @@ def tp4i_plan_table(
         if gu_exp_cpb is None
         else min(int(gu_exp_cpb), max_exp_cpb)
     )
-    gu_waves = (k + exp_cpb_use - 1) // exp_cpb_use
-    gu_cores = banks * gu_ps * exp_cpb_use
+    use_row_split = (gu_row_split_enabled() if gu_row_split is None else bool(gu_row_split)) and gu_row_split_eligible(
+        H, I_loc, k, banks, gu_ps, act_mode, grid_cores=grid_cores, group_size=group_size
+    )
+    gu_waves = 1 if use_row_split else (k + exp_cpb_use - 1) // exp_cpb_use
+    gu_cores = min(int(grid_cores), GU_ROW_SPLIT_MAX_WORKERS) if use_row_split else (banks * gu_ps * exp_cpb_use)
     dn_cores = banks * dn_cpb_use
     fwht_h_blocks = (k * I_loc) // FWHT_BLOCK
     fwht_h_cores = min(fwht_h_blocks, grid_cores)
@@ -509,6 +836,7 @@ def tp4i_plan_table(
         "max_exp_cpb": max_exp_cpb,
         "gu_waves": gu_waves,
         "gu_cores": gu_cores,
+        "gu_row_split": use_row_split,
         "dn_cores": dn_cores,
         "fwht_h_blocks": fwht_h_blocks,
         "fwht_h_cores": fwht_h_cores,
