@@ -386,7 +386,7 @@ class BlackholeSwiGLUClamped:
     """
 
     def __init__(self, dev, w_gate, w_up, w_down, *, fmt: str = "bfp8", swiglu_limit: float | None = None,
-                 chips: int | None = None, clamp_after_silu: bool = False):
+                 chips: int | None = None, clamp_after_silu: bool = False, force_fl: bool = False):
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
@@ -397,14 +397,14 @@ class BlackholeSwiGLUClamped:
         self.limit = float(swiglu_limit) if (swiglu_limit is not None and swiglu_limit > 0) else None
         self.clamp_after_silu = clamp_after_silu
         self.megatron = (
-            self.chips > 1
-            and int(w_gate.shape[0]) % (TILE * self.chips) == 0
-            and int(w_down.shape[1]) % (TILE * self.chips) == 0
+            (self.chips > 1 or force_fl)
+            and int(w_gate.shape[0]) % (TILE * max(self.chips, 1)) == 0
+            and int(w_down.shape[1]) % (TILE * max(self.chips, 1)) == 0
         )
         if self.megatron:
             self.impl = tp4.MegatronSwiGLU(
                 dev, w_gate, w_up, w_down, fmt=fmt, chips=self.chips, swiglu_limit=swiglu_limit,
-                clamp_after_silu=clamp_after_silu,
+                clamp_after_silu=clamp_after_silu, force_fl=force_fl,
             )
         else:
             self.impl = None
@@ -1765,7 +1765,7 @@ class BlackholeAbsorbedMLA:
 class BlackholeSinkhornMHC:
     """Blackhole TT-NN Glm5NextTextHyperConnection (hc_mult=4, 20-iter Sinkhorn-Knopp)."""
 
-    def __init__(self, dev, chips: int, fn: torch.Tensor, base: torch.Tensor, scale: torch.Tensor, *, hc_mult: int = 4, iters: int = 20, hc_eps: float = 1e-6, rms_eps: float = 1e-5):
+    def __init__(self, dev, chips: int, fn: torch.Tensor, base: torch.Tensor, scale: torch.Tensor, *, hc_mult: int = 4, iters: int = 20, hc_eps: float = 1e-6, rms_eps: float = 1e-5, use_fast_aux: bool | None = None):
         import ttnn
         self.dev = dev
         self.chips = chips
@@ -1780,15 +1780,26 @@ class BlackholeSinkhornMHC:
         pad_c = TILE - w_out
         fn_pad_2d = torch.cat([fn.float(), torch.zeros(pad_c, fn.shape[1])], dim=0).T.contiguous()  # [4*H, 32]
         h_dim = int(fn.shape[1]) // self.hc
+        kt_h = h_dim // TILE if (h_dim % TILE == 0) else 0
+        fast_aux_supported = (
+            self.hc == 4
+            and int(fn.shape[1]) % self.hc == 0
+            and kt_h > 0
+            and ((kt_h % 8 == 0 and kt_h // 8 <= 32) or (kt_h % 4 == 0 and kt_h // 4 <= 32))
+        )
         import os as _os
         self.use_fused_mhc = (_os.environ.get("STRATA_FUSED_MHC", "0") == "1" and self.hc == 4 and h_dim == 4096)
         self.fn_sh = None
         if self.use_fused_mhc:
+            self.use_fast_aux = False
             fn_perm = fn_pad_2d.reshape(4, 16, 8, 32, 32).permute(1, 0, 2, 3, 4).reshape(1, 1, 16384, 32).contiguous()
             self.fn_sh = ttnn.as_tensor(fn_perm, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
             self.fn_t = None
         else:
-            self.use_fast_aux = (_os.environ.get("STRATA_FAST_AUX", "0") == "1" and self.hc == 4 and h_dim == 4096)
+            if use_fast_aux is None:
+                self.use_fast_aux = (_os.environ.get("STRATA_FAST_AUX", "0") == "1" and self.hc == 4 and h_dim == 4096)
+            else:
+                self.use_fast_aux = bool(use_fast_aux) and fast_aux_supported
             self.fn_fl = None
             fn_dt = ttnn.bfloat8_b if self.use_fast_aux else ttnn.bfloat16
             self.fn_t = ttnn.as_tensor(fn_pad_2d.reshape(1, 1, fn.shape[1], TILE).contiguous(), dtype=fn_dt, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
@@ -1948,7 +1959,12 @@ class BlackholeSinkhornMHC:
         import os as _os, ttnn
         from tt_strata.kernels import bh_fast_aux
         imc = ttnn.L1_MEMORY_CONFIG if _os.environ.get("STRATA_MHC_L1", "0") == "1" else None
-        nc = int(_os.environ.get("STRATA_MHC_MIX_CORES", "64"))
+        env_nc = _os.environ.get("STRATA_MHC_MIX_CORES", "").strip()
+        if env_nc:
+            nc = int(env_nc)
+        else:
+            kt = int(hyper_4xh.shape[-1]) // TILE
+            nc = kt // 2 if (kt % 2 == 0 and kt >= 128) else 64
         out = bh_fast_aux.mhc_inject_reduce4(
             hyper_4xh, y_all_1x4h, post_4x1, comb_t_4x4, cores=nc, memory_config=imc, packed=packed,
         )

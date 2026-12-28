@@ -131,8 +131,8 @@ def sigmoid_group_router_batched(
 _GRL_PROGS: dict = {}
 
 
-def _grl_src(role: str) -> str:
-    return load_cpp("bh_group_router_logits.cpp", role)
+def _grl_src(role: str, extra_defines: str = "") -> str:
+    return extra_defines + load_cpp("bh_group_router_logits.cpp", role)
 
 
 def pack_dense_bias_f32(dev, bias, chips: int = 1):
@@ -159,10 +159,13 @@ def sigmoid_group_router_from_logits(
     routed_scaling_factor: float,
     extra_cnt: int = 0,
     extra_id0: int = 0,
+    score_mode: str = "sigmoid",
 ):
-    """1-core 0-sem Fused SFPU sigmoid + bias + group-limited top-k directly from FP32 TILE logits!"""
+    """1-core 0-sem Fused SFPU score (sigmoid or sqrt_softplus) + bias + group-limited top-k from FP32 TILE logits."""
     import struct
     import ttnn
+    if score_mode not in ("sigmoid", "sqrt_softplus"):
+        raise ValueError(f"Unsupported router score_mode {score_mode!r}; expected 'sigmoid' or 'sqrt_softplus'")
     assert E <= 512 and E % 32 == 0 and top_k <= 32
     dev = logits_f32_tile.device()
     ids_l1 = ttnn.allocate_tensor_on_device(
@@ -174,7 +177,7 @@ def sigmoid_group_router_from_logits(
     scale_bits = struct.unpack("<I", struct.pack("<f", float(routed_scaling_factor)))[0]
     key = (
         "bh_grl", id(dev), E, top_k, n_group, topk_group, scale_bits, int(extra_cnt), int(extra_id0),
-        str(logits_f32_tile.memory_config()), str(bias_dense_f32.memory_config()),
+        score_mode, str(logits_f32_tile.memory_config()), str(bias_dense_f32.memory_config()),
     )
     prog = _GRL_PROGS.get(key)
     core = ttnn.CoreCoord(0, 0)
@@ -201,6 +204,24 @@ def sigmoid_group_router_from_logits(
         rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         rd[0][0] = [logits_f32_tile.buffer_address(), bias_dense_f32.buffer_address()]
         wr[0][0] = [ids_l1.buffer_address(), w_l1.buffer_address()]
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        if score_mode == "sqrt_softplus":
+            comp_src = _grl_src(
+                "STRATA_GRL_COMPUTE",
+                "#define INP_FLOAT32 1\n#define STRATA_GRL_SQRT_SOFTPLUS 1\n",
+            )
+            # Keep full 23-bit FP32 logits and bias in Dst without TF32 truncation.
+            ccfg.unpack_to_dest_mode = [
+                ttnn.UnpackToDestMode.UnpackToDestFp32 if i in (0, 1) else ttnn.UnpackToDestMode.Default
+                for i in range(64)
+            ]
+        else:
+            comp_src = _grl_src("STRATA_GRL_COMPUTE")
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 ttnn.KernelDescriptor(
@@ -216,15 +237,10 @@ def sigmoid_group_router_from_logits(
                     config=ttnn.WriterConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
-                    kernel_source=_grl_src("STRATA_GRL_COMPUTE"),
+                    kernel_source=comp_src,
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=cores, compile_time_args=[], runtime_args=ttnn.RuntimeArgs(),
-                    config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=ttnn.MathFidelity.HiFi4,
-                        math_approx_mode=False,
-                        fp32_dest_acc_en=True,
-                        dst_full_sync_en=False,
-                    ),
+                    config=ccfg,
                 ),
             ],
             semaphores=[], cbs=cbs,

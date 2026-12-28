@@ -1659,9 +1659,10 @@ def ccl_mem_cfg():
     return ttnn.L1_MEMORY_CONFIG if os.environ.get("STRATA_CCL_L1", "0") == "1" else ttnn.DRAM_MEMORY_CONFIG
 
 
-def _ccl_kw(default_mc):
+def _ccl_kw(default_mc, *, num_links: int | None = None):
     import os
-    n_links = int(os.environ.get("STRATA_CCL_LINKS", "1") or "1")
+    env_links = os.environ.get("STRATA_CCL_LINKS", "").strip()
+    n_links = int(env_links) if env_links else (int(num_links) if num_links is not None else 1)
     topo_s = os.environ.get("STRATA_CCL_TOPO", "").strip().lower()
     kw = {"memory_config": default_mc}
     if n_links > 1:
@@ -1673,9 +1674,9 @@ def _ccl_kw(default_mc):
     return kw
 
 
-def _packable_row(y):
+def _packable_row(y, *, force_pack: bool = False):
     return (
-        os.environ.get("STRATA_PACK_DECODE_CCL") == "1"
+        (force_pack or os.environ.get("STRATA_PACK_DECODE_CCL") == "1")
         and tuple(y.shape)[:-1] == (1, 1, 1)
         and 0 < int(y.shape[-1]) <= 16384
         and int(y.shape[-1]) % TILE == 0
@@ -1685,27 +1686,33 @@ def _packable_row(y):
     )
 
 
-def _gather_partials(y, mc, *, can_pack=True):
+def _gather_partials(y, mc, *, can_pack=True, force_pack: bool = False, num_links: int | None = None):
     """Gather rank-local partials for a reduction, consuming the input."""
     packed_width = None
-    if can_pack and mc == ttnn.L1_MEMORY_CONFIG and _packable_row(y):
+    if can_pack and mc == ttnn.L1_MEMORY_CONFIG and _packable_row(y, force_pack=force_pack):
         from tt_strata.kernels import bh_fast_aux as fa
 
         packed_width = int(y.shape[-1])
         packed = fa.pack_decode_row(y)
         ttnn.deallocate(y)
         y = packed
-    gathered = ttnn.all_gather(y, dim=3, **_ccl_kw(mc))
+    gathered = ttnn.all_gather(y, dim=3, **_ccl_kw(mc, num_links=num_links))
     ttnn.deallocate(y)
     return gathered, packed_width
 
 
-def reduce_sum_mesh(y_part, chips: int, *, memory_config=None):
+def reduce_sum_mesh(y_part, chips: int, *, memory_config=None, pack_row: bool = False, num_links: int | None = None):
     """Exact sum-reduce across a 1 x chips mesh (chips in (1, 2, 4)) for [1, 1, R, H] TILE tensor."""
     import os
     ccl_mode = os.environ.get("STRATA_CCL_MODE", "").strip().lower()
-    ccl_l1 = (os.environ.get("STRATA_CCL_L1", "0") == "1")
+    ccl_l1_env = os.environ.get("STRATA_CCL_L1", "").strip()
+    ccl_l1 = (ccl_l1_env == "1")
     R = int(y_part.shape[2])
+    if pack_row and chips == 4 and R == 1:
+        if not ccl_mode:
+            ccl_mode = "ag_r4"
+        if not ccl_l1_env:
+            ccl_l1 = True
     mc = memory_config or (ttnn.L1_MEMORY_CONFIG if (ccl_l1 and R == 1) else ttnn.DRAM_MEMORY_CONFIG)
     if chips <= 1:
         return y_part if y_part.memory_config() == mc else ttnn.to_memory_config(y_part, mc)
@@ -1713,13 +1720,13 @@ def reduce_sum_mesh(y_part, chips: int, *, memory_config=None):
         from tt_strata.kernels import bh_fast_aux as fa
         ag_mc = ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG
         H = int(y_part.shape[-1])
-        y_all, packed_width = _gather_partials(y_part, ag_mc)
+        y_all, packed_width = _gather_partials(y_part, ag_mc, force_pack=pack_row, num_links=num_links)
         nc = 24 if H >= 3840 else 16
         y_sum = fa.reduce4(y_all, cores=nc, memory_config=mc, packed_width=packed_width)
         ttnn.deallocate(y_all)
         return y_sum
     if ccl_mode in ("native", "native_ring") or os.environ.get("STRATA_NATIVE_ALL_REDUCE", "0") == "1":
-        ar_kw = _ccl_kw(mc)
+        ar_kw = _ccl_kw(mc, num_links=num_links)
         if ar_kw.get("topology") == ttnn.Topology.Ring:
             ar_kw["topology"] = ttnn.Topology.Linear
         y_sum = ttnn.all_reduce(y_part, **ar_kw)

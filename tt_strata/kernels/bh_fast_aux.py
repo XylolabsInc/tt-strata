@@ -371,8 +371,13 @@ def _mhc_mix_op(a_tile, hyper_4xh, *, post_tile=None, branch_1xh=None, n_branch:
     h_dim = int(hyper_4xh.shape[-1])
     kt = h_dim // TILE
     if packed:
-        if nb != 4 or tuple(branch_1xh.shape) != (1, 1, TILE, 4 * ((kt + 31) // 32) * TILE):
-            raise ValueError("Expected four packed decode rows for mHC injection")
+        if (
+            nb != 4
+            or tuple(branch_1xh.shape) != (1, 1, TILE, 4 * ((kt + 31) // 32) * TILE)
+            or branch_1xh.memory_config().buffer_type != ttnn.BufferType.L1
+            or branch_1xh.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+        ):
+            raise ValueError("Expected four packed interleaved L1 decode rows for mHC injection")
     mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, out_rows, h_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
 
@@ -496,10 +501,10 @@ def mhc_inject_reduce4(hyper_4xh, y_all_1x4h, post_col, comb_t, *, cores: int = 
     )
 
 
-def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: float = 1e-5, hc_eps: float = 1e-6, hc: int = 4, cores: int | None = None):
+def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: float = 1e-5, hc_eps: float = 1e-6, hc: int = 4, cores: int | None = None, use_fpu: bool | None = None):
     """Algebraic 2-kernel 0-semaphore MHC collapse:
-      1) 16/32-core FPU bh_mhc_proj_partial: computes partial (hyper @ W_fn^T) and partial sum(hyper^2)
-      2) 1-core BRISC bh_sinkhorn_reduce_4x4: reduces partials, scales by inv_rms, runs Q3.29 Sinkhorn (20 iters)
+      1) N-core FPU bh_mhc_proj_partial: computes partial (hyper @ W_fn^T) and partial sum(hyper^2)
+      2) 1-core reduce + inv_rms + Q3.29 Sinkhorn (20 iters), FPU/SFPU or BRISC
     Returns (pre_row [1,1,1,4], post_bf [1,1,4,1], comb_t [1,1,4,4]) BF16 TILE.
     """
     import os
@@ -509,9 +514,21 @@ def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: f
     dev = hyper_4xh.device()
     H = int(hyper_4xh.shape[-1])
     kt_h = H // TILE
-    n_cores = int(cores if cores is not None else os.environ.get("STRATA_MHC_PROJ_CORES", "16"))
-    assert hc == 4 and n_cores in (16, 32) and kt_h % n_cores == 0, f"mhc_proj_sinkhorn unsupported H={H}, cores={n_cores}"
-    k_per = kt_h // n_cores  # 8 or 4
+    env_cores = os.environ.get("STRATA_MHC_PROJ_CORES", "").strip()
+    if cores is not None:
+        n_cores = int(cores)
+    elif env_cores:
+        n_cores = int(env_cores)
+    elif kt_h % 8 == 0 and 1 <= (kt_h // 8) <= 32:
+        n_cores = kt_h // 8
+    elif kt_h % 4 == 0 and 1 <= (kt_h // 4) <= 32:
+        n_cores = kt_h // 4
+    else:
+        n_cores = 16
+    k_per = kt_h // n_cores if (n_cores > 0 and kt_h % n_cores == 0) else 0
+    assert hc == 4 and H % TILE == 0 and 1 <= n_cores <= 32 and k_per in (4, 8), (
+        f"mhc_proj_sinkhorn unsupported H={H} (kt_h={kt_h}), cores={n_cores}"
+    )
     n_tiles = hc * k_per     # 32 or 16
 
     part_buf = ttnn.allocate_tensor_on_device(
@@ -609,8 +626,9 @@ def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: f
     inv_n_bits = struct.unpack("<I", struct.pack("<f", 1.0 / float(hc * H)))[0]
     eps_bits = struct.unpack("<I", struct.pack("<f", float(rms_eps)))[0]
 
-    use_fpu = (os.environ.get("STRATA_SINKHORN_FPU", "0") == "1" and n_cores == 16)
-    if use_fpu:
+    want_fpu = (os.environ.get("STRATA_SINKHORN_FPU", "0") == "1") if use_fpu is None else bool(use_fpu)
+    max_fpu_cores = 16 if (H == 4096 and use_fpu is None) else 32
+    if want_fpu and n_cores <= max_fpu_cores:
         hc_eps_bits = struct.unpack("<I", struct.pack("<f", float(hc_eps)))[0]
         key2 = (
             "bh_sinkhorn_fpu_4x4", _dev_key(dev), n_cores, int(iters), eps_bits,
@@ -620,6 +638,9 @@ def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: f
         ra_r = [part_buf.buffer_address(), params_rm.buffer_address(), inv_n_bits]
         ra_w = [pre_row.buffer_address(), post_bf.buffer_address(), comb_t.buffer_address(), hc_eps_bits]
         if prog2 is None:
+            use_legacy_reader = (n_cores <= 16)
+            scr_pages = 1 if use_legacy_reader else 2
+            reader_src = _src("bh_sinkhorn_fpu_reader.cpp") if use_legacy_reader else _src("bh_sinkhorn_fpu_reader_n32.cpp")
             ct_r2 = (
                 [n_cores]
                 + list(ttnn.TensorAccessorArgs(part_buf).get_compile_time_args())
@@ -650,7 +671,7 @@ def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: f
                 _cb(crs0, 2, ttnn.float32, FP32_TILE, 1),
                 _cb(crs0, 3, ttnn.float32, FP32_TILE, 1),
                 _cb(crs0, 4, ttnn.float32, FP32_TILE, 1),
-                _cb(crs0, 5, ttnn.float32, FP32_TILE, 1),
+                _cb(crs0, 5, ttnn.float32, FP32_TILE, scr_pages),
                 _cb(crs0, 16, ttnn.float32, FP32_TILE, 1),
                 _cb(crs0, 17, ttnn.float32, FP32_TILE, 1),
                 _cb(crs0, 18, ttnn.float32, FP32_TILE, 1),
@@ -663,7 +684,7 @@ def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: f
             prog2 = ttnn.ProgramDescriptor(
                 kernels=[
                     ttnn.KernelDescriptor(
-                        kernel_source=_src("bh_sinkhorn_fpu_reader.cpp"),
+                        kernel_source=reader_src,
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=crs0, compile_time_args=ct_r2, runtime_args=rt_r2,
                         config=ttnn.ReaderConfigDescriptor(),

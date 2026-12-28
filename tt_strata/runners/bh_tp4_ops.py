@@ -401,11 +401,11 @@ def rep_kw(dev, chips: int) -> dict:
     return {"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if chips > 1 else {}
 
 
-def replicated_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
-    """Upload [out, in] weight as replicated tensor (Wave-4 fast_linear when STRATA_FAST_LINEAR=1)."""
+def replicated_matrix(dev, w: torch.Tensor, fmt: str, chips: int, *, force_fl: bool = False):
+    """Upload [out, in] weight as replicated tensor (Wave-4 fast_linear when STRATA_FAST_LINEAR=1 or force_fl)."""
     import ttnn
     from tensix_runner import weights
-    flw = _pack_fl_ranks(dev, [w], fmt, chips, replicated=True)
+    flw = _pack_fl_ranks(dev, [w], fmt, chips, replicated=True, force=force_fl)
     if flw is not None:
         return flw
     wt = w.T.contiguous()
@@ -422,16 +422,16 @@ def replicated_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
     )
 
 
-def sharded_col_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
+def sharded_col_matrix(dev, w: torch.Tensor, fmt: str, chips: int, *, force_fl: bool = False):
     """Column-parallel [out, in] -> [out // chips, in] per chip (stays local!)."""
     import ttnn
     from tensix_runner import weights
     if chips <= 1:
-        return replicated_matrix(dev, w, fmt, 1)
+        return replicated_matrix(dev, w, fmt, 1, force_fl=force_fl)
     assert w.shape[0] % (TILE * chips) == 0, f"sharded_col_matrix: out={w.shape[0]} not divisible by {TILE * chips}"
     loc = int(w.shape[0]) // chips
     w_ranks = [w[r * loc : (r + 1) * loc] for r in range(chips)]
-    flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=False, sharded_col=True)
+    flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=False, sharded_col=True, force=force_fl)
     if flw is not None:
         return flw
     wt_ranks = [wr.T.contiguous() for wr in w_ranks]
@@ -448,17 +448,17 @@ def sharded_col_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
     )
 
 
-def sharded_col_glu_matrix(dev, w_gate: torch.Tensor, w_up: torch.Tensor, fmt: str, chips: int):
+def sharded_col_glu_matrix(dev, w_gate: torch.Tensor, w_up: torch.Tensor, fmt: str, chips: int, *, force_fl: bool = False):
     """Column-parallel fused GLU [gate | up] via Wave-4 fast_linear (returns _FLWeight or None if disabled)."""
-    if not _use_fl():
+    if (not force_fl) and (not _use_fl()):
         return None
     if chips > 1:
         assert w_gate.shape[0] % (TILE * chips) == 0
         loc = int(w_gate.shape[0]) // chips
         g_ranks = [w_gate[r * loc : (r + 1) * loc] for r in range(chips)]
         u_ranks = [w_up[r * loc : (r + 1) * loc] for r in range(chips)]
-        return _pack_fl_ranks(dev, g_ranks, fmt, chips, glu_up_ranks=u_ranks, replicated=False, sharded_col=True)
-    return _pack_fl_ranks(dev, [w_gate], fmt, 1, glu_up_ranks=[w_up], replicated=True)
+        return _pack_fl_ranks(dev, g_ranks, fmt, chips, glu_up_ranks=u_ranks, replicated=False, sharded_col=True, force=force_fl)
+    return _pack_fl_ranks(dev, [w_gate], fmt, 1, glu_up_ranks=[w_up], replicated=True, force=force_fl)
 
 
 def sharded_col_padded_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
@@ -493,7 +493,7 @@ def sharded_col_padded_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
     )
 
 
-def sharded_col_fused_matrix(dev, w_list: list[torch.Tensor], fmt: str, chips: int):
+def sharded_col_fused_matrix(dev, w_list: list[torch.Tensor], fmt: str, chips: int, *, force_fl: bool = False):
     """Fuse multiple column-parallel weights [W_0, W_1, ...] so chip r holds [W_0_r | W_1_r | ...]."""
     import ttnn
     from tensix_runner import weights
@@ -505,12 +505,12 @@ def sharded_col_fused_matrix(dev, w_list: list[torch.Tensor], fmt: str, chips: i
         loc_widths.append(int(w.shape[0]) // chips)
     if chips <= 1:
         wf = torch.cat(w_list, dim=0)
-        return replicated_matrix(dev, wf, fmt, 1), loc_widths
+        return replicated_matrix(dev, wf, fmt, 1, force_fl=force_fl), loc_widths
     per_rank_nk = [
         torch.cat([w[r * lw : (r + 1) * lw] for w, lw in zip(w_list, loc_widths)], dim=0).contiguous()
         for r in range(chips)
     ]
-    flw = _pack_fl_ranks(dev, per_rank_nk, fmt, chips, replicated=False, sharded_col=True)
+    flw = _pack_fl_ranks(dev, per_rank_nk, fmt, chips, replicated=False, sharded_col=True, force=force_fl)
     if flw is not None:
         return flw, loc_widths
     per_rank = [x.T.contiguous() for x in per_rank_nk]
@@ -529,17 +529,17 @@ def sharded_col_fused_matrix(dev, w_list: list[torch.Tensor], fmt: str, chips: i
     return t, loc_widths
 
 
-def sharded_row_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
+def sharded_row_matrix(dev, w: torch.Tensor, fmt: str, chips: int, *, force_fl: bool = False):
     """Row-parallel [out, in] -> [out, in // chips] per chip (shards K dim across chips!)."""
     import ttnn
     from tensix_runner import weights
     if chips <= 1:
-        return replicated_matrix(dev, w, fmt, 1)
+        return replicated_matrix(dev, w, fmt, 1, force_fl=force_fl)
     assert w.shape[1] % (TILE * chips) == 0, f"sharded_row_matrix: in={w.shape[1]} not divisible by {TILE * chips}"
     k_loc = int(w.shape[1]) // chips
     w_ranks = [w[:, r * k_loc : (r + 1) * k_loc].contiguous() for r in range(chips)]
-    if not (os.environ.get("STRATA_SMALL_K_STOCK", "0") == "1" and k_loc <= 1024 and fmt == "bfp8"):
-        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=False, sharded_col=False)
+    if force_fl or not (os.environ.get("STRATA_SMALL_K_STOCK", "0") == "1" and k_loc <= 1024 and fmt == "bfp8"):
+        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=False, sharded_col=False, force=force_fl)
         if flw is not None:
             return flw
     wt_ranks = [wr.T.contiguous() for wr in w_ranks]
@@ -651,9 +651,11 @@ def fast_rms_norm(x, weight, eps: float, *, residual=None, memory_config=None):
     return y
 
 
-def reduce_sum_mesh(y_part, chips: int, *, memory_config=None):
+def reduce_sum_mesh(y_part, chips: int, *, memory_config=None, pack_row: bool = False, num_links: int | None = None):
     """Sum-reduce partial [1, 1, R, H] TILE tensor across 1 x chips mesh."""
     from tt_strata.kernels import strata_moe as sm
+    if pack_row or num_links is not None:
+        return sm.reduce_sum_mesh(y_part, chips, memory_config=memory_config, pack_row=pack_row, num_links=num_links)
     return sm.reduce_sum_mesh(y_part, chips, memory_config=memory_config)
 
 
@@ -661,15 +663,15 @@ class MegatronSwiGLU:
     """Megatron-style fused [gate|up] column-parallel + down row-parallel SwiGLU (0 or 1 CCL total!)."""
 
     def __init__(self, dev, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor, *, fmt: str = "bfp8", chips: int = 1,
-                 swiglu_limit: float | None = None, clamp_after_silu: bool = False):
+                 swiglu_limit: float | None = None, clamp_after_silu: bool = False, force_fl: bool = False):
         self.dev = dev
         self.chips = int(chips)
         self.fmt = fmt
         self.limit = float(swiglu_limit) if (swiglu_limit is not None and swiglu_limit > 0) else None
         self.clamp_after_silu = clamp_after_silu
-        self.w_glu = sharded_col_glu_matrix(dev, w_gate, w_up, fmt, self.chips) if self.limit is None else None
+        self.w_glu = sharded_col_glu_matrix(dev, w_gate, w_up, fmt, self.chips, force_fl=force_fl) if self.limit is None else None
         if self.w_glu is None:
-            self.w_gu, (self.i_loc, _) = sharded_col_fused_matrix(dev, [w_gate, w_up], fmt, self.chips)
+            self.w_gu, (self.i_loc, _) = sharded_col_fused_matrix(dev, [w_gate, w_up], fmt, self.chips, force_fl=force_fl)
         else:
             self.w_gu = None
             self.i_loc = int(w_gate.shape[0]) // max(self.chips, 1)
@@ -677,9 +679,9 @@ class MegatronSwiGLU:
             k_loc = int(w_down.shape[1]) // max(self.chips, 1)
             ranks_dn = [w_down[:, r * k_loc : (r + 1) * k_loc].contiguous() for r in range(self.chips)]
             fl_dn = _pack_fl_ranks(dev, ranks_dn, fmt, self.chips, replicated=False, sharded_col=False, force=True)
-            self.w_down = fl_dn if fl_dn is not None else sharded_row_matrix(dev, w_down, fmt, self.chips)
+            self.w_down = fl_dn if fl_dn is not None else sharded_row_matrix(dev, w_down, fmt, self.chips, force_fl=force_fl)
         else:
-            self.w_down = sharded_row_matrix(dev, w_down, fmt, self.chips)
+            self.w_down = sharded_row_matrix(dev, w_down, fmt, self.chips, force_fl=force_fl)
 
     def forward_partial(self, x, rows: int | None = None, *, out_mc=None, residual=None):
         """Return local per-chip partial sum [1, 1, R, H] (+ optional fused residual) WITHOUT reducing across chips."""
@@ -829,13 +831,13 @@ def replicated_fl_router_matrix(dev, w: torch.Tensor, chips: int, *, fmt: str = 
     return _pack_fl_ranks(dev, [w_bf16], fmt=fmt, chips=chips, replicated=True, sharded_col=False, force=True)
 
 
-def sharded_col_ranks(dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *, force_stock: bool = False):
+def sharded_col_ranks(dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *, force_stock: bool = False, force_fl: bool = False):
     """Upload per-rank column-parallel weights [out_loc, in] (one per chip) cleanly."""
     import ttnn
     from tensix_runner import weights as tr_weights
     assert len(w_ranks) == max(chips, 1)
-    if (not force_stock) and _use_fl():
-        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=(chips > 1))
+    if (not force_stock) and (force_fl or _use_fl()):
+        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=(chips > 1), force=force_fl)
         if flw is not None:
             return flw
     if chips <= 1:

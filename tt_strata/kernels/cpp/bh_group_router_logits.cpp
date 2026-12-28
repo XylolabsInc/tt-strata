@@ -50,7 +50,42 @@ void kernel_main() {
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#if defined(STRATA_GRL_SQRT_SOFTPLUS)
+#include "api/compute/eltwise_unary/softplus.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#endif
 #include "api/compute/compute_kernel_api.h"
+
+#if defined(STRATA_GRL_SQRT_SOFTPLUS) && defined(TRISC_MATH)
+#include "sfpi.h"
+namespace ckernel::sfpu {
+inline void bh_grl_prep_sqrt_face() {
+    // Copy Dst 0 (softplus) to Dst 1, guarding zero/subnormal lanes (< 2^-126)
+    // so rsqrt(Dst 1) stays finite and Dst 0 * rsqrt(Dst 1) gives 0.0f without NaN.
+    // 8 iterations in VectorMode::R cover all 16 rows of faces 0 and 1 (E <= 512).
+    constexpr uint T = 32;
+    const sfpi::vFloat min_norm = sfpi::as<sfpi::vFloat>(sfpi::vInt(0x00800000u));
+    const sfpi::vFloat max_fin = sfpi::as<sfpi::vFloat>(sfpi::vInt(0x7F7FFFFFu));
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vFloat sp = sfpi::dst_reg[0];
+        sfpi::vFloat safe = sp;
+        v_if(sp < min_norm) {
+            sp = 0.0f;
+            safe = 1.0f;
+        }
+        v_endif;
+        v_if(sp > max_fin) {
+            safe = 1.0f;
+        }
+        v_endif;
+        sfpi::dst_reg[0] = sp;
+        sfpi::dst_reg[1 * T] = safe;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
 
 void kernel_main() {
     compute_kernel_hw_startup(cb_logits, cb_bias, cb_scores);
@@ -64,6 +99,31 @@ void kernel_main() {
     reconfig_data_format_srca(cb_logits);
     copy_init(cb_logits);
     copy_tile(cb_logits, 0, 0);
+#if defined(STRATA_GRL_SQRT_SOFTPLUS)
+    // Unpack bias into Dst 2 before any SFPU op so UnpackToDestFp32 never overlaps SFPU.
+    reconfig_data_format_srca(cb_logits, cb_bias);
+    copy_init(cb_bias);
+    copy_tile(cb_bias, 0, 2);
+
+    // Exact FP32 softplus (beta=1.0, threshold=20.0), then sqrt(sp) = sp * rsqrt(sp).
+    softplus_tile_init();
+    softplus_tile(0, 0x3f800000u, 0x3f800000u, 0x41a00000u);
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::bh_grl_prep_sqrt_face, 0, ckernel::VectorMode::R)));
+    rsqrt_tile_init();
+    rsqrt_tile(1, VectorMode::R);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    add_binary_tile_init();
+    add_binary_tile(0, 2, 1);
+    tile_regs_commit();
+
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_scores);
+    pack_tile(0, cb_scores);
+    pack_tile(1, cb_choice);
+    tile_regs_release();
+#else
     sigmoid_tile_init<false>();
     sigmoid_tile<VectorMode::R, false, true>(0);
 
@@ -79,6 +139,7 @@ void kernel_main() {
     pack_tile(0, cb_scores);
     pack_tile(2, cb_choice);
     tile_regs_release();
+#endif
 
     cb_pop_front(cb_logits, 1);
     cb_pop_front(cb_bias, 1);
