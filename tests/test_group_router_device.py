@@ -66,3 +66,37 @@ def test_group_limited_route_row_matches_reference(device, seed):
         assert ids.tolist() == ref_ids.tolist()
         torch.testing.assert_close(wts.double(), ref_w, rtol=2e-2, atol=2e-2)
     ttnn.deallocate(tx)
+
+
+@pytest.mark.parametrize("bits", ["1", "0"])
+def test_fused_router_keeps_all_bits(device, monkeypatch, bits):
+    """Neighbouring experts differ by 2e-4 in their logit or by 2e-5 in their bias. With all 23 mantissa bits the fused
+    router orders every one of them; with the 10 bits of the plain copy it must fail for both inputs."""
+    import ttnn
+
+    from tt_strata.kernels.bh_group_router import pack_dense_bias_f32, sigmoid_group_router_from_logits
+
+    monkeypatch.setenv("STRATA_ROUTER_FULL_BITS", bits)
+    E, top_k, scale, right = 288, 8, 2.5, [0, 0]
+    for seed in range(8):
+        g = torch.Generator().manual_seed(seed)
+        order = torch.randperm(E, generator=g).float()
+        logits, bias = torch.full((E,), -3.0), torch.zeros(E)
+        if seed % 2:
+            bias = 0.3 + 2e-5 * order
+        else:
+            logits = -5.0 + 2e-4 * order
+        want = (torch.sigmoid(logits.double()) + bias.double()).topk(top_k).indices
+        put = ttnn.from_torch(logits.reshape(1, 1, 1, E), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device,
+                              memory_config=ttnn.L1_MEMORY_CONFIG)
+        packed = pack_dense_bias_f32(device, bias)
+        ids_t, w_t = sigmoid_group_router_from_logits(put, packed, E=E, top_k=top_k, n_group=1, topk_group=1,
+                                                      routed_scaling_factor=scale)
+        ids = ttnn.to_torch(ids_t).reshape(-1)[:top_k].to(torch.int64)
+        weights = ttnn.to_torch(w_t).float().reshape(-1)[:top_k]
+        score = torch.sigmoid(logits.double())[ids]
+        torch.testing.assert_close(weights.double(), score / score.sum() * scale, rtol=8e-3 if bits == "0" else 4.5e-3, atol=0)
+        right[seed % 2] += ids.tolist() == want.tolist()
+        for t in (put, packed, ids_t, w_t):
+            ttnn.deallocate(t)
+    assert right == [4, 4] if bits == "1" else max(right) < 4, right

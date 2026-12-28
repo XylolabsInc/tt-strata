@@ -5,10 +5,11 @@
 
 from __future__ import annotations
 
+import os
 import struct
 import ttnn
 
-from ._source import load_cpp
+from ._source import load_cpp, path_in_use
 
 _KERNEL_SRC = load_cpp("bh_group_router.cpp")
 _PROGRAMS: dict = {}
@@ -167,6 +168,10 @@ def sigmoid_group_router_from_logits(
     if score_mode not in ("sigmoid", "sqrt_softplus"):
         raise ValueError(f"Unsupported router score_mode {score_mode!r}; expected 'sigmoid' or 'sqrt_softplus'")
     assert E <= 512 and E % 32 == 0 and top_k <= 32
+    # Without this the sigmoid path copies logits and bias through SrcA, which keeps 10 of the 23 mantissa bits.
+    full_bits = score_mode == "sqrt_softplus" or os.environ.get("STRATA_ROUTER_FULL_BITS", "0") == "1"
+    if full_bits and score_mode == "sigmoid":
+        path_in_use("STRATA_ROUTER_FULL_BITS")
     dev = logits_f32_tile.device()
     ids_l1 = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 1, 32]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG
@@ -177,7 +182,7 @@ def sigmoid_group_router_from_logits(
     scale_bits = struct.unpack("<I", struct.pack("<f", float(routed_scaling_factor)))[0]
     key = (
         "bh_grl", id(dev), E, top_k, n_group, topk_group, scale_bits, int(extra_cnt), int(extra_id0),
-        score_mode, str(logits_f32_tile.memory_config()), str(bias_dense_f32.memory_config()),
+        score_mode, full_bits, str(logits_f32_tile.memory_config()), str(bias_dense_f32.memory_config()),
     )
     prog = _GRL_PROGS.get(key)
     core = ttnn.CoreCoord(0, 0)
@@ -210,18 +215,17 @@ def sigmoid_group_router_from_logits(
             fp32_dest_acc_en=True,
             dst_full_sync_en=False,
         )
-        if score_mode == "sqrt_softplus":
-            comp_src = _grl_src(
-                "STRATA_GRL_COMPUTE",
-                "#define INP_FLOAT32 1\n#define STRATA_GRL_SQRT_SOFTPLUS 1\n",
-            )
+        defines = ""
+        if full_bits:
+            defines = "#define INP_FLOAT32 1\n#define STRATA_GRL_FULL_BITS 1\n"
             # Keep full 23-bit FP32 logits and bias in Dst without TF32 truncation.
             ccfg.unpack_to_dest_mode = [
                 ttnn.UnpackToDestMode.UnpackToDestFp32 if i in (0, 1) else ttnn.UnpackToDestMode.Default
                 for i in range(64)
             ]
-        else:
-            comp_src = _grl_src("STRATA_GRL_COMPUTE")
+        if score_mode == "sqrt_softplus":
+            defines += "#define STRATA_GRL_SQRT_SOFTPLUS 1\n"
+        comp_src = _grl_src("STRATA_GRL_COMPUTE", defines)
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 ttnn.KernelDescriptor(

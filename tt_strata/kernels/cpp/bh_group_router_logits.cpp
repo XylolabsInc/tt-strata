@@ -124,12 +124,20 @@ void kernel_main() {
     pack_tile(1, cb_choice);
     tile_regs_release();
 #else
-    sigmoid_tile_init<false>();
-    sigmoid_tile<VectorMode::R, false, true>(0);
-
+#if defined(STRATA_GRL_FULL_BITS)
+    // Unpack bias into Dst 1 before any SFPU op so UnpackToDestFp32 never overlaps SFPU.
     reconfig_data_format_srca(cb_logits, cb_bias);
     copy_init(cb_bias);
     copy_tile(cb_bias, 0, 1);
+#endif
+    sigmoid_tile_init<false>();
+    sigmoid_tile<VectorMode::R, false, true>(0);
+
+#if !defined(STRATA_GRL_FULL_BITS)
+    reconfig_data_format_srca(cb_logits, cb_bias);
+    copy_init(cb_bias);
+    copy_tile(cb_bias, 0, 1);
+#endif
     add_binary_tile_init();
     add_binary_tile(0, 1, 2);
     tile_regs_commit();
