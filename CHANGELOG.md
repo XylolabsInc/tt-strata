@@ -5,6 +5,8 @@
 
 ## Unreleased
 
+- Prepare the four streams of GLM-5.3-Flash and hydra-1-flash in one program by
+  default. `STRATA_FUSED_MHC_PREPARE=0` goes back to the separate steps.
 - Add prefill expert results to their token rows on the matrix engine with
   `STRATA_MATMUL_SCATTER=1`. It takes blocks of up to 2,048 tokens. The software
   loop stays the default.

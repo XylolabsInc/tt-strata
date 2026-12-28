@@ -406,7 +406,7 @@ class Glm53DecoderLayer:
         import ttnn
         from tt_strata.kernels import strata_moe as sm
         fuse_r4 = (self.chips == 4 and os.environ.get("STRATA_FUSED_MHC_R4", "0") == "1" and os.environ.get("STRATA_CCL_MODE", "").strip().lower() == "ag_r4")
-        fuse_prepare = os.environ.get("STRATA_FUSED_MHC_PREPARE", "0") == "1"
+        fuse_prepare = os.environ.get("STRATA_FUSED_MHC_PREPARE", "1") == "1"
         post_a, comb_a, ha = self.attn_hc.prepare_decode(hyper_4xh, self.in_norm, self.eps, fuse=fuse_prepare)
         if fuse_r4:
             ya_loc = self.attn.decode(ha, cur_pos, idx_pos, mask_row, reduce=False) if self.is_mla else self.attn.decode(ha, reduce=False)
