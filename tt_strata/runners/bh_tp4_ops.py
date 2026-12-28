@@ -105,6 +105,8 @@ def _fl_layout(dev, n_loc: int, k_loc: int, fmt: str, *, glu: bool = False, forc
             fl_max_n = int(os.environ.get("STRATA_FL_MAX_N", "1536"))
             if (not glu) and fl_max_n > 0 and n_loc > fl_max_n:
                 return None
+        elif fl_mode == "all" and (not glu) and n_loc < 32768:
+            path_in_use("STRATA_FL_MODE")
 
     nt_out = math.ceil(n_loc / TILE)
     nt_real = 2 * nt_out if glu else nt_out
