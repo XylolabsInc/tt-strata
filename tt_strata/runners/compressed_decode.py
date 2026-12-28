@@ -404,6 +404,9 @@ class CompressedDecode:
                 self._write(1, pos, inputs)
             for caps, pos in reps.items():
                 inputs = self.inputs[caps]
+                # Again, right before the eager step: a host table such as DeepSeek's Engram looks at the tokens before
+                # `pos`, and another width's position just before it may have been written since.
+                self._write(1, pos, inputs)
                 for _ in range(_MCKP_CAPTURE_ATTEMPTS):
                     out = host._decode_body(inputs)
                     try:

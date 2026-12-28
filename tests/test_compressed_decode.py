@@ -333,6 +333,23 @@ def test_warm_checks_each_width_after_capture_retries(tt, monkeypatch, capsys, b
     assert ("replay disagrees with eager decode at warm-up for" in capsys.readouterr().out) == bad_width
 
 
+def test_warm_compares_neighbouring_widths_with_the_same_history(tt, monkeypatch, capsys):
+    """The inputs of a step can depend on the tokens before it, like DeepSeek's Engram rows."""
+    host = Host(tt, 2048, {1: 2048, 2: 1024})
+    trace = host._decode_trace
+    reps = {trace.key(pos): pos for pos in range(host.max_seq - 1, -1, -1)}
+    assert {1024, 1025} <= set(reps.values())
+    history = torch.zeros(host.max_seq, dtype=torch.uint32)
+
+    def write(inputs, tok, pos):
+        history[pos] = tok
+        inputs.ids = inputs.put("token", history[max(pos - 1, 0):pos + 1].sum().reshape(1).to(torch.uint32))
+
+    monkeypatch.setattr(host, "_write_decode_token", write)
+    trace.warm(prefill=host.prefill, reset=host.reset, eager=lambda tok, pos: int(history[pos - 1]) + tok)
+    assert "for ((" not in capsys.readouterr().out
+
+
 def test_warm_up_against_the_fixed_step(tt):
     """With `run` as the reference a trace survives an eager path that gives other tokens."""
     for reference, failed in (("eager", True), ("run", False)):
