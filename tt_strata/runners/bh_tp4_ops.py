@@ -21,6 +21,7 @@ import sys
 import torch
 
 TILE = 32
+from ..kernels import ccl
 from ..kernels._source import path_in_use
 from . import paths as _paths
 
@@ -337,7 +338,7 @@ def lm_head_linear(h, w, chips: int, fidelity: str = "hifi2"):
         if dealloc_h:
             ttnn.deallocate(h_in)
         if chips > 1:
-            y_full = ttnn.all_gather(y_loc, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            y_full = ccl.all_gather(y_loc, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(y_loc)
             return y_full
         return y_loc

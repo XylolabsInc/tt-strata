@@ -33,8 +33,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from tt_strata.kernels import mckp_dispatch
-
+from tt_strata.kernels import ccl, mckp_dispatch
+from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop, server_warmup
 from .chat_requests import (
     REQUEST_ERRORS, TEXT_PARTS, completion_budget, developer_as_system, order_tool_results, read_request,
@@ -915,7 +915,7 @@ class NemoChonkHost:
         e = ttnn.embedding(tok_t, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
         if self.chips > 1:
-            ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ef = ccl.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(e4)
             e4 = ef
         e_r = ops.rows(e4, rows)

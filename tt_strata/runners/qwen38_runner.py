@@ -30,6 +30,7 @@ import time
 import numpy as np
 import torch
 
+from ..kernels import ccl
 from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
@@ -1689,7 +1690,7 @@ class Qwen38StageHost:
         n, local_d = e.shape[-2], e.shape[-1]
         e4 = ttnn.reshape(e, (1, 1, n, local_d))
         if self.chips > 1:
-            e_full = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            e_full = ccl.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(e4)
             e4 = e_full
         return ops.rows(e4, rows)

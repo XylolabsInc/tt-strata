@@ -30,6 +30,7 @@ import time
 
 import torch
 
+from ..kernels import ccl
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .decode_options import enable_measured
@@ -514,7 +515,7 @@ class Ling32StageHost:
         e = ttnn.embedding(tok_t, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
         if self.chips > 1:
-            ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ef = ccl.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(e4); e4 = ef
         return ops.rows(e4, rows)
 

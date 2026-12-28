@@ -5,6 +5,10 @@
 
 ## Unreleased
 
+- Wait for both routes of a four-chip gather. On a ring, `ttnn.all_gather` (TT-NN
+  0.83) signals completion on one of its two routes, so the next op could read a
+  row before all of it had arrived. Gathers now use `all_gather_async` there.
+  `STRATA_CCL_ASYNC_GATHER=0` goes back. TT-NN 0.84 has the fix.
 - Prepare the four streams of GLM-5.3-Flash and hydra-1-flash in one program by
   default. `STRATA_FUSED_MHC_PREPARE=0` goes back to the separate steps.
 - Add prefill expert results to their token rows on the matrix engine with

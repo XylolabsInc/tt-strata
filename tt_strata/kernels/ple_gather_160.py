@@ -17,6 +17,7 @@ import struct
 import numpy as np
 import torch
 
+from . import ccl
 from ._source import load_cpp
 
 HEADS_TOTAL = 16
@@ -272,7 +273,7 @@ class PleTable160:
         ttnn.deallocate(out)
         # On TP2 (h_count=8, 1280/chip) or TP4 (h_count=4, 640/chip), gather TILE [1,1,S,local] -> [1,1,S,2560]!
         if self.h_count < HEADS_TOTAL:
-            full_tiled = ttnn.all_gather(tiled, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            full_tiled = ccl.all_gather(tiled, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(tiled)
             tiled = full_tiled
         return tiled

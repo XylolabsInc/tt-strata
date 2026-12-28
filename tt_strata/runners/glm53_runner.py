@@ -28,7 +28,7 @@ import time
 
 import torch
 
-from tt_strata.kernels import mckp_dispatch
+from tt_strata.kernels import ccl, mckp_dispatch
 from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
@@ -526,7 +526,7 @@ class Glm53StageHost:
         e = ttnn.embedding(tok_t, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
         if self.chips > 1:
-            ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ef = ccl.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(e4); e4 = ef
         e1 = ops.rows(e4, 1)
         e_rm = ttnn.to_layout(e1, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(e1)
@@ -586,7 +586,7 @@ class Glm53StageHost:
         ttnn.deallocate(tok_t)
         e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
         if self.chips > 1:
-            ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ef = ccl.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(e4); e4 = ef
         e_pad = ops.rows(e4, t_pad)
         return tuple([e_pad] + [ttnn.clone(e_pad) for _ in range(self.hc_mult - 1)])

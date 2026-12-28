@@ -35,6 +35,7 @@ import numpy as np
 import torch
 
 from ..format.tensix_format import check_s15_5trit_layout
+from ..kernels import ccl
 from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding
@@ -470,7 +471,7 @@ class BlackholeEngram:
         import ttnn
         if self.chips <= 1:
             return t
-        out = ttnn.all_gather(t, dim=3)
+        out = ccl.all_gather(t, dim=3)
         ttnn.deallocate(t)
         return out
 

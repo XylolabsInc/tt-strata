@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
-from tt_strata.kernels import mckp_dispatch
+from tt_strata.kernels import ccl, mckp_dispatch
 from tt_strata.kernels._source import load_cpp, path_in_use
 from tt_strata.format.tensix_format import (
     CODEC_BFP4_R,
@@ -2431,7 +2431,7 @@ def _gather_partials(y, mc, *, can_pack=True, force_pack: bool = False, num_link
         packed = fa.pack_decode_row(y)
         ttnn.deallocate(y)
         y = packed
-    gathered = ttnn.all_gather(y, dim=3, **_ccl_kw(mc, num_links=num_links))
+    gathered = ccl.all_gather(y, dim=3, **_ccl_kw(mc, num_links=num_links))
     ttnn.deallocate(y)
     return gathered, packed_width
 
@@ -2468,7 +2468,7 @@ def reduce_sum_mesh(y_part, chips: int, *, memory_config=None, pack_row: bool = 
         ttnn.deallocate(y_part)
         return y_sum
     R, H = int(y_part.shape[2]), int(y_part.shape[3])
-    y_all = ttnn.all_gather(y_part, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    y_all = ccl.all_gather(y_part, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ttnn.deallocate(y_part)
     if chips == 2:
         y0 = ttnn.slice(y_all, [0, 0, 0, 0], [1, 1, R, H])
@@ -2528,7 +2528,7 @@ def all_gather_mesh(y_part, chips: int, *, memory_config=None):
     mc = memory_config or (ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG)
     if chips <= 1:
         return y_part
-    y_all = ttnn.all_gather(y_part, dim=3, **_ccl_kw(mc))
+    y_all = ccl.all_gather(y_part, dim=3, **_ccl_kw(mc))
     ttnn.deallocate(y_part)
     return y_all
 
@@ -2543,7 +2543,7 @@ def gather_packed_for_mhc(y_part, chips: int, *, already_packed: bool = False):
         y_part = packed
     if chips <= 1:
         return y_part
-    y_all = ttnn.all_gather(y_part, dim=3, **_ccl_kw(ttnn.L1_MEMORY_CONFIG))
+    y_all = ccl.all_gather(y_part, dim=3, **_ccl_kw(ttnn.L1_MEMORY_CONFIG))
     ttnn.deallocate(y_part)
     return y_all
 
