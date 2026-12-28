@@ -1057,6 +1057,7 @@ class BlackholeKDA:
         x1 = ops.rows(x_row, 1)
         if self.head_parallel and self.w_qkvfgb is not None and self.use_fused_kda and _os.environ.get("STRATA_FAST_AUX", "0") == "1":
             # ZERO-SLICE 1-linear KDA decode path!
+            path_in_use("STRATA_FAST_AUX")
             fid = ops.fidelity_for(self.fmt)
             fid_qkv = ops.fidelity_for(getattr(self, "kda_qkv_fmt", self.fmt))
             fid_o = ops.fidelity_for(getattr(self, "kda_o_fmt", self.fmt))
@@ -1066,6 +1067,7 @@ class BlackholeKDA:
             if getattr(self, "kda_taps_tile", None) is not None and _os.environ.get("STRATA_KDA_FAST_STEP", "0") == "1":
                 from tt_strata.kernels import bh_kda_fast as kf
                 from tt_strata.kernels import strata_moe as _sm
+                path_in_use("STRATA_KDA_FAST_STEP")
                 y_flat = kf.kda_step_fused(
                     all6, self.conv_state_3d, self.kda_taps_tile, self.kda_dt_tile, self.kda_ea_tile,
                     self.state, self.o_norm_w_3d, h_loc=hl, eps=self.eps, lower_bound=self.lower_bound,
