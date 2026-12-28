@@ -4,6 +4,8 @@
 
 import os
 
+from tt_strata.kernels._source import path_in_use
+
 _SEMAPHORES = {}
 
 
@@ -51,6 +53,7 @@ def all_gather(tensor, *, dim, memory_config=None, **options):
     device = tensor.device() if hasattr(tensor, "device") else None
     if os.environ.get("STRATA_CCL_ASYNC_GATHER", "1") == "0" or not _on_ring(ttnn, device):
         return ttnn.all_gather(tensor, dim=dim, memory_config=memory_config, **options)
+    path_in_use("STRATA_CCL_ASYNC_GATHER")
     done, barrier = _semaphores(ttnn, device)
     return ttnn.experimental.all_gather_async(
         tensor,
