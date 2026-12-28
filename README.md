@@ -97,7 +97,8 @@ NemoChonk-Flash splits every expert over the four chips, so all four work on eac
 | Ling-3.2-air | `transcode_ling32_strata` | `ling32_runner` | none |
 | Ling-3.2-flash | `pack_ling32_flash` | `ling32_flash_runner` | none |
 | Qwen3.8-Flash-Next | `pack_qwen38_full` | `qwen38_runner` | none |
-| GLM-5.3-Flash, hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | none |
+| GLM-5.3-Flash | `pack_glm53_mckp` | `glm53_runner` | none |
+| hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | [bundle](https://huggingface.co/Xylolabs/hydra-1-flash-Strata-tt-model) |
 | Mistral 5 Flash Preview (NemoChonk-Flash-422B-A24B-Preview) | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile balanced` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
 | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview) | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Strata-tt-model) |
 | DeepSeek-V4.1-Flash-1214 | `pack_deepseek_v41` | `deepseek_v41_runner` | none |
