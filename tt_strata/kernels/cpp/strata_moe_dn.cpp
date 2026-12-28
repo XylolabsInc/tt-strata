@@ -2406,11 +2406,6 @@ void kernel_main() {
             add_binary_tile_init();
             for (uint32_t p = 0; p < n_peers; ++p) {
                 add_binary_tile(0, 1u + p, 0);
-#if defined(STRATA_DN_FAULT_DOUBLE_PARTIAL)
-                if (p == 0u) {
-                    add_binary_tile(0, 1u + p, 0);
-                }
-#endif
             }
             tile_regs_commit();
             tile_regs_wait();

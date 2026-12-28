@@ -338,7 +338,6 @@ def test_stock_default_leaves_kernel_text_unchanged(bh_device):
         for role in ("STRATA_DN_READER", "STRATA_DN_WRITER", "STRATA_DN_COMPUTE"):
             src = sm._source("strata_moe_dn.cpp", role)
             assert "#define STRATA_DN_SPLIT 1" not in src
-            assert "#define STRATA_DN_FAULT_DOUBLE_PARTIAL 1" not in src
             assert sm._prepend_defines(src, ()) == src
 
 
@@ -403,11 +402,11 @@ def test_down_expert_split_parity_and_trace(
 
     try:
         refs = []
-        with _env_vars(STRATA_DN_EXPERT_SPLIT="0", STRATA_DN_FAULT_DOUBLE_PARTIAL="0"):
+        with _env_vars(STRATA_DN_EXPERT_SPLIT="0"):
             for h_host, ids_host in zip(h_steps, ids_steps):
                 refs.append(_run_down_eager(ttnn, sm, P, h_host, ids_host, k, bh_device))
 
-        with _env_vars(STRATA_DN_EXPERT_SPLIT="1", STRATA_DN_FAULT_DOUBLE_PARTIAL="0"):
+        with _env_vars(STRATA_DN_EXPERT_SPLIT="1"):
             # Eager check on step 0 (includes first expert 0 and last expert E - 1).
             got0 = _run_down_eager(ttnn, sm, P, h_steps[0], ids_steps[0], k, bh_device)
             label = f"{shape_name}_{codec_kind}_{'fast' if fast_mckp else 'm0'}"
@@ -422,7 +421,7 @@ def test_down_expert_split_parity_and_trace(
 
 @pytest.mark.parametrize("shape_name,H,I,E,k,dn_cpb,act_mode,runner", SHAPES)
 def test_injected_double_partial_fault_caught(
-    bh_device, shape_name, H, I, E, k, dn_cpb, act_mode, runner
+    bh_device, monkeypatch, shape_name, H, I, E, k, dn_cpb, act_mode, runner
 ):
     """Inject a doubled peer partial and assert that parity verification rejects it."""
     import ttnn
@@ -439,11 +438,24 @@ def test_injected_double_partial_fault_caught(
     ids_host = _ids_tensor_host(_route_sets(E, k)[0])
 
     try:
-        with _env_vars(STRATA_DN_EXPERT_SPLIT="0", STRATA_DN_FAULT_DOUBLE_PARTIAL="0"):
+        with _env_vars(STRATA_DN_EXPERT_SPLIT="0"):
             ref = _run_down_eager(ttnn, sm, P, h_host, ids_host, k, bh_device)
 
-        with _env_vars(STRATA_DN_EXPERT_SPLIT="1", STRATA_DN_FAULT_DOUBLE_PARTIAL="1"):
+        # Add the first partial twice, in the kernel text only.
+        source, right = sm._source, "                add_binary_tile(0, 1u + p, 0);\n"
+
+        def faulty_source(name, role):
+            text = source(name, role)
+            if role == "STRATA_DN_COMPUTE":
+                assert text.count(right) == 1
+                text = text.replace(right, right + "                if (p == 0u) { add_binary_tile(0, 1u + p, 0); }\n")
+            return text
+
+        with _env_vars(STRATA_DN_EXPERT_SPLIT="1"), monkeypatch.context() as m:
+            m.setattr(sm, "_source", faulty_source)
+            sm._PROGRAMS.clear()
             faulty = _run_down_eager(ttnn, sm, P, h_host, ids_host, k, bh_device)
+        sm._PROGRAMS.clear()
 
         fault_ulp = bf16_ulp_diff(ref, faulty)
         print(f"[dn_split] {shape_name} injected double-partial fault: max_ulp={fault_ulp}", flush=True)
@@ -484,9 +496,9 @@ def test_down_expert_split_sparse_skip_s15_and_bfp4_only(
         try:
             for r_idx, route in enumerate(sparse_routes):
                 ids_host = _ids_tensor_host(route)
-                with _env_vars(STRATA_DN_EXPERT_SPLIT="0", STRATA_DN_FAULT_DOUBLE_PARTIAL="0"):
+                with _env_vars(STRATA_DN_EXPERT_SPLIT="0"):
                     ref = _run_down_eager(ttnn, sm, P, h_host, ids_host, k, bh_device)
-                with _env_vars(STRATA_DN_EXPERT_SPLIT="1", STRATA_DN_FAULT_DOUBLE_PARTIAL="0"):
+                with _env_vars(STRATA_DN_EXPERT_SPLIT="1"):
                     got = _run_down_eager(ttnn, sm, P, h_host, ids_host, k, bh_device)
                 label = f"{shape_name}_{tag}_sparse{r_idx}"
                 if route and "q" in experts_dn[0]:

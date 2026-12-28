@@ -79,13 +79,6 @@ def _dn_expert_split_enabled() -> bool:
     return val == "1"
 
 
-def _dn_fault_double_partial_enabled() -> bool:
-    val = os.environ.get("STRATA_DN_FAULT_DOUBLE_PARTIAL", "0").strip()
-    if val not in ("0", "1"):
-        raise ValueError(f"STRATA_DN_FAULT_DOUBLE_PARTIAL must be 0 or 1, got {val!r}")
-    return val == "1"
-
-
 def _prepend_defines(src: str, defines: Sequence[str]) -> str:
     if not defines:
         return src
@@ -1676,9 +1669,6 @@ def down(
                 split_plan = cand_plan
                 split_workers = placed
     use_split = split_plan is not None
-    if use_split:
-        path_in_use("STRATA_DN_EXPERT_SPLIT")
-    fault_double_partial = use_split and _dn_fault_double_partial_enabled()
 
     work = None if use_split else _place_cores(dev, banks, cpb)
     fidelity = _moe_fidelity()
@@ -1701,8 +1691,6 @@ def down(
     if use_split:
         codec_mask = sum(1 << c for c in P.get("routed_codecs", range(5)) if c < 5)  # 255 marks an expert of another chip
         key = (*key, ("dn_split", split_plan["sig"], codec_mask))
-        if fault_double_partial:
-            key = (*key, ("dn_fault_double_partial", True))
 
     def build_program(fast_mode):
         cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
@@ -1833,11 +1821,6 @@ def down(
             )
             # The split kernels always read their circular-buffer writes back before the push.
             split_defs = (f"STRATA_DN_SPLIT {codec_mask}u", *_DN_READ_BACKS) if use_split else ()
-            compute_defs = (
-                (*split_defs, "STRATA_DN_FAULT_DOUBLE_PARTIAL 1")
-                if fault_double_partial
-                else split_defs
-            )
 
             prog = ttnn.ProgramDescriptor(
                 kernels=[
@@ -1859,7 +1842,7 @@ def down(
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=mckp_dispatch.compute_source(
-                            _prepend_defines(_source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"), compute_defs),
+                            _prepend_defines(_source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"), split_defs),
                             fast_mode,
                         ),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
