@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Qwen3.8-Flash-Next packer on a tiny checkpoint: prediction layer, interruption between shards, completeness."""
 
+import hashlib
 import json
 
 import numpy as np
@@ -58,7 +59,7 @@ def small(tmp_path, monkeypatch):
 
 
 def pack(store, reuse, *extra):
-    P.main(["--store", str(store), "--reuse-dir", str(reuse), "--dl-tmp", str(store) + "-dl", "--workers", "2", "--rtn", *extra])
+    P.main(["--store", str(store), "--reuse-dir", str(reuse), "--dl-tmp", str(store) + "-dl", "--workers", "2", *(extra if "--calib-codes" in extra else ("--rtn", *extra))])
 
 
 def contents(store):
@@ -106,3 +107,85 @@ def test_incomplete_checkpoint_is_refused(small, tmp_path):
     index.write_text(json.dumps(m))
     with pytest.raises(RuntimeError, match=r"incomplete store.*experts.*2"):
         pack(tmp_path / "store", reuse)
+
+
+@pytest.fixture
+def codes(small, tmp_path):
+    """Calibrated codes of the three layers: random bytes stand for them, so nothing can come from the checkpoint."""
+    folder = tmp_path / "codes"
+    folder.mkdir()
+    blobs = {lay: torch.randint(0, 256, (P.E, P.EXP_BYTES), dtype=torch.uint8, generator=torch.Generator().manual_seed(lay)) for lay in range(3)}
+
+    def write(lay, **changed):
+        f = folder / f"codes_s{lay:02d}.pt"
+        torch.save({"format": P.CALIB_FORMAT, "mixer_sub": lay, "source": f"{P.REPO}@{P.REV}", "calib": {"list_sha256": "ab", "damp": 0.01},
+                    "experts": blobs[lay]} | changed, f)
+        (folder / f"{f.name}.sha256").write_text(hashlib.sha256(f.read_bytes()).hexdigest() + f"  {f.name}\n")
+
+    for lay in blobs:
+        write(lay)
+    return folder, blobs, write
+
+
+def test_calibrated_codes_replace_only_the_experts(small, codes, tmp_path):
+    _, reuse, _ = small
+    folder, blobs, _ = codes
+    plain, store = tmp_path / "plain", tmp_path / "store"
+    pack(plain, reuse)
+    pack(store, reuse, "--calib-codes", str(folder))
+    a, b = contents(plain), contents(store)
+    assert a.keys() == b.keys() and all(a[k] == b[k] for k in a if not k.startswith("experts/"))
+    for lay, x in blobs.items():
+        assert b[f"experts/layer_{lay:02d}.bfp4.bin"] == x.numpy().tobytes()
+    state = json.loads((store / "pack_state.json").read_text())
+    assert state["calibrated"] is True and state["calib"]["list_sha256"] == "ab" and set(state["calib_codes"]) == {"0", "1", "2"}
+    assert json.loads((plain / "pack_state.json").read_text())["calibrated"] is False
+    before = {f: f.stat().st_mtime_ns for f in (store / "experts").iterdir()}
+    pack(store, reuse, "--calib-codes", str(folder))
+    assert before == {f: f.stat().st_mtime_ns for f in (store / "experts").iterdir()} and contents(store) == b
+
+
+def test_wrong_codes_are_refused(small, codes, tmp_path, capsys):
+    _, reuse, _ = small
+    folder, _, write = codes
+    n = iter(range(99))
+
+    def refused(match):
+        store = tmp_path / f"s{next(n)}"
+        with pytest.raises(ValueError, match=match):
+            pack(store, reuse, "--calib-codes", str(folder))
+        assert not (store / "experts/layer_02.bfp4.bin").exists()
+
+    for changed, match in (({"mixer_sub": 1}, "of layer 1"), ({"source": "other"}, "from other"), ({"format": "x"}, "holds x"), ({"calib": {}}, "other settings"),
+                           ({"experts": torch.zeros(1, P.EXP_BYTES, dtype=torch.uint8)}, "codes of shape")):
+        write(2, **changed)
+        refused(match)
+    write(2)
+    with open(folder / "codes_s02.pt", "r+b") as f:
+        f.seek(3000)
+        f.write(b"wrong")
+    refused("SHA-256 mismatch")
+    (folder / "codes_s02.pt").unlink()
+    refused(r"no calibrated codes for layers \[2\]")
+    write(2)
+    store = tmp_path / "mixed"
+    pack(store, reuse)
+    with pytest.raises(SystemExit):
+        pack(store, reuse, "--calib-codes", str(folder))
+    assert "without calibrated codes" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        P.main(["--store", str(tmp_path / "none"), "--reuse-dir", str(reuse)])
+
+
+@pytest.mark.parametrize("lost", (2, 4, 6))
+def test_restart_with_codes_gives_the_same_store(small, codes, tmp_path, lost):
+    _, reuse, names = small
+    folder, _, _ = codes
+    whole, again = tmp_path / "whole", tmp_path / "again"
+    pack(whole, reuse, "--calib-codes", str(folder))
+    kept = (reuse / names[lost - 1]).rename(tmp_path / "kept")
+    with pytest.raises(RuntimeError, match="Download errors"):
+        pack(again, reuse, "--calib-codes", str(folder))
+    kept.rename(reuse / names[lost - 1])
+    pack(again, reuse, "--calib-codes", str(folder))
+    assert contents(again) == contents(whole)

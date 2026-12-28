@@ -11,6 +11,8 @@
 - Packs the multi-token prediction layer like the others: its experts as experts/layer_48.bfp4.bin,
   its dense weights under their original names in dense/mtp.safetensors
 - Deletes each temporary FP8 shard immediately after packing (resumable via state.json)
+- With --calib-codes DIR the experts come from strata_calib_qnext.py (codes_sNN.pt, one for every layer,
+  the prediction layer included); the layout is the same, and shards with nothing but experts are not read
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -127,6 +131,41 @@ def pack_ple_chunk_int4_int2(raw_fp8: torch.Tensor, w_scale: float):
     return i4_codes, i4_sc, i2_codes, i2_sc
 
 
+CALIB_FORMAT = "strata-calib-bfp4r/1"
+
+
+def write_calibrated_experts(codes: Path, store: Path, layers: set[int], state: dict) -> None:
+    """Write experts/layer_XX.bfp4.bin of every layer from its codes, after checking the sum, the source and the settings."""
+    files = {lay: codes / f"codes_s{lay:02d}.pt" for lay in sorted(layers)}
+    missing = [lay for lay, p in files.items() if not (p.is_file() and Path(f"{p}.sha256").is_file())]
+    if missing:
+        raise ValueError(f"{codes}: no calibrated codes for layers {missing}")
+    for lay, p in files.items():
+        want = Path(f"{p}.sha256").read_text().split()[0]
+        if state["calib_codes"].get(str(lay)) == want and lay in state["done_layers_exp"]:
+            continue
+        data = p.read_bytes()
+        if hashlib.sha256(data).hexdigest() != want:
+            raise ValueError(f"{p}: SHA-256 mismatch")
+        c = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+        del data
+        if (c["format"], c["mixer_sub"], c["source"]) != (CALIB_FORMAT, lay, f"{REPO}@{REV}"):
+            raise ValueError(f"{p}: holds {c['format']} of layer {c['mixer_sub']} from {c['source']}")
+        if c["experts"].dtype != torch.uint8 or tuple(c["experts"].shape) != (E, EXP_BYTES):
+            raise ValueError(f"{p}: codes of shape {tuple(c['experts'].shape)}, expected {(E, EXP_BYTES)}")
+        if state["calib"] not in (None, c["calib"]):
+            raise ValueError(f"{p}: calibrated with other settings than the layers before it")
+        state["calib"] = c["calib"]
+        out = store / f"experts/layer_{lay:02d}.bfp4.bin"
+        c["experts"].numpy().tofile(f"{out}.part")
+        os.replace(f"{out}.part", out)
+        state["calib_codes"][str(lay)] = want
+        if lay not in state["done_layers_exp"]:
+            state["done_layers_exp"].append(lay)
+        (store / "pack_state.json").write_text(json.dumps(state, indent=2))
+        print(f"  [LAYER EXP DONE] L{lay:02d} (calibrated codes {want[:16]})", flush=True)
+
+
 def ensure_file_size(path: Path, size: int):
     if not path.exists() or path.stat().st_size != size:
         with open(path, "wb") as f:
@@ -140,9 +179,10 @@ def main(argv: list[str] | None = None):
     ap.add_argument("--dl-tmp", default=_paths.default_cache_dir("qwen38_dl_tmp"))
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--max-shards", type=int, default=0, help="0 = all 131 shards")
+    ap.add_argument("--calib-codes", type=Path, help="Folder with calibrated expert codes (codes_sNN.pt and .sha256) of every layer")
     add_rtn_arg(ap)
     args = ap.parse_args(argv)
-    require_rtn_or_calib(ap, args)
+    require_rtn_or_calib(ap, args, calib_arg="calib_codes")
 
     torch.set_num_threads(1)
     store = Path(args.store)
@@ -191,7 +231,14 @@ def main(argv: list[str] | None = None):
         state = json.loads(state_path.read_text())
     else:
         state = {"done_shards": [], "done_ple_shards": [], "done_layers_exp": [], "done_layers_dense": []}
-    state["calibrated"] = False
+    calibrated = args.calib_codes is not None
+    if state["done_layers_exp"] and state.get("calibrated", False) != calibrated:
+        ap.error(f"{store} was started {'without' if calibrated else 'with'} calibrated codes; use another --store")
+    state["calibrated"] = calibrated
+    if calibrated:
+        state.setdefault("calib", None)
+        state.setdefault("calib_codes", {})
+        write_calibrated_experts(args.calib_codes, store, exp_layers, state)
     done_shards = set(state["done_shards"])
     done_ple = set(state["done_ple_shards"])
 
@@ -242,7 +289,7 @@ def main(argv: list[str] | None = None):
         kind, n = tensor_unit(key)
         return key in pending_global if kind == "global" else n in complete[kind]
 
-    done_shards = {sh for sh in done_shards if all(map(stored, shard_to_keys[sh]))}
+    done_shards = {sh for sh in (all_shards if calibrated else done_shards) if all(map(stored, shard_to_keys[sh]))}
     # Order: shards with reuse first or strictly sequential 00001..00131 (sequential keeps pending RAM tiny!)
     todo_shards = [sh for sh in all_shards if sh not in done_shards]
     print(f"[START] Processing {len(todo_shards)} shards with {args.workers} CPU workers (2-shard prefetch)...", flush=True)
