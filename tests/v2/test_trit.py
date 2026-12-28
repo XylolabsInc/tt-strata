@@ -522,3 +522,33 @@ def test_reject_wrong_pack_revision_without_opening_it(expert_image):
                                     dn_cpb=4, appended=False)
     assert packed is arrays
     assert metadata == {"trit_fallback": "outside the validated G128 Ling/DeepSeek EP4 layouts"}
+
+
+def test_a_wrapped_stock_function_does_not_enter_the_five_trit_path_again():
+    from functools import wraps
+    from types import ModuleType
+
+    calls = []
+
+    def _uses_trits(pack, part):
+        return part in pack["trit_parts"]
+
+    scope = {"_uses_trits": _uses_trits}
+    exec("def gate_up(x, P):\n    if _uses_trits(P, 'gu'):\n        return again(x, P)\n    return x + 1\n", scope)
+    module = ModuleType("stock")
+    module.gate_up, module.ttnn, module._cb = scope["gate_up"], None, None
+    pack = {"trit_parts": ("gu",), "trit_layout": trit.S15_5TRIT_T_LAYOUT}
+    scope["again"] = lambda x, P: trit._select(module, "gate_up", "gu", P, decode=True)(x, P)
+    plain = trit._select(module, "gate_up", "gu", pack, decode=True)
+    for _ in range(2):  # every profiler run puts a new wrapper there
+        stock = scope["gate_up"]
+
+        @wraps(stock)
+        def phase(*args, **kwargs):
+            calls.append(1)
+            return stock(*args, **kwargs)
+
+        module.gate_up = phase
+        assert module.gate_up(1, pack) == 2
+        assert trit._select(module, "gate_up", "gu", pack, decode=True) is plain  # and keeps the program cache
+    assert len(calls) == 2

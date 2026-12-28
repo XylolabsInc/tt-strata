@@ -15,6 +15,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cache
+from inspect import unwrap
 from pathlib import Path
 from time import perf_counter
 
@@ -482,7 +483,8 @@ def _projection(function, namespace, part, *, decode):
 
 
 def _select(namespace, name, part, pack, *, decode=False, act_mode=None):
-    original = getattr(namespace, name)
+    # A profiler may wrap the stock function. Its wrapper must not be bound: it would come back here and never end.
+    original = unwrap(getattr(namespace, name))
     if part not in pack.get("trit_parts", ()):
         return original
     if pack.get("trit_layout") != S15_5TRIT_T_LAYOUT:
