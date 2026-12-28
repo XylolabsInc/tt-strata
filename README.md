@@ -71,12 +71,6 @@ TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), 
 | NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8, lossless from MXFP4 | 24.96 | 552.17 | 33.33 | 28.06 | 5.06 |
 | NemoChonk-Flash-422B-A24B-Preview, 180 W per chip | 422B | S2_K, S3_K, calibrated, split over the chips | 31.31 | 217.76 | 17.69 | 15.53 | 10.18 |
 
-DeepSeek-V4.1-Flash-1214, measured with v0.1.4 at 180 W per chip on English prose, host CPU Ryzen 9 9950X with boost off (4.3 GHz). Decode generates 128 tokens behind a prompt of 512:
-
-| Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode (tok/s) | J/token |
-|---|---:|---|---:|---:|---:|---:|
-| DeepSeek-V4.1-Flash-1214 | 763B | S3_K, S2_K, S15_5TRIT | 31.41 | 41.0 | 7.27 | 20.50 |
-
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
 DeepSeek can record again as the compressed cache grows during a long answer. Use `--no-trace` for eager decode.
 
@@ -106,7 +100,7 @@ NemoChonk-Flash splits every expert over the four chips, so all four work on eac
 | GLM-5.3-Flash, hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | none |
 | Mistral 5 Flash Preview (NemoChonk-Flash-422B-A24B-Preview) | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile balanced` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
 | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview) | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Strata-tt-model) |
-| DeepSeek-V4.1-Flash-1214 | `pack_deepseek_v41` | `deepseek_v41_runner` | [bundle](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Strata-tt-model), [store](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Strata) |
+| DeepSeek-V4.1-Flash-1214 | `pack_deepseek_v41` | `deepseek_v41_runner` | none |
 | INTELLECT-4 | `pack_intellect4` | `intellect4_runner` | none |
 | Muse-Glimmer-1.5-30B | `pack_muse_glimmer` | `glimmer_runner` | [4-bit bundle](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-tt-model) for `tensix-runner` |
 | Ten more models | `tt-strata-wave2-pack --model NAME` | `tt-strata-wave2-run --model NAME` | none |
