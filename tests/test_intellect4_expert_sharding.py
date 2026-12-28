@@ -114,6 +114,7 @@ def test_host_passes_one_selector_to_all_expert_layers(monkeypatch, layout):
     state = {"hc_head_fn": torch.zeros(4, 4 * config["hidden_size"]), "hc_head_base": torch.zeros(4)}
     store = SimpleNamespace(cfg=config, get_global=lambda name: state.get(name, torch.zeros(1, 1)),
                             get_layer=lambda *_: torch.zeros(1))
+    monkeypatch.setenv("STRATA_CHECK_UPLOADS", "0")  # there is no chip here
     tt = SimpleNamespace(as_tensor=Mock(), bfloat16="bf16", ROW_MAJOR_LAYOUT="row", DRAM_MEMORY_CONFIG="dram")
     monkeypatch.setitem(sys.modules, "ttnn", tt)
     monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=SimpleNamespace(norm_weight=Mock())))

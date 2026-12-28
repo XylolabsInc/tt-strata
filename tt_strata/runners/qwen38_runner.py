@@ -30,6 +30,7 @@ import time
 import numpy as np
 import torch
 
+from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels import ccl
 from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
@@ -1538,6 +1539,7 @@ class Qwen38DecoderLayer:
 class Qwen38StageHost:
     """Runs one pipeline stage (L_start..L_end) on 1 chip (PP4) or 2-chip MeshShape(1,2) (TP2xPP2)."""
 
+    @checks_uploads
     def __init__(
         self,
         store: Qwen38Store,

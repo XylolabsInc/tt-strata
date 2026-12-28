@@ -163,6 +163,7 @@ def test_host_latches_the_store_default(monkeypatch, tmp_path, sharding, repo, s
         monkeypatch.delenv("STRATA_FAST_MCKP_DEQUANT", raising=False)
     else:
         monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", switch)
+    monkeypatch.setenv("STRATA_CHECK_UPLOADS", "0")  # there is no chip here
     monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(synchronize_device=Mock()))
     monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=Mock()))
     monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(fwht128_matrix=Mock()), raising=False)

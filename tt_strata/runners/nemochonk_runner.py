@@ -33,6 +33,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from tt_strata.kernels.upload_check import checks_uploads
 from tt_strata.kernels import ccl, mckp_dispatch
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop, server_warmup
@@ -723,6 +724,7 @@ class NemoChonkDecoderBlock:
 
 
 class NemoChonkHost:
+    @checks_uploads
     def __init__(
         self,
         store: NemoChonkStore,

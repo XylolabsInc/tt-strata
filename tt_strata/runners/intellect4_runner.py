@@ -23,6 +23,7 @@ import time
 
 import torch
 
+from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .chat_requests import REQUEST_ERRORS, completion_budget, read_request, request_max_tokens, request_messages
@@ -862,6 +863,7 @@ def validate_expert_sharding(store: Intellect4Store, chips: int, sharding: str, 
 class Intellect4StrataHost:
     TRACE_NAME = "intellect4_strata"
 
+    @checks_uploads
     def __init__(
         self, store: Intellect4Store, dev, *, chips: int = 4, max_seq: int = 4096, attn_fmt: str = "bfp8",
         max_layers: int | None = None, use_trace: bool = False, expert_sharding: str | None = None,

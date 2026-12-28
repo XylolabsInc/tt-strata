@@ -28,6 +28,7 @@ import time
 
 import torch
 
+from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels import ccl
 from ..kernels.host_memory import WeightsFile
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding, unpack_q8_g32
@@ -454,6 +455,7 @@ class Ling32FlashDecoderLayer:
 
 
 class Ling32FlashHost:
+    @checks_uploads
     def __init__(
         self,
         store: Ling32FlashStore,

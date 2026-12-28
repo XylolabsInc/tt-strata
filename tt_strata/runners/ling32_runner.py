@@ -30,6 +30,7 @@ import time
 
 import torch
 
+from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels import ccl
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
@@ -442,6 +443,7 @@ class Ling32DecoderLayer:
 
 
 class Ling32StageHost:
+    @checks_uploads
     def __init__(self, store: Ling32Store, dev, layer_ids: list[int], *, chips: int, has_embed: bool, has_head: bool, max_seq: int = 4224, use_trace: bool = False):
         import ttnn
         from tensix_runner import ops

@@ -145,6 +145,7 @@ def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, 
     def get_weight(_key):
         raise FirstWeightRead
 
+    monkeypatch.setenv("STRATA_CHECK_UPLOADS", "0")  # there is no chip here
     monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=None))
     monkeypatch.setitem(

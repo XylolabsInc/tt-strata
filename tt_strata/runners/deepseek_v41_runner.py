@@ -34,6 +34,7 @@ import time
 import numpy as np
 import torch
 
+from tt_strata.kernels.upload_check import checks_uploads
 from ..format.tensix_format import check_s15_5trit_layout
 from ..kernels import ccl
 from ..kernels._source import path_in_use
@@ -1440,6 +1441,7 @@ class BlackholeDeepSeekV41MoE:
 class DeepSeekV41StrataHost:
     TRACE_NAME = "dsv41_strata"
 
+    @checks_uploads
     def __init__(
         self,
         store: DeepSeekV41Store,

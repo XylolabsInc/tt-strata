@@ -27,6 +27,7 @@ from pathlib import Path
 
 import torch
 
+from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths
 from . import server_stop, server_warmup
@@ -477,6 +478,7 @@ class BlackholeGlimmerStrataMLP:
 
 
 class GlimmerStrataHost:
+    @checks_uploads
     def __init__(
         self,
         store: GlimmerStore,

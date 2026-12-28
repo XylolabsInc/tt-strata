@@ -28,6 +28,7 @@ import time
 
 import torch
 
+from tt_strata.kernels.upload_check import checks_uploads
 from tt_strata.kernels import ccl, mckp_dispatch
 from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
@@ -440,6 +441,7 @@ class Glm53DecoderLayer:
 
 
 class Glm53StageHost:
+    @checks_uploads
     def __init__(self, store: Glm53Store, dev, layer_ids: list[int], *, chips: int, has_embed: bool, has_head: bool,
                  max_seq: int = 4224, use_trace: bool = False, expert_sharding: str | None = None):
         import ttnn
