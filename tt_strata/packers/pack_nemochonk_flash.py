@@ -59,6 +59,7 @@ from tt_strata.format.tensix_format import (
     quantize_to_strata_codes,
     unpack_mxfp4_fast_f32,
 )
+from tt_strata.kernels import weight_sums
 from tt_strata.kernels.strata_moe_tp4i import (
     align_wrow,
     check_sidecar,
@@ -411,6 +412,7 @@ def pack_dense_store(src: ShardSource, params: dict[str, Any], blocks: list[dict
         gkeys = ["tok_embeddings.weight", "wide_residual_readout.read_logit", "norm.weight", "output.weight"]
         gt = src.get_tensors_batch(gkeys)
         save_file(gt, str(glob_path) + ".tmp")
+        weight_sums.forget(glob_path)
         os.replace(str(glob_path) + ".tmp", glob_path)
         print(f"[dense] wrote global.safetensors ({glob_path.stat().st_size / 1e9:.2f} GB) in {time.time() - t0:.1f}s", flush=True)
 
@@ -438,6 +440,7 @@ def pack_dense_store(src: ShardSource, params: dict[str, Any], blocks: list[dict
             keys.extend(sorted(by_sublayer.get(s, [])))
         tensors = src.get_tensors_batch(keys)
         save_file(tensors, str(bp) + ".tmp")
+        weight_sums.forget(bp)
         os.replace(str(bp) + ".tmp", bp)
         if (bi + 1) % 10 == 0 or bi == len(blocks) - 1:
             print(f"[dense] block_{bi:02d}.safetensors ({len(tensors)} tensors, {bp.stat().st_size / 1e6:.1f} MB) in {time.time() - t0:.1f}s", flush=True)
@@ -705,6 +708,8 @@ def pack_moe_sublayer_ep4(
                 tensors_meta[name] = {"off": off_b, "nbytes": mv.nbytes, "shape": list(arr.shape), "dtype": "uint8"}
                 fb.write(mv)
                 off_b += mv.nbytes
+        for changed in {ep_bin, exp_dir / f"layer_{sub:02d}_s0.mckp.bh_ep{chips}.bin"}:  # s0 also lists the four slices together
+            weight_sums.forget(changed)
         os.replace(str(ep_bin) + ".tmp", ep_bin)
         gu_chunks[s] = []
         dn_chunks[s] = []
@@ -996,6 +1001,7 @@ def pack_moe_sublayer_tp4i(
             digest.update(mv)
             off_b += mv.nbytes
     tp_json.unlink(missing_ok=True)
+    weight_sums.forget(tp_bin)
     os.replace(str(tp_bin) + ".tmp", tp_bin)
     del gu_chunks, dn_chunks, gu_ranks, dn_ranks, gu_stack, gum_stack, dn_stack, dnm_stack
 

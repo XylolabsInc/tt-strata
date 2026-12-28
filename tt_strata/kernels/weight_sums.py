@@ -11,11 +11,14 @@ same sum also holds for the pages that go to a chip. Images that the loader deri
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
 from functools import cache
 import json
 import mmap
 import os
 from pathlib import Path
+from threading import Lock
 import time
 import weakref
 
@@ -32,6 +35,7 @@ class WrongWeights(RuntimeError):
 
 stats = dict.fromkeys(("tensors", "bytes", "missing", "again", "seconds"), 0)
 _expected: dict[int, tuple] = {}
+_threads = Lock()
 
 
 @cache
@@ -130,17 +134,41 @@ def recorded(path, name: str):
     return None
 
 
+@contextmanager
+def _alone(root: Path):
+    """One thread of one process at a time changes the list of a pack."""
+    with _threads:
+        fd = os.open(root, os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:  # some network file systems can't lock a folder
+                pass
+            yield
+        finally:
+            os.close(fd)
+
+
 def forget(path):
     """Drop the sums of a file that is about to be replaced."""
     path = Path(path).absolute()
     for root in list(path.parents)[:2]:
         if (root / NAME).is_file():
-            content = json.loads((root / NAME).read_text())
-            if content["files"].pop(str(path.relative_to(root)), None):
-                save(root, content["files"])
+            with _alone(root):
+                files = json.loads((root / NAME).read_text())["files"]
+                if files.pop(str(path.relative_to(root)), None):
+                    _write(root, files)
 
 
-def save(root: Path, files: dict):
+def save(root: Path, files: dict, *, add: bool = False):
+    """Write the list, or with `add` put these files into the list that is there now."""
+    with _alone(root):
+        if add and (root / NAME).is_file():
+            files = json.loads((root / NAME).read_text())["files"] | files
+        _write(root, files)
+
+
+def _write(root: Path, files: dict):
     temp = (root / NAME).with_suffix(".tmp")
     temp.write_text(json.dumps({"format": 1, "files": files}, separators=(",", ":")) + "\n")
     temp.replace(root / NAME)
@@ -165,9 +193,10 @@ def _checked(what, want, tries):
     raise WrongWeights(f"{what} differs from {NAME} after {len(tries)} attempts. The file, the list or the memory is wrong.")
 
 
-def expect(array: np.ndarray, sums) -> np.ndarray:
-    """Remember the right sums of an array, so that the check after its upload can compare the chips with them."""
-    _expected[array.ctypes.data] = (weakref.ref(array), array.nbytes, tuple(sums))
+def expect(array: np.ndarray, sums, owner=None) -> np.ndarray:
+    """Remember the right sums of an array, so that the check after its upload can compare the chips with them. They count as
+    long as the array lives, or the tensor `owner` whose memory it shows."""
+    _expected[array.ctypes.data] = (weakref.ref(array if owner is None else owner), array.nbytes, tuple(sums))
     return array
 
 
@@ -265,7 +294,8 @@ def derived(path, layout: str, make):
 
 
 def agreed(make):
-    """For a small host conversion whose result has no sum in the pack: two runs must give the same tensor."""
+    """For a small host conversion whose result has no sum in the pack: two runs must give the same tensor. Its sum then
+    counts for the upload."""
     def run(*args):
         result = make(*args)
         if not on():
@@ -276,12 +306,24 @@ def agreed(make):
             sums = array_sums(result.numpy())
             if sums in seen:
                 stats["seconds"] += time.monotonic() - start
+                expect(result.numpy(), sums, result)
                 return result
             seen.append(sums)
             stats["again"] += 1
             print(f"[host check] two conversions of a {tuple(args[0].shape)} tensor differ, converting it again", flush=True)
         raise WrongWeights(f"{len(seen)} conversions of a {tuple(args[0].shape)} tensor all differ")
     return run
+
+
+def stacked(parts):
+    """One tensor with the part of every chip, and the sums of the parts if they are known."""
+    import torch
+
+    sums = [expected(p.numpy()) for p in parts]
+    both = torch.cat(parts, dim=0)
+    if None not in sums:
+        expect(both.numpy(), [s for one in sums for s in one], both)
+    return both
 
 
 def tensor(path, name: str, read):

@@ -54,7 +54,11 @@ def _slices(path: Path) -> dict:
     from tt_strata.kernels.strata_moe_tp4i import SLICES_LAYOUT, transcode_ep4_slice_files
 
     prefixes = [str(path).removesuffix(".bh_ep4.bin").replace("_s0.mckp", f"_s{i}.mckp") for i in range(4)]
-    packed = transcode_ep4_slice_files(prefixes)
+    try:
+        packed = transcode_ep4_slice_files(prefixes)
+    except (OSError, KeyError, ValueError) as error:
+        print(f"[weight sums] {path.name}: no sums for the split layout ({error})", flush=True)
+        return {}
     return {f"{n}@{SLICES_LAYOUT}": ws.array_sums(packed[n], 4) for n in ws.PARTS}
 
 
@@ -70,12 +74,12 @@ def extend(root):
     """Add the files that a list doesn't name yet, for a step that adds images to a pack. Without a list it does nothing."""
     root = Path(root)
     if (root / ws.NAME).is_file():
-        write(root, json.loads((root / ws.NAME).read_text())["files"])
+        write(root, set(json.loads((root / ws.NAME).read_text())["files"]))
 
 
-def write(root, known: dict | None = None) -> Path | None:
+def write(root, known: set | None = None) -> Path | None:
     root = Path(root)
-    target, files, start = root / ws.NAME, dict(known or {}), time.monotonic()
+    target, files, start = root / ws.NAME, {}, time.monotonic()
     if known is None:
         target.unlink(missing_ok=True)  # an old list must not judge the new files
         ws._list.cache_clear()
@@ -84,7 +88,7 @@ def write(root, known: dict | None = None) -> Path | None:
     config = config.get("text_config", config)
     for path in sorted(p for d in (root, *(x for x in root.iterdir() if x.is_dir())) for p in d.iterdir()):
         name = str(path.relative_to(root))
-        if name in files:
+        if name in (known or ()):
             continue
         if path.suffix == ".safetensors":
             files[name] = _dense(path)
@@ -97,10 +101,12 @@ def write(root, known: dict | None = None) -> Path | None:
         else:
             continue
         print(f"[weight sums] {name}: {len(files[name])}", flush=True)
+    if known is not None and not files:
+        return target
     if not files:
         print(f"[weight sums] {root} holds no safetensors file and no expert image, so there is no list", flush=True)
         return None
-    ws.save(root, files)
+    ws.save(root, files, add=known is not None)
     print(f"[weight sums] {target}: {sum(map(len, files.values()))} tensors in {len(files)} files, {time.monotonic() - start:.0f} s", flush=True)
     return target
 

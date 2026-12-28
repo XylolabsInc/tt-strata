@@ -217,7 +217,7 @@ def _pack_fl_ranks(
         del t
     else:
         parts = [_pack_one(w_ranks[r], glu_up_ranks[r] if glu else None) for r in range(chips)]
-        t_all = torch.cat(parts, dim=0)
+        t_all = weight_sums.stacked(parts)
         del parts
         w_dev = ttnn.from_torch(
             t_all, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mc,

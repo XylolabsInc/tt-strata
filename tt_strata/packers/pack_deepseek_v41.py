@@ -36,6 +36,7 @@ import torch
 from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 
+from tt_strata.kernels import weight_sums
 from tt_strata.runners.deepseek_v41_assets import install_chat_template
 
 REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
@@ -573,6 +574,7 @@ def pack_layer_v2(
             f.write(b)
             offsets[name] = {"off": pos, "nbytes": len(b), "shape": list(arr.shape)}
             pos += len(b)
+    weight_sums.forget(out_ep_bin)
     os.replace(tmp_bin, out_ep_bin)
     meta_ep = {
         "pack_version": "v2_mckp_ldlq",

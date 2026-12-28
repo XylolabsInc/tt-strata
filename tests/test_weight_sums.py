@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """A word that is wrong in host memory is found before the weights are used."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 
@@ -180,6 +181,22 @@ def test_two_conversions_must_agree():
 
     got = ws.agreed(make)(torch.zeros(64, dtype=torch.uint8))
     assert len(made) == 3 and not got.any()
+    assert ws.expected(got.numpy()) == (0,)
+    both = ws.stacked([got, got + 1])
+    assert ws.expected(both.numpy()) is None
+    both = ws.stacked([got, got])
+    assert ws.expected(both.numpy()) == (0, 0)
+
+
+def test_threads_change_the_list_one_after_the_other(tmp_path):
+    names = [f"experts/layer_{i:02d}.bin" for i in range(24)]
+    (tmp_path / "experts").mkdir()
+    ws.save(tmp_path, {n: {"gu": [i]} for i, n in enumerate(names)})
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: ws.forget(tmp_path / n), names[:-1]))
+        list(pool.map(lambda n: ws.save(tmp_path, {n: {"gu": [7]}}, add=True), names[:4]))
+    files = json.loads((tmp_path / ws.NAME).read_text())["files"]
+    assert files == {names[-1]: {"gu": [23]}} | {n: {"gu": [7]} for n in names[:4]}
 
 
 def test_a_pack_without_a_list_loads_with_a_note(store, monkeypatch):

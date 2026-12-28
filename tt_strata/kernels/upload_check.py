@@ -94,6 +94,8 @@ class UploadCheck:
             return [data.reshape(-1).numpy()] * self.chips
         if data.shape[0] == self.chips and list(tensor.shape) == [1, *data.shape[1:]]:
             return [part.reshape(-1).numpy() for part in data]
+        if data.shape[0] == self.chips * tensor.shape[0] and list(tensor.shape)[1:] == list(data.shape)[1:]:
+            return [part.reshape(-1).numpy() for part in data.chunk(self.chips)]
         return None
 
     def host_sums(self, parts, tensor):
@@ -204,6 +206,8 @@ class UploadCheck:
             start = time.monotonic()
             parts = self.raw_parts(source, tensor)
             wanted = weight_sums.expected(source.numpy()) if parts is not None else None
+            if wanted is not None and len(wanted) == 1 and all(p is parts[0] for p in parts):
+                wanted *= self.chips
             if wanted is not None and len(wanted) != self.chips:
                 wanted = None
             right = self._right(tensor, parts, seen, wanted)
