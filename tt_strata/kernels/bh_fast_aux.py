@@ -1521,6 +1521,13 @@ def gated_add_pack(yr_loc, sh_loc, sg_tile, *, sg_tile_off: int = 0, memory_conf
         raise ValueError("gated_add_pack: inputs must be TILE_LAYOUT")
     if sg_tile.dtype not in (ttnn.float32, ttnn.bfloat16):
         raise ValueError(f"gated_add_pack: sg_tile must be float32 or bfloat16, got {sg_tile.dtype}")
+    sg_tiles = (
+        math.prod(tuple(sg_tile.shape)[:-2])
+        * math.ceil(int(sg_tile.shape[-2]) / TILE)
+        * math.ceil(int(sg_tile.shape[-1]) / TILE)
+    )
+    if not (0 <= int(sg_tile_off) < sg_tiles):
+        raise ValueError(f"gated_add_pack: sg_tile_off={sg_tile_off} out of range [0, {sg_tiles})")
 
     kt = H // TILE
     np_cnt = (kt + TILE - 1) // TILE
@@ -1569,6 +1576,16 @@ def gated_add_pack(yr_loc, sh_loc, sg_tile, *, sg_tile_off: int = 0, memory_conf
         for pt, c in enumerate(coords):
             rd[c.x][c.y] = [ya, sa, ga, pt, int(sg_tile_off)]
             wr[c.x][c.y] = [oa, pt]
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        # The gate stays FP32. Through SrcA it would keep only 10 mantissa bits.
+        utd = [ttnn.UnpackToDestMode.Default] * 64
+        utd[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        ccfg.unpack_to_dest_mode = utd
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 ttnn.KernelDescriptor(
@@ -1585,12 +1602,7 @@ def gated_add_pack(yr_loc, sh_loc, sg_tile, *, sg_tile_off: int = 0, memory_conf
                     core_ranges=cr,
                     compile_time_args=[],
                     runtime_args=ttnn.RuntimeArgs(),
-                    config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=ttnn.MathFidelity.HiFi4,
-                        math_approx_mode=False,
-                        fp32_dest_acc_en=True,
-                        dst_full_sync_en=False,
-                    ),
+                    config=ccfg,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=_src("bh_gated_add_pack_writer.cpp"),

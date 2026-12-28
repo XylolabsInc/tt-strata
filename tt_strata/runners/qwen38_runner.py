@@ -868,6 +868,8 @@ def _decode_mega_l1(hc, hyper, *, branch_out=None, inject_col=None, next_is_mega
     """Wave-4 L1-chained mhc_mega_op (zero DRAM round-trips for mixed/inject/hyper across mega->mega layers)."""
     import ttnn
     if os.environ.get("STRATA_MHC_L1", "1") != "1":
+        if branch_ranks:
+            raise ValueError(f"_decode_mega_l1: branch_ranks={branch_ranks} requires STRATA_MHC_L1=1")
         return hc.decode_mega(hyper, branch_out=branch_out, inject_col=inject_col)
     m = hc.model.cfg.moe
     l1_hyper = bool(next_is_mega)
@@ -899,7 +901,7 @@ def _decode_mega_l1(hc, hyper, *, branch_out=None, inject_col=None, next_is_mega
         live_face=True,
         local_const=True,
         live_out=live_out,
-        branch_ranks=int(branch_ranks),
+        **({"branch_ranks": int(branch_ranks)} if branch_ranks else {}),
     )
 
 
@@ -1291,7 +1293,7 @@ class StrataBFP4MoELayer:
             sg_raw = tp4.local_linear(x1, self.shared_gate, "hifi4", mc=ttnn.L1_MEMORY_CONFIG)
             y_pack = bh_fast_aux.gated_add_pack(yr_loc, sh_loc, sg_raw, sg_tile_off=0)
             ttnn.deallocate(yr_loc); ttnn.deallocate(sg_raw)
-            if sh_loc is not sh_raw:
+            if sh_loc is not sh_raw and sh_loc.buffer_address() != sh_raw.buffer_address():
                 ttnn.deallocate(sh_loc)
             ttnn.deallocate(sh_raw)
             return y_pack
@@ -1616,6 +1618,14 @@ class Qwen38StageHost:
             self.hc_mixer = qwen4_moe.HyperConnection(self, f"{store.prefix}hyper_connection_mixer.", lambda _n: "bf16", use_combine=False)
             self.lm_head = tp4.sharded_col_lm_head(dev, store.get(store.head_name), store.head_format, chips)
             print(f"  [STAGE head loaded] dram={dram_usage_summary(dev)}", flush=True)
+
+        if os.environ.get("STRATA_QWEN38_FUSED_CCL_MHC", "0") == "1":
+            ours = (BlackholeQwen38GDN, BlackholeQwen38GatedAttnTP4)
+            old = [lid for lid, layer in self.layers.items()
+                   if layer.attn_hc.mega_k is None or layer.mlp_hc.mega_k is None
+                   or (chips > 1 and not isinstance(layer.mixer, ours))]
+            if old or not _fused_ccl_mhc_enabled(chips) or (has_head and self.hc_mixer.mega_k is None):
+                raise RuntimeError(f"STRATA_QWEN38_FUSED_CCL_MHC=1 can't take effect here (layers {old})")
 
     def offset_norm(self, w):
         import ttnn
@@ -2258,6 +2268,8 @@ def run_4chip(args):
             bench_res["tg128_d0_tok_s"] = round(128.0 / (t1 - t0), 2)
             bench_res["tg128_d0_ms_tok"] = round((t1 - t0) * 1000.0 / 128.0, 2)
             bench_res["tg128_d0_power"] = pwr_d0
+            if args.trace and direct_stage is not None and direct_stage._trace_failed:
+                raise RuntimeError("the decode trace fell back to eager steps, so this isn't a traced speed")
             print(
                 f"| tg128 | depth=0 | {bench_res['tg128_d0_tok_s']:.2f} tok/s ({bench_res['tg128_d0_ms_tok']:.2f} ms/tok) | "
                 f"{pwr_d0['total_w']:.1f} W | {pwr_d0['energy_j_per_tok']:.2f} J/tok |",

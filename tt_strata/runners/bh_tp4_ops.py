@@ -665,7 +665,7 @@ def local_linear_packed(x, w, fidelity: str = "hifi4"):
     y = local_linear(x, w, fidelity, mc=ttnn.L1_MEMORY_CONFIG)
     y1 = ops.rows(y, 1)
     packed = fa.pack_decode_row(y1)
-    if y1 is not y:
+    if y1 is not y and y1.buffer_address() != y.buffer_address():
         ttnn.deallocate(y1)
     ttnn.deallocate(y)
     return packed
