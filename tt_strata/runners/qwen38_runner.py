@@ -666,7 +666,7 @@ class BlackholeQwen38GDN:
             **extra_kw,
         )
 
-    def decode(self, h, cos, sin, pos, mcs):
+    def decode(self, h, cos, sin, pos, mcs, *, defer_reduce: bool = False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -684,6 +684,10 @@ class BlackholeQwen38GDN:
             gdec, beta = self._gates_local(h1, 1)
         o_3d = self._run_verify_chunk(qkvz, gdec, beta, 1, is_prefill=False)
         ttnn.deallocate(qkvz); ttnn.deallocate(gdec); ttnn.deallocate(beta)
+        if defer_reduce:
+            y_pack = tp4.local_linear_packed(ttnn.reshape(o_3d, (1, 1, 1, self.vd_loc)), self.w_out, ops.fidelity_for(self.out_fmt))
+            ttnn.deallocate(o_3d)
+            return sm.gather_packed_for_mhc(y_pack, self.chips, already_packed=True)
         y_part = tp4.local_linear(ttnn.reshape(o_3d, (1, 1, 1, self.vd_loc)), self.w_out, ops.fidelity_for(self.out_fmt), mc=sm.ccl_mem_cfg())
         ttnn.deallocate(o_3d)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), 1)
@@ -770,7 +774,16 @@ def _maybe_override_mega_cpb():
     _qm._pick_mega_grid = _patched_pick
 
 
-def _decode_mega_l1(hc, hyper, *, branch_out=None, inject_col=None, next_is_mega: bool = False):
+def _fused_ccl_mhc_enabled(chips: int) -> bool:
+    """Off-by-default switch fusing packed all-gather directly into mhc_mega_op(branch_ranks=chips)."""
+    return (
+        chips in (1, 2, 4)
+        and os.environ.get("STRATA_QWEN38_FUSED_CCL_MHC", "0") == "1"
+        and os.environ.get("STRATA_MHC_L1", "1") == "1"
+    )
+
+
+def _decode_mega_l1(hc, hyper, *, branch_out=None, inject_col=None, next_is_mega: bool = False, branch_ranks: int = 0):
     """Wave-4 L1-chained mhc_mega_op (zero DRAM round-trips for mixed/inject/hyper across mega->mega layers)."""
     import ttnn
     if os.environ.get("STRATA_MHC_L1", "1") != "1":
@@ -805,6 +818,7 @@ def _decode_mega_l1(hc, hyper, *, branch_out=None, inject_col=None, next_is_mega
         live_face=True,
         local_const=True,
         live_out=live_out,
+        branch_ranks=int(branch_ranks),
     )
 
 
@@ -935,7 +949,7 @@ class BlackholeQwen38GatedAttnTP4:
         ttnn.deallocate(y)
         return ops.rows(sm.reduce_sum_mesh(out_loc, self.chips), t)
 
-    def decode(self, h, cos, sin, pos, mcs):
+    def decode(self, h, cos, sin, pos, mcs, *, defer_reduce: bool = False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -966,6 +980,10 @@ class BlackholeQwen38GatedAttnTP4:
             gate = ttnn.to_memory_config(gate_l1, ttnn.DRAM_MEMORY_CONFIG); ttnn.deallocate(gate_l1)
             y = ttnn.multiply(gate, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
             ttnn.deallocate(gate); ttnn.deallocate(o)
+        if defer_reduce:
+            y_pack = tp4.local_linear_packed(y, self.wo, ops.fidelity_for(self.o_fmt))
+            ttnn.deallocate(y)
+            return sm.gather_packed_for_mhc(y_pack, self.chips, already_packed=True)
         out_loc = tp4.local_linear(y, self.wo, ops.fidelity_for(self.o_fmt), mc=sm.ccl_mem_cfg())
         ttnn.deallocate(y)
         return ops.rows(sm.reduce_sum_mesh(out_loc, self.chips), 1)
@@ -1123,7 +1141,7 @@ class StrataBFP4MoELayer:
         ttnn.deallocate(ids_l1); ttnn.deallocate(w_l1)
         return y
 
-    def decode(self, x_row):
+    def decode(self, x_row, *, defer_reduce: bool = False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -1138,6 +1156,12 @@ class StrataBFP4MoELayer:
                 logits_sg, E=E_base, top_k=self.k, sg_slot_id=E_base, real_n=1
             )
             ttnn.deallocate(logits_sg)
+            if defer_reduce:
+                y_loc = self._run_routed_row(
+                    x1, reduce=False, out_mc=ttnn.L1_MEMORY_CONFIG,
+                    ids_w=(ids_l1, w_l1), k_override=self.k + 1,
+                )
+                return sm.gather_packed_for_mhc(y_loc, self.chips, already_packed=False)
             y_loc = self._run_routed_row(
                 x1, reduce=(self.chips <= 1), out_mc=sm.ccl_mem_cfg(),
                 ids_w=(ids_l1, w_l1), k_override=self.k + 1,
@@ -1154,16 +1178,37 @@ class StrataBFP4MoELayer:
                 ids_l1, w_l1 = bh_fast_aux.softmax_topk_router(logits_sg, E=self.model.cfg.moe.experts, top_k=self.k, real_n=1)
                 yr_loc = self._run_routed_row(x1, reduce=False, out_mc=l1, ids_w=(ids_l1, w_l1))
                 sh_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=l1)
+                if defer_reduce:
+                    y_pack = bh_fast_aux.gated_add_pack(yr_loc, sh_loc, logits_sg, sg_tile_off=self.sg_tile_off)
+                    ttnn.deallocate(logits_sg); ttnn.deallocate(yr_loc); ttnn.deallocate(sh_loc)
+                    return sm.gather_packed_for_mhc(y_pack, self.chips, already_packed=True)
                 y_loc = bh_fast_aux.gated_add(yr_loc, sh_loc, logits_sg, sg_tile_off=self.sg_tile_off, memory_config=sm.ccl_mem_cfg())
                 ttnn.deallocate(logits_sg); ttnn.deallocate(yr_loc); ttnn.deallocate(sh_loc)
                 return sm.reduce_sum_mesh(y_loc, self.chips)
             yr_loc = self._run_routed_row(x1, reduce=False, out_mc=l1)
             sh_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=l1)
             sg_raw = tp4.local_linear(x1, self.shared_gate, "hifi4", mc=l1)
+            if defer_reduce:
+                from tt_strata.kernels import bh_fast_aux
+                y_pack = bh_fast_aux.gated_add_pack(yr_loc, sh_loc, sg_raw, sg_tile_off=0)
+                ttnn.deallocate(sg_raw); ttnn.deallocate(yr_loc); ttnn.deallocate(sh_loc)
+                return sm.gather_packed_for_mhc(y_pack, self.chips, already_packed=True)
             sg = ttnn.sigmoid(ops.rows(sg_raw, 1), memory_config=l1); ttnn.deallocate(sg_raw)
             ys_loc = ttnn.multiply(sh_loc, sg, memory_config=l1); ttnn.deallocate(sh_loc); ttnn.deallocate(sg)
             y_loc = ttnn.add(yr_loc, ys_loc, memory_config=sm.ccl_mem_cfg()); ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
             return sm.reduce_sum_mesh(y_loc, self.chips)
+        if defer_reduce and self.chips == 1:
+            from tt_strata.kernels import bh_fast_aux
+            yr_loc = self._run_routed_row(x1, reduce=False, out_mc=ttnn.L1_MEMORY_CONFIG)
+            sh_raw = self.shared_mlp(x1)
+            sh_loc = ops.rows(sh_raw, 1)
+            sg_raw = tp4.local_linear(x1, self.shared_gate, "hifi4", mc=ttnn.L1_MEMORY_CONFIG)
+            y_pack = bh_fast_aux.gated_add_pack(yr_loc, sh_loc, sg_raw, sg_tile_off=0)
+            ttnn.deallocate(yr_loc); ttnn.deallocate(sg_raw)
+            if sh_loc is not sh_raw:
+                ttnn.deallocate(sh_loc)
+            ttnn.deallocate(sh_raw)
+            return y_pack
         y_routed = self._run_routed_row(x1, reduce=True)
         sh = self.shared_mlp(x1)
         sg_raw = tp4.local_linear(x1, self.shared_gate, "hifi4")
@@ -1333,32 +1378,52 @@ class Qwen38DecoderLayer:
 
         if self.ple is not None:
             if pending_inject is not None:
-                prev_hc, prev_y, prev_inj = pending_inject
+                prev_hc, prev_y, prev_inj = pending_inject[:3]
                 hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
                 pending_inject = None
             hyper = self.ple.decode(hyper, tok_u32_dev)
 
+        fuse_ccl = _fused_ccl_mhc_enabled(self.attn_hc.model.chips)
         if self.attn_hc.mega_k is not None:
             _next_a = (self.mlp_hc.mega_k is not None)
             if pending_inject is not None:
-                _prev_hc, prev_y, prev_inj = pending_inject
-                mixed_a, inj_a, h_new = _decode_mega_l1(self.attn_hc, hyper, branch_out=ops.rows(prev_y, 1), inject_col=prev_inj, next_is_mega=_next_a)
+                _prev_hc, prev_y, prev_inj = pending_inject[:3]
+                prev_ranks = pending_inject[3] if len(pending_inject) > 3 else 0
+                prev_b = prev_y if prev_ranks else ops.rows(prev_y, 1)
+                mixed_a, inj_a, h_new = _decode_mega_l1(
+                    self.attn_hc, hyper, branch_out=prev_b, inject_col=prev_inj,
+                    next_is_mega=_next_a, branch_ranks=prev_ranks,
+                )
                 ttnn.deallocate(hyper); ttnn.deallocate(prev_y); ttnn.deallocate(prev_inj)
                 hyper = h_new
             else:
                 mixed_a, inj_a, _ = _decode_mega_l1(self.attn_hc, hyper, next_is_mega=_next_a)
         else:
             if pending_inject is not None:
-                prev_hc, prev_y, prev_inj = pending_inject
+                prev_hc, prev_y, prev_inj = pending_inject[:3]
                 hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
             na = self.attn_hc.decode_pre(hyper)
             mixed_a, inj_a = self.attn_hc.decode_mix(na)
             ttnn.deallocate(na)
-        y_a = self.mixer.decode(mixed_a, cos, sin, cur, mcs)
+
+        mixer_defer = (
+            fuse_ccl
+            and self.mlp_hc.mega_k is not None
+            and isinstance(self.mixer, (BlackholeQwen38GDN, BlackholeQwen38GatedAttnTP4))
+        )
+        if mixer_defer:
+            y_a = self.mixer.decode(mixed_a, cos, sin, cur, mcs, defer_reduce=True)
+        else:
+            y_a = self.mixer.decode(mixed_a, cos, sin, cur, mcs)
         ttnn.deallocate(mixed_a)
 
         if self.mlp_hc.mega_k is not None:
-            mixed_m, inj_m, h_new = _decode_mega_l1(self.mlp_hc, hyper, branch_out=ops.rows(y_a, 1), inject_col=inj_a, next_is_mega=bool(defer_inject))
+            a_ranks = self.mixer.chips if mixer_defer else 0
+            a_b = y_a if a_ranks else ops.rows(y_a, 1)
+            mixed_m, inj_m, h_new = _decode_mega_l1(
+                self.mlp_hc, hyper, branch_out=a_b, inject_col=inj_a,
+                next_is_mega=bool(defer_inject), branch_ranks=a_ranks,
+            )
             ttnn.deallocate(hyper); ttnn.deallocate(y_a); ttnn.deallocate(inj_a)
             hyper = h_new
         else:
@@ -1366,10 +1431,15 @@ class Qwen38DecoderLayer:
             nm = self.mlp_hc.decode_pre(hyper)
             mixed_m, inj_m = self.mlp_hc.decode_mix(nm)
             ttnn.deallocate(nm)
-        y_m = self.mlp.decode(mixed_m)
+
+        mlp_defer = bool(defer_inject) and fuse_ccl and (self.mlp.chips == 1 or self.mlp.megatron_shared or self.mlp.fuse_shared)
+        if mlp_defer:
+            y_m = self.mlp.decode(mixed_m, defer_reduce=True)
+        else:
+            y_m = self.mlp.decode(mixed_m)
         ttnn.deallocate(mixed_m)
         if defer_inject:
-            return hyper, (self.mlp_hc, y_m, inj_m)
+            return hyper, (self.mlp_hc, y_m, inj_m, self.mlp.chips if mlp_defer else 0)
         hyper = self.mlp_hc.inject_decode(hyper, y_m, inj_m)
         return hyper
 
@@ -1677,15 +1747,20 @@ class Qwen38StageHost:
         if self.has_head:
             if self.hc_mixer.mega_k is not None:
                 if pending is not None:
-                    _prev_hc, prev_y, prev_inj = pending
-                    mixed, _, h_new = _decode_mega_l1(self.hc_mixer, hyper, branch_out=ops.rows(prev_y, 1), inject_col=prev_inj, next_is_mega=False)
+                    _prev_hc, prev_y, prev_inj = pending[:3]
+                    prev_ranks = pending[3] if len(pending) > 3 else 0
+                    prev_b = prev_y if prev_ranks else ops.rows(prev_y, 1)
+                    mixed, _, h_new = _decode_mega_l1(
+                        self.hc_mixer, hyper, branch_out=prev_b, inject_col=prev_inj,
+                        next_is_mega=False, branch_ranks=prev_ranks,
+                    )
                     ttnn.deallocate(hyper); ttnn.deallocate(prev_y); ttnn.deallocate(prev_inj); ttnn.deallocate(h_new)
                 else:
                     mixed, _, _ = _decode_mega_l1(self.hc_mixer, hyper, next_is_mega=False)
                     ttnn.deallocate(hyper)
             else:
                 if pending is not None:
-                    prev_hc, prev_y, prev_inj = pending
+                    prev_hc, prev_y, prev_inj = pending[:3]
                     hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
                 normed = self.hc_mixer.decode_pre(hyper); ttnn.deallocate(hyper)
                 mixed = self.hc_mixer.decode_mix(normed); ttnn.deallocate(normed)

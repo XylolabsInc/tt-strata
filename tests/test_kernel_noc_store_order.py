@@ -127,6 +127,11 @@ SEND_PRODUCERS = {
 NOC_READ = "A completed NoC read supplies the payload."
 PACKER = "The packer supplies the payload before cb_wait_front returns."
 EXCEPTIONS = {
+    "bh_gated_add_pack_writer.cpp": (
+        (PACKER, (
+            "noc_async_write_page(pt,out_acc,get_read_ptr(cb_out))",
+        )),
+    ),
     "bh_clamped_swiglu_writer.cpp": (
         (PACKER, (
             "noc_async_write_page(t,out_acc,get_read_ptr(cb_out))",

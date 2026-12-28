@@ -630,6 +630,45 @@ def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32
     return y
 
 
+def local_linear_packed(x, w, fidelity: str = "hifi4"):
+    """Single-row local matmul returning packed [1,1,32,ceil(nt_out/32)*32] BF16 TILE in L1.
+
+    Uses fast_linear.matmul(..., dense_out=True) when w is _FLWeight (0 extra launches);
+    otherwise computes in L1 and packs via bh_fast_aux.pack_decode_row.
+    """
+    import ttnn
+    from tensix_runner import ops
+    from tt_strata.kernels import bh_fast_aux as fa
+
+    if isinstance(w, _FLWeight) and math.prod(tuple(x.shape)[:-1]) == 1:
+        fl = _get_fl()
+        use_fid = fidelity
+        if w.fmt == "bfp4" and use_fid == "lofi":
+            use_fid = "hifi3"
+        elif w.fmt == "bfp8" and os.environ.get("STRATA_BFP8_LOFI", "0") == "1":
+            use_fid = "lofi"
+        extra_kw = {}
+        if os.environ.get("STRATA_FL_CPB2", "0") == "1" and w.packed["bank_nsb"] >= 2:
+            extra_kw["cpb"] = 2
+        elif w.fmt == "bfp4" and w.k >= 4096 and w.n >= 8192:
+            extra_kw["cpb"] = 6
+        return fl.matmul(
+            x,
+            w.packed,
+            fidelity=use_fid,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            dense_out=True,
+            **extra_kw,
+        )
+    y = local_linear(x, w, fidelity, mc=ttnn.L1_MEMORY_CONFIG)
+    y1 = ops.rows(y, 1)
+    packed = fa.pack_decode_row(y1)
+    if y1 is not y:
+        ttnn.deallocate(y1)
+    ttnn.deallocate(y)
+    return packed
+
+
 def fast_rms_norm(x, weight, eps: float, *, residual=None, memory_config=None):
     """Single-row decode Wave-4 0-semaphore multicore RMSNorm (falls back cleanly to ops.rms_norm on prefill)."""
     import ttnn

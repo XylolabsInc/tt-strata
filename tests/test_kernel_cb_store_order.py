@@ -13,6 +13,7 @@ from unittest.mock import patch
 from test_kernel_noc_store_order import COMMENTS, CPP, compact, kernel_paths
 
 PACKER_FILES = {
+    "bh_gated_add_pack_compute.cpp",
     "bh_clamped_swiglu_compute.cpp",
     "bh_gdn_gates_sfpu_compute.cpp",
     "bh_glm53_stream_prepare_compute.cpp",
@@ -315,9 +316,10 @@ GUARDED_FRAGMENTS = {
 
 NOC = "A completed NoC read supplied the payload."
 EXCEPTIONS = {
-    "bh_sinkhorn_fpu_reader_n32.cpp": (
+    "bh_gated_add_pack_reader.cpp": (
         ("The writing branch ends with its own read-back.", (
-            "cb_push_back(cb_one,1)",
+            "cb_push_back(cb_yr,1)",
+            "cb_push_back(cb_sh,1)",
         )),
     ),
     "bh_kda_1pass_reader.cpp": (

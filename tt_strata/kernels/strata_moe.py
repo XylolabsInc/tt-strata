@@ -2068,6 +2068,21 @@ def all_gather_mesh(y_part, chips: int, *, memory_config=None):
     return y_all
 
 
+def gather_packed_for_mhc(y_part, chips: int, *, already_packed: bool = False):
+    """Gather packed decode partials [1,1,32,chips*np*32] in L1 for mhc_mega_op(branch_ranks=chips)."""
+    if not already_packed:
+        from tt_strata.kernels import bh_fast_aux as fa
+
+        packed = fa.pack_decode_row(y_part)
+        ttnn.deallocate(y_part)
+        y_part = packed
+    if chips <= 1:
+        return y_part
+    y_all = ttnn.all_gather(y_part, dim=3, **_ccl_kw(ttnn.L1_MEMORY_CONFIG))
+    ttnn.deallocate(y_part)
+    return y_all
+
+
 def reduce_add_rmsnorm_mesh(y_part, x_res, w_norm, eps: float, chips: int, *, cores: int | None = None, memory_config=None):
     """Fused all-gather + reduce4 + residual add + RMSNorm -> (x_new, h_norm) in L1/DRAM (deallocates y_part)."""
     import os

@@ -1495,6 +1495,114 @@ def gated_add(yr_loc, sh_loc, sg_tile, *, sg_tile_off: int = 0, cores: int = 40,
     return out
 
 
+def gated_add_pack(yr_loc, sh_loc, sg_tile, *, sg_tile_off: int = 0, memory_config=None):
+    """0-sem fused y = yr + sigmoid(sg[sg_tile_off, 0]) * sh packed directly to [1,1,32,ceil(kt/32)*32] L1."""
+    import ttnn
+    dev = yr_loc.device()
+    mc = memory_config or ttnn.L1_MEMORY_CONFIG
+    H = int(yr_loc.shape[-1])
+    if H <= 0 or H % TILE != 0 or int(sh_loc.shape[-1]) != H:
+        raise ValueError(f"gated_add_pack: invalid widths yr={tuple(yr_loc.shape)} sh={tuple(sh_loc.shape)}")
+    if math.prod(tuple(yr_loc.shape)[:-1]) != 1 or math.prod(tuple(sh_loc.shape)[:-1]) != 1:
+        raise ValueError("gated_add_pack: requires single-row inputs")
+    if yr_loc.dtype != ttnn.bfloat16 or sh_loc.dtype != ttnn.bfloat16:
+        raise ValueError("gated_add_pack: yr_loc and sh_loc must be bfloat16")
+    if yr_loc.layout != ttnn.TILE_LAYOUT or sh_loc.layout != ttnn.TILE_LAYOUT or sg_tile.layout != ttnn.TILE_LAYOUT:
+        raise ValueError("gated_add_pack: inputs must be TILE_LAYOUT")
+    if sg_tile.dtype not in (ttnn.float32, ttnn.bfloat16):
+        raise ValueError(f"gated_add_pack: sg_tile must be float32 or bfloat16, got {sg_tile.dtype}")
+
+    kt = H // TILE
+    np_cnt = (kt + TILE - 1) // TILE
+    sg_fp32 = 1 if sg_tile.dtype == ttnn.float32 else 0
+    yr_dram = 1 if yr_loc.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
+    sh_dram = 1 if sh_loc.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, TILE, np_cnt * TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc
+    )
+
+    key = (
+        "bh_gadd_pack",
+        _dev_key(dev),
+        kt,
+        sg_fp32,
+        yr_dram,
+        sh_dram,
+        str(yr_loc.memory_config()),
+        str(sh_loc.memory_config()),
+        str(sg_tile.memory_config()),
+        str(mc),
+    )
+    prog = _PROGRAMS.get(key)
+    coords = _grid_coords(dev, np_cnt)
+    ya, sa, ga, oa = (
+        yr_loc.buffer_address(),
+        sh_loc.buffer_address(),
+        sg_tile.buffer_address(),
+        out.buffer_address(),
+    )
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        # Total L1 CBs per core: 2048 + 2048 + 4096 + 4160 + 2048 = 14,400 B (14.06 KiB).
+        cbs = [
+            _cb(cr, 0, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr, 1, ttnn.bfloat16, BF_TILE, 1),
+            _cb(cr, 2, ttnn.float32, FP32_TILE, 1),
+            _cb(cr, 3, ttnn.uint8, 4160, 1),
+            _cb(cr, 16, ttnn.bfloat16, BF_TILE, 1),
+        ]
+        ct_r = [kt, sg_fp32, yr_dram, sh_dram]
+        for t in (yr_loc, sh_loc, sg_tile):
+            ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_w = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+        rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for pt, c in enumerate(coords):
+            rd[c.x][c.y] = [ya, sa, ga, pt, int(sg_tile_off)]
+            wr[c.x][c.y] = [oa, pt]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_gated_add_pack_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr,
+                    compile_time_args=ct_r,
+                    runtime_args=rd,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src_dense("bh_gated_add_pack_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr,
+                    compile_time_args=[],
+                    runtime_args=ttnn.RuntimeArgs(),
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=False,
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_src("bh_gated_add_pack_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cr,
+                    compile_time_args=ct_w,
+                    runtime_args=wr,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        _PROGRAMS[key] = prog
+    else:
+        for pt, c in enumerate(coords):
+            prog.kernels[0].runtime_args[c.x][c.y] = [ya, sa, ga, pt, int(sg_tile_off)]
+            prog.kernels[2].runtime_args[c.x][c.y] = [oa, pt]
+    ttnn.generic_op([yr_loc, sh_loc, sg_tile, out], prog)
+    return out
+
+
 def local_max16(y_loc, v_loc: int, *, cores: int = 32):
     """16-core 0-sem exact TP4 local argmax over [1, 1, 1, >=v_loc] BF16 TILE -> [1, 1, 16, 16] uint32 RM."""
     import ttnn
