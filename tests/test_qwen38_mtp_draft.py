@@ -688,6 +688,51 @@ def test_mtp_dense_names_with_fake_stores(tmp_path, monkeypatch):
         mtp.MtpStoreView(store)
 
 
+def test_mtp_prompt_pairs_each_row_with_the_next_token(monkeypatch):
+    """Host check of the piece bookkeeping: pairs, positions, the row kept for the first draft, and no expert layer."""
+    from tt_strata.runners import qwen38_mtp as mtp
+
+    monkeypatch.setenv("STRATA_Q38_MTP_DRAFT", "1")
+    ttnn = sys.modules["ttnn"] if "ttnn" in sys.modules else pytest.importorskip("ttnn")
+    for name, value in {
+        "deallocate": lambda *_: None, "clone": lambda x: x, "ROW_MAJOR_LAYOUT": "rm", "TILE_LAYOUT": "tile",
+        "concat": lambda xs, dim: ("hyper", tuple(xs)), "to_layout": lambda x, _layout: x,
+    }.items():
+        monkeypatch.setattr(ttnn, name, value, raising=False)
+    monkeypatch.setattr(mtp, "prefill_rope", lambda _rope, start, rows: (("cos", start, rows), "sin"))
+    monkeypatch.setattr(mtp, "one_row", lambda x, row, layout: (x.name, row))
+    calls = []
+    drafter = object.__new__(mtp.Qwen38MTPDrafter)
+    drafter._pending_scrub, drafter._written_end, drafter._committed_pos = (3, 9), 700, 650  # an earlier request
+    drafter.last_hidden, drafter._own_last_hidden = None, False
+    drafter.stage = SimpleNamespace(
+        rope=None, _make_ids_tensor=lambda ids, device: list(ids), _embed_from_ids=lambda ids, rows: (ids, rows),
+    )
+    drafter._join_prompt = lambda streams, emb: calls.append(("join", emb)) or streams
+    drafter.layer = SimpleNamespace(attn_hc=SimpleNamespace(prefill=lambda x: ("mixed", ("i0",))))  # .mlp would raise
+    drafter.attn = SimpleNamespace(
+        prefill=lambda h, cos, sin, n, pos_start=0: calls.append(("attn", cos, n, pos_start)) or "out")
+
+    prompt = list(range(100, 100 + 70))
+    streams = [SimpleNamespace(name=f"s{i}", shape=(1, 1, 64, 8)) for i in range(4)]
+    drafter.prefill(streams, prompt[1:65], 0, last=False)
+    drafter.prefill(streams, prompt[65:], 64, last=True)
+    assert calls[0] == ("join", (prompt[1:65], 64))
+    assert calls[1] == ("attn", ("cos", 0, 64), 64, 0)
+    assert calls[2] == ("join", (prompt[65:] + [0] * 59, 64))
+    assert calls[3] == ("attn", ("cos", 64, 64), 5, 64)
+    assert drafter.last_hidden == ("hyper", tuple((f"s{i}", 5) for i in range(4)))  # row 69, the prompt's last
+    assert drafter._written_end == 69 and drafter._pending_scrub == (0, 0)
+    with pytest.raises(ValueError, match="rows are written"):
+        drafter.prefill(streams, prompt[1:9], 128, last=False)
+    with pytest.raises(ValueError, match="65 rows"):
+        drafter.prefill(streams, prompt[:64], 0, last=True)
+
+    calls.clear()  # a prompt of one token has nothing to write yet
+    drafter.prefill(streams, [], 0, last=True)
+    assert not calls and drafter._written_end == 0 and drafter.last_hidden[1][0] == ("s0", 0)
+
+
 @pytest.fixture(scope="module")
 def bh_device():
     ttnn = pytest.importorskip("ttnn")
@@ -738,6 +783,17 @@ def test_mtp_join_global_rms(bh_device, large_stream):
         hn = h * torch.rsqrt(h.square().mean(dim=(-2, -1), keepdim=True) + 1e-6) * hg64
         expected = en @ ew.double().T + hn @ hw.double().T
         assert torch.linalg.vector_norm(got - expected) / torch.linalg.vector_norm(expected) < 0.01
+        rows = 40  # the same row between different ones, in the second tile
+        other = torch.randn(4, rows, dim, generator=rng).to(torch.bfloat16)
+        other[:, 35] = hidden[0, 0]
+        emb_rows = torch.randn(1, 1, rows, dim, generator=rng).to(torch.bfloat16)
+        emb_rows[0, 0, 35] = emb[0, 0, 0]
+        streams = [_to_tile(ttnn, x.reshape(1, 1, rows, dim), ttnn.bfloat16, bh_device) for x in other]
+        joined = drafter._join_prompt(streams, _to_tile(ttnn, emb_rows, ttnn.bfloat16, bh_device))
+        prompt_row = torch.stack([ttnn.to_torch(x)[0, 0, 35].double() for x in joined]).reshape(1, 1, 4, dim)
+        for x in (*streams, *joined):
+            ttnn.deallocate(x)
+        assert torch.linalg.vector_norm(prompt_row - expected) / torch.linalg.vector_norm(expected) < 0.01
         if large_stream:
             per_stream = h * torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + 1e-6) * hg64
             wrong = en @ ew.double().T + per_stream @ hw.double().T

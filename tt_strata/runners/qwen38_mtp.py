@@ -25,6 +25,7 @@ from ..kernels.kv_rollback import (
     make_kv_ctrl,
     write_kv_ctrl,
 )
+from .prompt_pieces import one_row, prefill_rope
 
 MTP_LAYER = 48  # pack_qwen38_full.MTP_LAYER
 TILE = 32
@@ -268,6 +269,31 @@ class Qwen38MTPDrafter:
         ttnn.deallocate(e4)
         return out
 
+    def _join_prompt(self, streams, emb):
+        """The join of _join for all rows of a prompt piece. Frees emb, keeps the four streams."""
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        t, dim = int(emb.shape[-2]), self.cfg.dim
+        en = ops.rms_norm(emb, self.enorm, self.cfg.eps)
+        ttnn.deallocate(emb)
+        e = ops.rows(tp4.local_linear(en, self.fc_embedding, "hifi4"), t)
+        ttnn.deallocate(en)
+        flat = ttnn.concat(list(streams), dim=3)
+        hn = ops.rms_norm(flat, self.hnorm, self.cfg.eps)  # one RMS over all four streams of a row
+        ttnn.deallocate(flat)
+        out = []
+        for s in range(self.cfg.hc_count):
+            part = ttnn.slice(hn, [0, 0, 0, s * dim], [1, 1, t, (s + 1) * dim])
+            h = ops.rows(tp4.local_linear(part, self.fc_hidden, "hifi4"), t)
+            ttnn.deallocate(part)
+            out.append(ttnn.add(h, e))
+            ttnn.deallocate(h)
+        ttnn.deallocate(hn)
+        ttnn.deallocate(e)
+        return tuple(out)
+
     def _pick_token_device(self, mixed):
         import ttnn
         from tensix_runner import ops
@@ -338,8 +364,47 @@ class Qwen38MTPDrafter:
         self._pending_scrub = (0, 0)
         return start, end
 
-    def prefill(self, hidden_rows, token_ids, start):
-        raise NotImplementedError("The prompt has to run through this layer as well.")
+    def prefill(self, streams, next_tokens: list[int], start: int, *, last: bool) -> None:
+        """Take over one prompt piece: `streams` are the backbone's four streams before its mixer, `next_tokens` the
+        token after each row. The last piece has one token less than rows, because its last row waits for the first
+        generated token: that row goes to `last_hidden`, for draft(last_hidden, token, position of the row).
+
+        Only the keys and values of the prompt matter here. Nobody reads the layer's output for these rows, so its
+        experts don't run."""
+        require_mtp_draft_enabled("Qwen38MTPDrafter.prefill")
+        import ttnn
+
+        if start == 0:
+            self._committed_pos = self._written_end = 0
+            self._pending_scrub = (0, 0)
+        n, t = len(next_tokens), int(streams[0].shape[-2])
+        if n + int(last) > t:
+            raise ValueError(f"Qwen38MTPDrafter.prefill: {n + int(last)} rows in a piece of {t}")
+        if start != self._written_end:
+            raise ValueError(f"Qwen38MTPDrafter.prefill: piece at {start}, but {self._written_end} rows are written")
+        if n:
+            tok = self.stage._make_ids_tensor(list(next_tokens) + [0] * (t - n), device=True)
+            emb = self.stage._embed_from_ids(tok, t)
+            ttnn.deallocate(tok)
+            joined = self._join_prompt(streams, emb)
+            mixed, inject = self.layer.attn_hc.prefill(joined)
+            for x in (*joined, *inject):
+                ttnn.deallocate(x)
+            cos, sin = prefill_rope(self.stage.rope, start, t)
+            out = self.attn.prefill(mixed, cos, sin, n, **({"pos_start": start} if start else {}))
+            for x in (mixed, cos, sin, out):
+                ttnn.deallocate(x)
+        self._written_end = self._committed_pos = start + n
+        if last:
+            rows = [one_row(ttnn.clone(s), n, layout=ttnn.ROW_MAJOR_LAYOUT) for s in streams]
+            hyper = ttnn.concat(rows, dim=2)
+            for x in rows:
+                ttnn.deallocate(x)
+            if self._own_last_hidden and self.last_hidden is not None:
+                ttnn.deallocate(self.last_hidden)
+            self.last_hidden = ttnn.to_layout(hyper, ttnn.TILE_LAYOUT)
+            self._own_last_hidden = True
+            ttnn.deallocate(hyper)
 
     def draft(self, hidden, token, position: int):
         """Draft one token on device at `position` given `hidden` and accepted/prior `token`.

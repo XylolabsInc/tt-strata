@@ -1767,9 +1767,13 @@ class Qwen38StageHost:
             start, n = 0, len(tokens)
             t_pad = (n + TILE - 1) // TILE * TILE
             earlier = []
+        drafter = getattr(self, "_mtp_drafter", None)
         for first, count, rows in earlier:
             piece = tokens[first:first + count]
-            for s in self._prefill_layers(self._embed_piece(piece, rows), piece, first, rows):
+            done = self._prefill_layers(self._embed_piece(piece, rows), piece, first, rows)
+            if drafter is not None:
+                drafter.prefill(done, tokens[first + 1:first + count + 1], first, last=False)
+            for s in done:
                 ttnn.deallocate(s)
         kw = self._mesh_kw(True)
         dumps: dict[str, torch.Tensor] = {}
@@ -1790,6 +1794,8 @@ class Qwen38StageHost:
         streams = self._prefill_layers(streams, tokens[start:], start, t_pad, dump_layers, dumps)
 
         if self.has_head:
+            if drafter is not None:
+                drafter.prefill(streams, tokens[start + 1:], start, last=True)
             mixed = self.hc_mixer.prefill(streams)
             for s in streams:
                 ttnn.deallocate(s)
