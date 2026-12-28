@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from functools import wraps
 import hashlib
 import os
+from pathlib import Path
 import time
 
 import numpy as np
@@ -212,6 +213,31 @@ class UploadCheck:
         raise RuntimeError(f"no right upload in {ATTEMPTS} attempts: {what}")
 
 
+def check_files(root: Path, sums: Path, threads: int = 8) -> int:
+    """Compare the weights files under `root` with a list from sha256sum. Returns the number of bytes read."""
+    rows = [line.split(maxsplit=1) for line in sums.read_text().splitlines() if line.strip()]
+    wanted = {name.strip().lstrip("*").removeprefix("./"): digest for digest, name in rows}
+    wanted = {name: digest for name, digest in wanted.items() if name.endswith((".bin", ".safetensors"))}
+    if not wanted:
+        raise ValueError(f"{sums} names no weights file")
+
+    def right(name):
+        for _ in range(2):  # a wrong reading of right data is possible, too
+            with open(root / name, "rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() == wanted[name]:
+                    return True
+        return False
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(threads) as pool:
+        bad = [name for name, ok in zip(wanted, pool.map(right, wanted), strict=True) if not ok]
+    if bad:
+        raise RuntimeError(f"weights files differ from {sums}: {', '.join(bad)}")
+    size = sum((root / name).stat().st_size for name in wanted)
+    print(f"[file check] {len(wanted)} files, {size / 2**30:.1f} GiB equal {sums.name}, {time.monotonic() - start:.0f} s", flush=True)
+    return size
+
+
 @contextmanager
 def checked_uploads(device):
     """Check every torch tensor that goes to a device through ttnn.from_torch or ttnn.as_tensor inside this block."""
@@ -248,9 +274,13 @@ def checked_uploads(device):
 
 
 def checks_uploads(init):
-    """For a model's `__init__(self, store, device, ...)`: check what it uploads."""
+    """For a model's `__init__(self, store, device, ...)`: check what it uploads. STRATA_CHECK_FILES=1 first compares the
+    store with its own SHA256SUMS, any other value names the list to use."""
     @wraps(init)
     def run(self, store, device, *args, **kwargs):
+        files = os.environ.get("STRATA_CHECK_FILES", "0")
+        if files not in ("", "0"):
+            check_files(Path(store.root), Path(store.root, "SHA256SUMS") if files == "1" else Path(files))
         with checked_uploads(device):
             return init(self, store, device, *args, **kwargs)
     return run

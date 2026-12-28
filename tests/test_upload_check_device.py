@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Uploads are compared with the host's copy on the chip, and a wrong one is loaded again."""
 
+import hashlib
 import os
 
 import numpy as np
@@ -38,6 +39,24 @@ def test_split_covers_every_page_once():
     for pages in (1, 219, 220, 221, 66048):
         parts = uc.split(pages, 220)
         assert [p for f, n in parts for p in range(f, f + n)] == list(range(pages))
+
+
+def test_files_are_compared_with_their_list(tmp_path):
+    (tmp_path / "experts").mkdir()
+    for name in ("experts/a.bin", "b.safetensors", "README.md"):
+        (tmp_path / name).write_bytes(name.encode() * 1000)
+    sums = tmp_path / "SHA256SUMS"
+    sums.write_text("".join(f"{hashlib.sha256(name.encode() * 1000).hexdigest()}  ./{name}\n"
+                            for name in ("experts/a.bin", "b.safetensors")))
+    assert uc.check_files(tmp_path, sums) == 26000
+    data = bytearray((tmp_path / "experts/a.bin").read_bytes())
+    data[77] ^= 32
+    (tmp_path / "experts/a.bin").write_bytes(data)
+    with pytest.raises(RuntimeError, match="experts/a.bin"):
+        uc.check_files(tmp_path, sums)
+    (tmp_path / "experts/a.bin").unlink()
+    with pytest.raises(FileNotFoundError):
+        uc.check_files(tmp_path, sums)
 
 
 silicon = pytest.mark.skipif(os.getenv("TENSIX_RUN_SILICON") != "1", reason="requires a chip or the simulator")

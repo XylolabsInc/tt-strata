@@ -7,7 +7,8 @@
 
 - Check every weight in device memory while a model loads. The chips sum their own
   memory; a tensor that arrived wrong is sent again, and loading stops if it never
-  arrives right. `STRATA_CHECK_UPLOADS=0` turns it off.
+  arrives right. `STRATA_CHECK_UPLOADS=0` turns it off. `STRATA_CHECK_FILES=1` also
+  compares the weights files with the store's `SHA256SUMS` before loading.
 - Wait for both routes of a four-chip gather. On a ring, `ttnn.all_gather` (TT-NN
   0.83) signals completion on one of its two routes, so the next op could read a
   row before all of it had arrived. Gathers now use `all_gather_async` there.
