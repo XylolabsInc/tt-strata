@@ -15,6 +15,17 @@ _CB_LOCK = Lock()
 _CB_OVERRIDES: dict[str, str] | None = None
 
 
+_PATHS_IN_USE: set[str] = set()
+
+
+def path_in_use(switch: str) -> None:
+    """Say once that the code behind an optional switch really runs. A speed run looks for this line, so a switch that a
+    runner ignores or a kernel declines can't pass for a measurement."""
+    if switch not in _PATHS_IN_USE:
+        _PATHS_IN_USE.add(switch)
+        print(f"[strata path] {switch} in use", flush=True)
+
+
 def _cb_config() -> dict[str, str]:
     global _CB_OVERRIDES
     with _CB_LOCK:

@@ -30,6 +30,7 @@ import time
 import numpy as np
 import torch
 
+from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .decode_options import enable_measured
@@ -1469,6 +1470,8 @@ class Qwen38DecoderLayer:
             hyper = self.ple.decode(hyper, tok_u32_dev)
 
         fuse_ccl = _fused_ccl_mhc_enabled(self.attn_hc.model.chips)
+        if fuse_ccl:
+            path_in_use("STRATA_QWEN38_FUSED_CCL_MHC")
         if self.attn_hc.mega_k is not None:
             _next_a = (self.mlp_hc.mega_k is not None)
             if pending_inject is not None:

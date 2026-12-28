@@ -21,6 +21,7 @@ import sys
 import torch
 
 TILE = 32
+from ..kernels._source import path_in_use
 from . import paths as _paths
 
 DEFAULT_1X4_MGD = _paths.default_1x4_mgd()
@@ -117,6 +118,7 @@ def _fl_layout(dev, n_loc: int, k_loc: int, fmt: str, *, glu: bool = False, forc
 
     if sbw == 4 and nt_per_bank % 4 == 2 and os.environ.get("STRATA_FL_TIGHT", "0") == "1":
         # Blocks of two tiles need no padding here; blocks of four do.
+        path_in_use("STRATA_FL_TIGHT")
         sbw = 2
     bank_nsb = math.ceil(nt_per_bank / sbw)
     return banks, sbw, bank_nsb

@@ -21,6 +21,8 @@ import os
 from typing import Any
 import torch
 
+from ..kernels._source import path_in_use
+
 TILE = 32
 
 
@@ -105,6 +107,7 @@ class BlackholeWideReadout:
                 streams, ((self.read_w, norm_w),), eps, memory_config=memory_config,
             )
             if out is not None:
+                path_in_use("STRATA_NEMO_WIDE_NORM")
                 return out[0]
         mix = self.read(streams, memory_config=memory_config)
         out = tp4.fast_rms_norm(mix, norm_w, eps, memory_config=memory_config)
@@ -131,6 +134,7 @@ class BlackholeWideReadout:
                 memory_config=memory_config,
             )
             if out is not None:
+                path_in_use("STRATA_NEMO_WIDE_NORM")
                 return out
         return (
             self.read_normed(streams, norm_w, eps, memory_config=memory_config),
@@ -721,6 +725,7 @@ class BlackholeGDP:
                 n_heads=self.H_loc, qk_hd=self.Dk, v_hd=self.Dv, n_u=self.U, conv_k=self.conv_k,
             )
         if use_fused:
+            path_in_use("STRATA_FUSED_GDP")
             o_flat = bh_gdp_step.gdp_decode_step(
                 qkv_raw, gate_row, dec_row, bet_row,
                 self.conv_ring, self.state, self.conv_taps,

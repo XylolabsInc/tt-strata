@@ -209,3 +209,13 @@ def test_mhc_partial_gather_forwards_layout(monkeypatch):
         assert result is inject.return_value
         gather.assert_called_once_with(local, mc)
         inject.assert_called_with(hyper, gathered, post, comb, packed=width is not None)
+
+
+def test_a_path_in_use_is_named_once(capsys, monkeypatch):
+    from tt_strata.kernels import _source
+
+    monkeypatch.setattr(_source, "_PATHS_IN_USE", set())
+    for _ in range(3):
+        _source.path_in_use("STRATA_X")
+    _source.path_in_use("STRATA_Y")
+    assert capsys.readouterr().out.splitlines() == ["[strata path] STRATA_X in use", "[strata path] STRATA_Y in use"]

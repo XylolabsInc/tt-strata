@@ -20,7 +20,7 @@ import torch
 import ttnn
 
 from tt_strata.kernels import mckp_dispatch
-from tt_strata.kernels._source import load_cpp
+from tt_strata.kernels._source import load_cpp, path_in_use
 from tt_strata.format.tensix_format import (
     CODEC_BFP4_R,
     CODEC_S15,
@@ -958,6 +958,8 @@ def gate_up(
         if xy_table is None:
             row_split = False
             rs_work = None
+    if row_split:
+        path_in_use("STRATA_GU_ROW_SPLIT")
     # On Flash a rank often routes to at most three experts. Let a bank's
     # twelve workers cover four column pairs each for three local experts.
     # Skip under TP4_I where every chip executes all k experts uniformly.
@@ -1674,6 +1676,8 @@ def down(
                 split_plan = cand_plan
                 split_workers = placed
     use_split = split_plan is not None
+    if use_split:
+        path_in_use("STRATA_DN_EXPERT_SPLIT")
     fault_double_partial = use_split and _dn_fault_double_partial_enabled()
 
     work = None if use_split else _place_cores(dev, banks, cpb)

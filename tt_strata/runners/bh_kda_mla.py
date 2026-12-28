@@ -20,6 +20,8 @@ import os
 import torch
 import torch.nn.functional as F
 
+from ..kernels._source import path_in_use
+
 TILE = 32
 
 
@@ -482,6 +484,7 @@ class BlackholeSigmoidGroupRouter:
         self.bias_dense = None
         if _os.environ.get("STRATA_FAST_ROUTER", "0") == "1" and self.E <= 512 and self.E % 32 == 0 and self.top_k <= 32:
             from tt_strata.kernels.bh_group_router import pack_dense_bias_f32
+            path_in_use("STRATA_FAST_ROUTER")
             self.w_gate_fl = tp4.replicated_fl_router_matrix(dev, w_gate, chips, fmt="bf16")
             self.bias_dense = pack_dense_bias_f32(dev, bias, chips)
         self.bias = ttnn.as_tensor(
@@ -1919,6 +1922,7 @@ class BlackholeSinkhornMHC:
                     stream_eps=self.rms_eps, norm_eps=norm_eps,
                 )
                 if prepared is not None:
+                    path_in_use("STRATA_FUSED_MHC_PREPARE")
                     return prepared
         post, comb, collapsed = self.collapse(hyper_4xh)
         normalized = fast_rms_norm(collapsed, weight, norm_eps)

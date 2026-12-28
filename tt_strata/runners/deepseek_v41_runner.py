@@ -35,6 +35,7 @@ import numpy as np
 import torch
 
 from ..format.tensix_format import check_s15_5trit_layout
+from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding
 from ..kernels.q8_embedding import unpack_q8_g32 as _unpack_q8_g32
@@ -576,6 +577,7 @@ class BlackholePipelinedMHC:
 
         m = self.mhc
         if self.use_fast_aux and m.fn_t is not None and m.params_rm is not None:
+            path_in_use("STRATA_DS_FAST_STREAMS")
             from tt_strata.kernels import bh_fast_aux
 
             use_fpu = os.environ.get("STRATA_SINKHORN_FPU", "1") == "1"
@@ -744,6 +746,8 @@ class BlackholeDeepSeekV41Attention:
         self.max_seq = max_seq
 
         fast_dense = _ds_fast_dense()
+        if fast_dense:
+            path_in_use("STRATA_DS_FAST_DENSE")
         self.w_qa = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.wq_a.weight"), attn_fmt, chips, force_fl=fast_dense)
         self.q_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.q_norm.weight"), offset=0.0)
         self.w_qb = tp4.sharded_col_matrix(dev, store.get_layer(lid, "attn.wq_b.weight"), attn_fmt, chips, force_fl=fast_dense)
@@ -1086,6 +1090,7 @@ class BlackholeDeepSeekV41Attention:
         else:
             packed_ccl = (t_pad == 1) and (self.chips == 4) and _ds_packed_ccl()
             if packed_ccl:
+                path_in_use("STRATA_DS_PACKED_CCL")
                 y_mc = ttnn.L1_MEMORY_CONFIG if (os.environ.get("STRATA_CCL_L1", "").strip() or "1") == "1" else ttnn.DRAM_MEMORY_CONFIG
                 y_part = tp4.local_linear(oa_cat, self.w_ob, fid, mc=y_mc); ttnn.deallocate(oa_cat)
                 y = tp4.reduce_sum_mesh(y_part, self.chips, pack_row=True, num_links=2)
@@ -1181,6 +1186,7 @@ class BlackholeDeepSeekV41Attention:
             and self.R == 64
             and self.H_loc % self.o_groups_loc == 0
         ):
+            path_in_use("STRATA_DS_FUSED_ATTN")
             return self._forward_decode_fused(x_dev, qa, qb_flat, kv, real_n, start_pos, shared, decode, fid, reduce=reduce)
 
         qb_rm = ttnn.to_layout(qb_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qb_flat)
@@ -1301,6 +1307,7 @@ class BlackholeDeepSeekV41MoE:
         b_centered = (b_f32 - b_f32.mean()).reshape(1, 1, 1, self.E).contiguous()
         self.bias_dev = _to_dev_rep(dev, b_centered, chips, dtype=ttnn.float32)
         if fast_router:
+            path_in_use("STRATA_DS_FAST_ROUTER")
             from tt_strata.kernels.bh_group_router import pack_dense_bias_f32
 
             # Single fast_linear weight copy in DRAM serves both decode and prefill via local_linear.

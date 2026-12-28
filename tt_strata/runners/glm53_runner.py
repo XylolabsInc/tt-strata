@@ -29,7 +29,8 @@ import time
 import torch
 
 from tt_strata.kernels import mckp_dispatch
-
+from ..kernels._source import path_in_use
+from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .compressed_decode import DecodeTraceError
 from .decode_options import enable_measured
@@ -173,6 +174,8 @@ class Glm53StrataMoELayer:
             and int(w_sh_g.shape[0]) == I_exp
             and (self.k + 1) <= 16
         )
+        if self.fuse_shared:
+            path_in_use("STRATA_FUSED_SHARED")
         self.k_decode = self.k + 1 if self.fuse_shared else self.k
         self.router = BlackholeSigmoidGroupRouter(
             dev, self.chips,
