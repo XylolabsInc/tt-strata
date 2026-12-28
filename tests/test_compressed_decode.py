@@ -333,6 +333,17 @@ def test_warm_checks_each_width_after_capture_retries(tt, monkeypatch, capsys, b
     assert ("replay disagrees with eager decode at warm-up for" in capsys.readouterr().out) == bad_width
 
 
+def test_warm_up_against_the_fixed_step(tt):
+    """With `run` as the reference a trace survives an eager path that gives other tokens."""
+    for reference, failed in (("eager", True), ("run", False)):
+        host = Host(tt, 64, {})
+        trace, before = host._decode_trace, tt.events.count("replay")
+        other = lambda tok, pos: tok + 1
+        trace.warm(prefill=host.prefill, reset=host.reset, eager=other if reference == "eager" else trace.run)
+        assert trace._trace_failed == failed
+        assert tt.events.count("replay") - before == 2
+
+
 def test_compressed_capacity_borders(tt):
     host = Host(tt, 4096, {1: 4096, 2: 2048})
     trace = host._decode_trace

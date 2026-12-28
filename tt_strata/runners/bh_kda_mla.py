@@ -1804,7 +1804,8 @@ class BlackholeSinkhornMHC:
             else:
                 self.use_fast_aux = bool(use_fast_aux) and fast_aux_supported
             self.fn_fl = None
-            fn_dt = ttnn.bfloat8_b if self.use_fast_aux else ttnn.bfloat16
+            # GLM-5.3 qualified BFP8 for its own weights. A caller that asks for the fast path keeps the prompt's BF16.
+            fn_dt = ttnn.bfloat8_b if self.use_fast_aux and use_fast_aux is None else ttnn.bfloat16
             self.fn_t = ttnn.as_tensor(fn_pad_2d.reshape(1, 1, fn.shape[1], TILE).contiguous(), dtype=fn_dt, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
         self.fn_t_splits = [
             ttnn.as_tensor(

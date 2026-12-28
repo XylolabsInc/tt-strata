@@ -4,6 +4,7 @@
 import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 from test_compressed_decode import StandIn
 
@@ -61,3 +62,20 @@ def test_every_prompt_piece_has_its_page_tables_before_a_trace(monkeypatch):
         for start, _, rows in prompt_pieces(length, max_seq, ds.PIECES):
             assert ("window", start + window_span(start, rows, window)[2]) in made
             assert {("groups", start), ("groups", start // 2)} <= made
+
+
+@pytest.mark.parametrize("fused", ["0", "1"])
+def test_warm_up_compares_the_trace_with_the_path_it_records(monkeypatch, fused):
+    """The eager step never has the fused attention. A near tie between the two must not turn the trace off."""
+    monkeypatch.setenv("STRATA_DS_FUSED_ATTN", fused)
+    given = {}
+    trace = SimpleNamespace(
+        inputs=None, rates=[], _trace_failed=False, warm_eager=lambda steps: iter(()), run=lambda tok, pos: "fixed step",
+        warm=lambda **kw: given.update(kw),
+    )
+    host = DeepSeekV41StrataHost.__new__(DeepSeekV41StrataHost)
+    host._decode_trace, host.max_seq, host.vocab, host.pieces, host.use_trace = trace, 64, 100, (32,), True
+    monkeypatch.setattr(host, "_decode_eager", lambda tok, pos: "eager step", raising=False)
+    for _, step in host.warm_up_steps():
+        step()
+    assert given["eager"](1, 1) == ("fixed step" if fused == "1" else "eager step")

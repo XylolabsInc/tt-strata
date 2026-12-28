@@ -318,6 +318,13 @@ def _compare_case(
         c_pad=c_pad,
     )
 
+    # The new outputs land where the old ones were just freed. NaN there shows a tile that nobody writes.
+    junk = [ttnn.from_torch(torch.full(shape, float("nan"), dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
+            for shape in [(1, 1, TILE, HEADS_PER_GROUP * HEAD_DIM)] * O_GROUPS_LOC + [(1, 1, TILE, HEAD_DIM)] * 2]
+    for t in junk:
+        ttnn.deallocate(t)
+
     new_groups_dev, new_kv_rot_dev = ds_fused_decode_attn(
         qb_dev,
         kv_dev,

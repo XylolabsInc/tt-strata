@@ -36,6 +36,16 @@ def _src(name: str) -> str:
     return load_cpp(name)
 
 
+def _mhc_partial_reader(h_dim: int) -> str:
+    """The reader of the partial mHC projection. GLM-5.3 (H=4096) keeps its released build. Other widths read back each
+    buffer that a RISC fills before handing it over."""
+    src = _src("bh_mhc_proj_partial_reader.cpp")
+    if h_dim == 4096:
+        return src
+    flags = ("STRATA_CB_MHC_PARTIAL_ONES", "STRATA_CB_MHC_PARTIAL_HPACK", "STRATA_CB_MHC_PARTIAL_H")
+    return "".join(f"#define {flag} 1\n" for flag in flags if f"#define {flag} 1\n" not in src.split("#include", 1)[0]) + src
+
+
 def _wave4_src(name: str) -> str:
     k = "w4:" + name
     if k not in _SRCS:
@@ -584,7 +594,7 @@ def mhc_proj_sinkhorn(hyper_4xh, fn_t, params_rm, *, iters: int = 20, rms_eps: f
         prog1 = ttnn.ProgramDescriptor(
             kernels=[
                 ttnn.KernelDescriptor(
-                    kernel_source=_src("bh_mhc_proj_partial_reader.cpp"),
+                    kernel_source=_mhc_partial_reader(H),
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=crs, compile_time_args=ct_r, runtime_args=rd,
                     config=ttnn.ReaderConfigDescriptor(),

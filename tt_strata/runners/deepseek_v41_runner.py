@@ -1661,8 +1661,12 @@ class DeepSeekV41StrataHost:
         )
         yield from self._decode_trace.warm_eager(steps)
         if self.use_trace and not self._decode_trace._trace_failed:
+            # Only the fixed step has the fused attention, and its rounding can turn a near tie. The trace is compared
+            # with the same step run directly then.
+            fused = os.environ.get("STRATA_DS_FUSED_ATTN", "0") == "1"
             yield "preparing the decode traces", lambda: self._decode_trace.warm(
-                prefill=self._prefill, reset=self.reset, eager=self._decode_eager, record=record,
+                prefill=self._prefill, reset=self.reset, record=record,
+                eager=self._decode_trace.run if fused else self._decode_eager,
             )
 
     def _prefill(self, token_ids: list[int]) -> int:

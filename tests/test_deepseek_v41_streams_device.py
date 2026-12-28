@@ -334,7 +334,7 @@ def test_switch_default_off_and_on(device, monkeypatch):
     on_mhc = BlackholePipelinedMHC(device, 1, fn, base, scale, hc_mult=HC, iters=ITERS, hc_eps=HC_EPS, rms_eps=RMS_EPS)
     assert on_mhc.use_fast_aux is True
     assert on_mhc.mhc.use_fast_aux is True
-    assert on_mhc.mhc.fn_t.dtype == ttnn.bfloat8_b
+    assert on_mhc.mhc.fn_t.dtype == ttnn.bfloat16
 
 
 def test_glm_4096_invariance(device, monkeypatch):
