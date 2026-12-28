@@ -1894,10 +1894,10 @@ def pack_layer_from_mixed_store(
     banks = _dram_banks(device, max_banks)
     bank_cols = _dn_bank_cols(H, banks)
     trit_stock = {}
-    want_trits = os.environ.get("STRATA_TRIT_SFPU") == "1"
-    if want_trits:
-        from tt_strata.kernels.v2 import trit
+    from tt_strata.kernels.v2 import trit
 
+    want_trits = trit.requested()
+    if want_trits:
         try:
             dn_cpb = trit.requested_dn_cpb(dn_cpb)
         except ValueError as exc:
@@ -1963,7 +1963,7 @@ def pack_layer_from_mixed_store(
                 gu_declared=gu_declared, dn_declared=epm.get("codecs_dn", gu_declared),
                 prefill=prefill,
             )
-            if want_trits:
+            if want_trits and (CODEC_S15_5TRIT in routed_codecs or trit.explicit()):
                 if chips == 4 and not extra_bfp4_experts and mode == "swiglu":
                     sidecar = dict(epm, gu_ps=gu_ps, dn_cpb=int(epm.get("dn_cpb", dn_cpb)))
                     image = trit.LayerImage(meta_path.with_suffix(""), manifest, sidecar,
@@ -2029,7 +2029,7 @@ def pack_layer_from_mixed_store(
         if not bin_path.is_file():
             raise FileNotFoundError(f"{bin_path}: EP image layout differs from the requested layout and MCKP codes are missing")
         print(f"[strata] {bh_ep_json.name}: EP image layout differs; packing MCKP codes on the host", flush=True)
-    if want_trits:
+    if want_trits and trit.explicit():
         trit_stock = trit.stock_notice(pref, "requires a matching EP4 sidecar")
 
     if gu_ps is None:

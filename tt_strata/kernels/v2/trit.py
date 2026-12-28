@@ -28,7 +28,7 @@ from tt_strata.format.tensix_format import (
 )
 from tt_strata.kernels.strata_moe_tp4i import align64, bank_blob_lengths
 
-DEFAULT_TRIT_SFPU = "0"
+DEFAULT_TRIT_SFPU = "1"
 CODEC_S15_5TRIT_T = 5
 S15_5TRIT_T_LAYOUT = "s15-5trit-k20-page-v1"
 PAGE_BYTES = 4096
@@ -48,7 +48,13 @@ _LUT[:, :243] = _POWERS[:, None] * _DIGIT_WORDS
 
 
 def requested() -> bool:
+    """The vector kernels are on unless STRATA_TRIT_SFPU=0. Packs without five-trit experts never use them."""
     return os.environ.get("STRATA_TRIT_SFPU", DEFAULT_TRIT_SFPU) == "1"
+
+
+def explicit() -> bool:
+    """True if the user set the switch. Only then does a pack without five-trit experts get a notice."""
+    return os.environ.get("STRATA_TRIT_SFPU") == "1"
 
 
 def stock_notice(prefix, reason):

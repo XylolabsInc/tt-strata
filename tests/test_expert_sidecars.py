@@ -17,6 +17,7 @@ from safetensors.torch import save_file
 
 from tests.test_wave2_cpu import image_array, undo_upload_pages, upstream_loader
 from tt_strata import kernels
+from tt_strata.format.tensix_format import CODEC_S15_5TRIT
 from tt_strata.generic.arch_adapters import MODELS
 from tt_strata.kernels import strata_moe_tp4i as tp4i
 from tt_strata.packers import pack_deepseek_v41 as deepseek, pack_ling32_flash as ling
@@ -55,6 +56,8 @@ def assert_ep_load(prefix, header, *, group_size):
                                                    chips=header["chips"], gu_ps=header.get("gu_ps"),
                                                    dn_cpb=header.get("dn_cpb", 2), alloc_inv_sxd=False)
     assert packed["group_size"] == group_size
+    if CODEC_S15_5TRIT not in packed["routed_codecs"]:
+        assert "trit_fallback" not in packed  # no notice without five-trit experts
     for part in ("gu_meta", "dn_meta"):
         expected = bank_metadata(Path(f"{prefix}.bh_ep{header['chips']}.bin"), header, part)
         actual = packed[part].numpy()

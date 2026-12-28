@@ -359,9 +359,19 @@ def test_prepare_keeps_a_legitimate_stock_projection(tmp_path, expert_image, nat
         require_program_mode(programs, parts=("gu", "dn"))
 
 
-def test_switch_off_does_not_inspect_a_released_image(monkeypatch, expert_image):
+def test_vector_kernels_are_on_by_default(monkeypatch, expert_image):
     manifest, ep, arrays, slices = expert_image
     monkeypatch.delenv("STRATA_TRIT_SFPU")
+    assert trit.requested() and not trit.explicit()
+    _, metadata = trit.prepare("missing", manifest, ep, arrays, slices, dn_cpb=4, appended=False)
+    assert set(metadata["trit_parts"]) == {"gu", "dn"}
+    monkeypatch.setenv("STRATA_TRIT_SFPU", "1")
+    assert trit.requested() and trit.explicit()
+
+
+def test_switch_off_does_not_inspect_a_released_image(monkeypatch, expert_image):
+    manifest, ep, arrays, slices = expert_image
+    monkeypatch.setenv("STRATA_TRIT_SFPU", "0")
     assert not trit.requested()
     bad_manifest = dict(manifest, pack_version=None)
     packed, metadata = trit.prepare("missing", bad_manifest, ep, arrays, slices,

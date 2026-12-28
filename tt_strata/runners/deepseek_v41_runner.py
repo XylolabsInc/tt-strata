@@ -1345,10 +1345,9 @@ class DeepSeekV41StrataHost:
             if (lid + 1) % 8 == 0 or (lid + 1) == self.n_layers:
                 print(f"[dsv41_strata] Loaded L{lid+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
-        if os.environ.get("STRATA_TRIT_SFPU") == "1":
-            from tt_strata.kernels.v2.trit import report_model
+        from tt_strata.kernels.v2.trit import report_model
 
-            report_model("DeepSeek-V4.1-Flash", (moe.P for *_, moe in self.layers))
+        report_model("DeepSeek-V4.1-Flash", (moe.P for *_, moe in self.layers))
 
         rates = {attn.comp_ratio: attn.max_comp for _, _, _, attn, _, _, _ in self.layers if attn.is_kv_src}
         self._decode_trace = CompressedDecode(
