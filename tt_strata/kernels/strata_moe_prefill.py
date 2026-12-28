@@ -21,7 +21,7 @@ import sys
 import ttnn
 
 from tt_strata.format.mckp_metadata import BATCHED_MCKP_CODECS, MAX_PREFILL_BUCKETS, MAX_PREFILL_TOKENS
-from tt_strata.format.tensix_format import CODEC_NAME
+from tt_strata.format.tensix_format import CODEC_NAME, CODEC_S2K, CODEC_S3K
 from tt_strata.kernels import bucket_layout as bkl
 from tt_strata.kernels import mckp_dispatch
 from tt_strata.kernels import scatter_mm_layout as sml
@@ -88,13 +88,16 @@ def _check_bucket_capacity(hdr, max_buckets):
 
 def _fwht128_batched_tile(
     x_tile, h128, *, rows_pad: int, dim: int, tiled_output: bool = False, deallocate_input: bool = False,
+    tile_view: bool = False,
 ):
     """Apply FWHT independently to each 128-column group of a padded batch."""
     n_blk = dim // 128
     mat_shape = (1, rows_pad // TILE, TILE * n_blk, 128)
     out_shape = (1, 1, rows_pad, dim)
+    env_tile_fwht = os.environ.get("STRATA_TILE_FWHT")
+    want_tile_view = (env_tile_fwht == "1") if env_tile_fwht in ("0", "1") else bool(tile_view)
     tile_view = (
-        os.environ.get("STRATA_TILE_FWHT", "0") == "1"
+        want_tile_view
         and rows_pad % TILE == dim % 128 == 0
         and tuple(x_tile.shape) == out_shape
         and x_tile.layout == ttnn.TILE_LAYOUT
@@ -470,10 +473,11 @@ def _scatter_add_buckets_mm(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int,
     return y_out
 
 
-def _scatter_add_buckets(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int, max_buckets: int):
+def _scatter_add_buckets(y_bkt, hdr, desc, bw, *, T: int, t_pad: int, H: int, max_buckets: int, use_mm: bool = False):
     # The BRISC loop kernel (bh_moe_scatter.cpp) has fixed 64-page scratch sized for t_pad <= 512 and max_buckets <= 768.
     if (
-        os.environ.get("STRATA_MATMUL_SCATTER", "0") == "1"
+        use_mm
+        or os.environ.get("STRATA_MATMUL_SCATTER", "0") == "1"
         or T > 512
         or t_pad > 512
         or max_buckets > 768
@@ -610,7 +614,11 @@ def _gate_up_mckp_batch(
     np_cnt = ((kt // gt) + 31) // 32
     lim_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
     two_inv_bits = 0 if (swiglu_limit is None or swiglu_limit <= 0.0) else struct.unpack("<I", struct.pack("<f", 2.0 / float(swiglu_limit)))[0]
-    exp_cpb = min(int(exp_cpb), max(1, 12 // max(gu_ps, 1)))
+    if mckp_dispatch.split_prompt_fast() and P.get("sharding") == "tp4_i":
+        g_sz = dev.compute_with_storage_grid_size()
+        exp_cpb = max(1, (int(g_sz.x) * int(g_sz.y)) // (banks * max(gu_ps, 1)))
+    else:
+        exp_cpb = min(int(exp_cpb), max(1, 12 // max(gu_ps, 1)))
 
     h_bkt = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, max_buckets * TILE, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
@@ -698,11 +706,130 @@ def _gate_up_mckp_batch(
     return h_bkt
 
 
+def _down_mckp_split_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
+    """Bucket-parallel S2_K/S3_K batched down_proj for TP4_I (STRATA_SPLIT_PROMPT_FAST=1)."""
+    dev = h_rot_bkt.device()
+    H, I, banks = int(P["H"]), int(P["I"]), int(P["banks"])
+    gt = int(P.get("gt", 2))
+    it, ht = I // TILE, H // TILE
+    assert it % 8 == 0, f"MCKP batched down_proj expects IT % 8 == 0, got {it}"
+    assert it % gt == 0 and (8 % gt == 0), f"MCKP batched down_proj expects IT%gt==0 and 8%gt==0, got it={it}, gt={gt}"
+    np_cnt = ((it // gt) + 31) // 32
+    bank_cols = P["bank_cols"]
+    nc_chunk = 4
+
+    use_l1 = (
+        os.environ.get("STRATA_MCKP_L1_BUCKETS", "0") == "1"
+        and int(P.get("chips", 1)) == 4
+        and max_buckets * H <= 272 * 4096
+        and I <= 1280
+    )
+    y_mc = ttnn.L1_MEMORY_CONFIG if use_l1 else ttnn.DRAM_MEMORY_CONFIG
+    y_bkt = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, y_mc
+    )
+    g_sz = dev.compute_with_storage_grid_size()
+    exp_cpb = max(1, (int(g_sz.x) * int(g_sz.y)) // banks)
+    work = sm._place_cores(dev, banks, exp_cpb)
+    read_accessors = _accessor_args(h_rot_bkt, P["dn_meta"], hdr, desc)
+    write_accessors = _accessor_args(y_bkt, hdr)
+    fidelity = sm._moe_fidelity()
+    key = ("strata_bmdn_mckp_split", id(dev), H, I, banks, exp_cpb, max_buckets, gt, nc_chunk,
+           read_accessors, write_accessors, str(fidelity))
+
+    def build_program(fast_mode):
+        cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
+        prog = _PROGRAMS.get(cache_key)
+        if prog is None:
+            cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+            wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
+            wdeq_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
+            cbs = [
+                _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
+                _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+                _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
+                _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc_chunk),
+                _cb(cores, 7, ttnn.bfloat16, BF_TILE, wdeq_pages),
+                _cb(cores, 8, ttnn.float32, FP32_TILE, nc_chunk),
+                _cb(cores, 10, ttnn.bfloat16, BF_TILE, 4),
+                _cb(cores, 11, ttnn.uint32, 4096, 4),
+                _cb(cores, 12, ttnn.uint32, 4096, 1),
+                _cb(cores, 16, ttnn.bfloat16, BF_TILE, 2 * nc_chunk),
+            ]
+            ct_r = [it, nc_chunk, exp_cpb, banks, gt, *read_accessors]
+            ct_w = [ht, nc_chunk, exp_cpb, *write_accessors]
+            ct_c = [it, nc_chunk, gt]
+
+            rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            for c, b, j_exp in work:
+                gcol0, bcols = bank_cols[b]
+                rd[c.x][c.y] = [
+                    h_rot_bkt.buffer_address(), P["dn"].buffer_address(), P["dn_meta"].buffer_address(),
+                    hdr.buffer_address(), desc.buffer_address(), b, j_exp, bcols, b & 3,
+                ]
+                wr[c.x][c.y] = [y_bkt.buffer_address(), hdr.buffer_address(), gcol0, bcols, j_exp]
+                cp[c.x][c.y] = []
+            prog = ttnn.ProgramDescriptor(
+                kernels=[
+                    ttnn.KernelDescriptor(
+                        kernel_source=_source("strata_moe_dn_mckp_split_batch.cpp", "STRATA_BMDNS_READER"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores, compile_time_args=ct_r, runtime_args=rd, config=ttnn.ReaderConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=_source("strata_moe_dn_mckp_split_batch.cpp", "STRATA_BMDNS_WRITER"),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores, compile_time_args=ct_w, runtime_args=wr, config=ttnn.WriterConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=mckp_dispatch.compute_source(
+                            _source("strata_moe_dn_mckp_split_batch.cpp", "STRATA_BMDNS_COMPUTE"), fast_mode
+                        ),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                        core_ranges=cores, compile_time_args=mckp_dispatch.compute_args(ct_c, fast_mode), runtime_args=cp,
+                        config=ttnn.ComputeConfigDescriptor(
+                            math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True,
+                        ),
+                    ),
+                ],
+                semaphores=[],
+                cbs=cbs,
+            )
+            _PROGRAMS[cache_key] = prog
+        else:
+            rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
+            for c, b, j_exp in work:
+                gcol0, bcols = bank_cols[b]
+                rd[c.x][c.y] = [
+                    h_rot_bkt.buffer_address(), P["dn"].buffer_address(), P["dn_meta"].buffer_address(),
+                    hdr.buffer_address(), desc.buffer_address(), b, j_exp, bcols, b & 3,
+                ]
+                wr[c.x][c.y] = [y_bkt.buffer_address(), hdr.buffer_address(), gcol0, bcols, j_exp]
+        return prog
+
+    try:
+        mckp_dispatch.launch(P, key, it, [h_rot_bkt, P["dn"], P["dn_meta"], hdr, desc, y_bkt], build_program,
+                             batched=True)
+    except Exception:
+        ttnn.deallocate(y_bkt)
+        raise
+    return y_bkt
+
+
 def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
     if _uses_trits(P, "dn"):
         from tt_strata.kernels.v2 import trit
 
         return trit.down_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
+    routed_codecs = P.get("routed_codecs")
+    if (
+        mckp_dispatch.split_prompt_fast()
+        and P.get("sharding") == "tp4_i"
+        and routed_codecs is not None
+        and set(routed_codecs).issubset({CODEC_S2K, CODEC_S3K})
+        and max(bnc for _, bnc in P["bank_cols"]) >= 1
+    ):
+        return _down_mckp_split_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     dev = h_rot_bkt.device()
     H, I, banks, cpb = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["dn_cpb"])
     gt = int(P.get("gt", 2))
@@ -841,6 +968,7 @@ def moe_prefill_mckp_ep(
     H, I = int(P["H"]), int(P["I"])
     E_loc = int(P["E_loc"])
     chips = int(P.get("chips", 1))
+    split_fast = mckp_dispatch.split_prompt_fast() and P.get("sharding") == "tp4_i"
 
     if precomputed is not None:
         hdr, desc, bw, x_rot_rm, max_buckets = precomputed
@@ -854,7 +982,7 @@ def moe_prefill_mckp_ep(
             h128 = sm.fwht128_matrix(dev)
         max_buckets = mckp_bucket_capacity(E_loc, k, t_pad)
         hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets, padded_rows=t_pad)
-        x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
+        x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H, tile_view=split_fast)
         own_pre = True
     if h128 is None:
         h128 = sm.fwht128_matrix(dev)
@@ -869,12 +997,19 @@ def moe_prefill_mckp_ep(
 
     h_rot_bkt = _fwht128_batched_tile(
         h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True, deallocate_input=True,
+        tile_view=split_fast,
     )
 
     y_bkt = _down_mckp_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     ttnn.deallocate(h_rot_bkt)
 
-    y_loc = _scatter_add_buckets(y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets)
+    use_mm_scatter = (
+        split_fast
+        and T <= sml.MAX_SCATTER_MM_T
+        and t_pad <= sml.MAX_SCATTER_MM_T
+        and max_buckets <= sml.MAX_SCATTER_MM_BUCKETS
+    )
+    y_loc = _scatter_add_buckets(y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets, use_mm=use_mm_scatter)
     ttnn.deallocate(y_bkt)
     if own_pre:
         ttnn.deallocate(hdr); ttnn.deallocate(desc); ttnn.deallocate(bw)

@@ -30,7 +30,7 @@ PACKER_FILES = {
     "fast_rmsnorm_compute.cpp",
 }
 PACKER_ROLES = {
-    "bh_ds_fused_attn.cpp": ("STRATA_DS_ATTN_COMPUTE",),
+    "strata_moe_dn_mckp_split_batch.cpp": ("STRATA_BMDNS_COMPUTE",),
     "bh_glm53_mhc_collapse.cpp": ("MHC_COL_COMPUTE",),
     "bh_group_router_logits.cpp": ("STRATA_GRL_COMPUTE",),
     "bh_mla_prep_pack.cpp": ("STRATA_MLA_QROPE_COMPUTE", "STRATA_MLA_KV_COMPUTE"),
@@ -317,12 +317,18 @@ GUARDED_FRAGMENTS = {
 
 NOC = "A completed NoC read supplied the payload."
 EXCEPTIONS = {
-    "bh_wide_read_norm_data.cpp": (
-        ("The writing branch ends with its own read-back.", (
-            "cb_push_back(cb_s_in,num_streams)",
+    "strata_moe_dn_mckp_split_batch.cpp": (
+        (NOC, (
+            "cb_push_back(cb_h,IT)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_code,3)",
         )),
-        ("The partial rows came by NoC and wait_ready reads the semaphore back.", (
-            "cb_push_back(cb_mail,np)",
+        ("NoC reads supply the payload, or unpack_compact_scales reads its writes back.", (
+            "cb_push_back(cb_s,NP*NC_CHUNK)",
         )),
     ),
     "bh_kda_1pass_reader.cpp": (

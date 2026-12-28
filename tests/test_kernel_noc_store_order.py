@@ -127,18 +127,9 @@ SEND_PRODUCERS = {
 NOC_READ = "A completed NoC read supplies the payload."
 PACKER = "The packer supplies the payload before cb_wait_front returns."
 EXCEPTIONS = {
-    "bh_wide_read_norm_data.cpp": (
-        ("Private reset after the semaphore wait.", (
-            "noc_semaphore_set(semaphore,0)",
-        )),
+    "strata_moe_dn_mckp_split_batch.cpp": (
         (PACKER, (
-            "noc_async_write(src,worker_address(xy_rms,mail_base+dst_left),send_bytes)",
-            "noc_async_write(src+512u,worker_address(xy_rms,mail_base+dst_right),send_bytes)",
-            "noc_async_write(source,worker_address(get_arg_val<uint32_t>(1u+j),dest),row_bytes)",
-        )),
-        ("A completed NoC write barrier has already ordered the transfer.", (
-            "noc_semaphore_inc(worker_address(xy_rms,get_semaphore(b==0u?mix0_ready:mix1_ready)),1)",
-            "noc_semaphore_inc(worker_address(get_arg_val<uint32_t>(1u+j),sem_addr),1)",
+            "noc_async_write_page(bkt*HT+gcol0+lc+c,y_acc,rd+c*BF_TILE)",
         )),
     ),
     "bh_clamped_swiglu_writer.cpp": (

@@ -89,6 +89,7 @@ def test_normal_stock_paths_never_prepare(monkeypatch, calls, capsys):
 @pytest.mark.parametrize("runner,tiles,mode", [("glm53", 16, 1), ("intellect4", 16, 1), ("nemochonk_flash", 56, 3)])
 def test_tp4i_qualifies_row_kernels_without_preparing_batched(monkeypatch, calls, runner, tiles, mode):
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    monkeypatch.delenv("STRATA_SPLIT_PROMPT_FAST", raising=False)
     packed = dict(EP4, sharding="tp4_i")
     configure(packed, runner)
     tensors = [DeviceTensor(), DeviceTensor()]
@@ -97,6 +98,29 @@ def test_tp4i_qualifies_row_kernels_without_preparing_batched(monkeypatch, calls
     dispatch.launch(packed, SHAPE, tiles, tensors, build)
     dispatch.launch(packed, SHAPE, tiles, tensors, build)
     assert calls.launches == [0, mode, mode] and calls.prepares == [mode]
+
+
+@pytest.mark.parametrize("runner,tiles,mode", [("glm53", 16, 1), ("glm53", 128, 3), ("nemochonk_flash", 56, 3)])
+def test_split_prompt_fast_enables_batched_tp4i_and_validates_switch(monkeypatch, calls, runner, tiles, mode):
+    for unset in (None, ""):
+        if unset is None:
+            monkeypatch.delenv("STRATA_SPLIT_PROMPT_FAST", raising=False)
+        else:
+            monkeypatch.setenv("STRATA_SPLIT_PROMPT_FAST", unset)
+        assert not dispatch.split_prompt_fast()
+    for invalid in ("true", "2", "1 ", "-1"):
+        monkeypatch.setenv("STRATA_SPLIT_PROMPT_FAST", invalid)
+        with pytest.raises(ValueError, match="STRATA_SPLIT_PROMPT_FAST must be 0 or 1"):
+            dispatch.split_prompt_fast()
+
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "1")
+    monkeypatch.setenv("STRATA_SPLIT_PROMPT_FAST", "1")
+    packed = dict(EP4, sharding="tp4_i")
+    configure(packed, runner)
+    tensors = [DeviceTensor(), DeviceTensor()]
+    dispatch.launch(packed, SHAPE, tiles, tensors, build, batched=True)
+    dispatch.launch(packed, SHAPE, tiles, tensors, build, batched=True)
+    assert calls.prepares == [mode] and calls.launches == [mode, mode]
 
 
 def test_reads_switch_on_load_and_checks_each_shape_once(monkeypatch, calls, capsys):

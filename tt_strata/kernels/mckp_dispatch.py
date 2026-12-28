@@ -22,6 +22,14 @@ _NEXT_MODE = {FAST_PAIRED: FAST_UNPACK, FAST_UNPACK: STOCK}
 _MODE_NAME = {STOCK: "stock", FAST_UNPACK: "16 pages", FAST_PAIRED: "32 pages"}
 
 
+def split_prompt_fast() -> bool:
+    """Return True when STRATA_SPLIT_PROMPT_FAST=1 enables the fast TP4_I prompt path."""
+    raw = os.environ.get("STRATA_SPLIT_PROMPT_FAST") or "0"
+    if raw not in ("0", "1"):
+        raise ValueError(f"STRATA_SPLIT_PROMPT_FAST must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
 class RetryMckpTrace(RuntimeError):
     """Release this recording and warm the new program before recapturing."""
 
@@ -117,9 +125,9 @@ def launch(packed, shape, reduction_tiles, tensors, build_program, *, batched=Fa
     import ttnn
 
     selector = packed.get("fast_mckp_selector")
-    # TP4_I qualifies the row kernels. The batched kernels have different
-    # bucket counts and live workspaces when every rank owns every expert.
-    if selector is None or (batched and selector.sharding == "tp4_i"):
+    # TP4_I qualifies the row kernels by default. Batched TP4_I uses fast unpack
+    # only when STRATA_SPLIT_PROMPT_FAST=1 is enabled.
+    if selector is None or (batched and selector.sharding == "tp4_i" and not split_prompt_fast()):
         ttnn.generic_op(tensors, build_program(STOCK))
         return
 
