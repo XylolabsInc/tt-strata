@@ -60,6 +60,10 @@ _H128_DEV: Dict[int, object] = {}
 _ROW_SPLIT_XY: Dict[tuple, object] = {}
 
 
+# (H, I) of the models that ran faster on the chips with STRATA_GU_SPREAD, with the same tokens: Ling-3.2-flash.
+SPREAD_SHAPES = {(4096, 1280)}
+
+
 def _kernel_text(filename: str) -> str:
     return load_cpp(filename)
 
@@ -1002,7 +1006,7 @@ def gate_up(
     stock_peak = -(-k // exp_cpb) * -(-(-(-pairs // banks)) // gu_ps)
     no_gain = P.get("sharding", "ep") == "tp4_i" and -(-pairs * k // workers) >= stock_peak
     spread = (
-        os.environ.get("STRATA_GU_SPREAD", "0") == "1" and not row_split and not no_gain
+        os.environ.get("STRATA_GU_SPREAD", "1" if (H, I) in SPREAD_SHAPES else "0") == "1" and not row_split and not no_gain
         and workers > banks * total_cpb and pairs * k <= 16 * workers and kt != 24
     )
     if spread:

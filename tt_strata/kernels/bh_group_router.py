@@ -169,7 +169,7 @@ def sigmoid_group_router_from_logits(
         raise ValueError(f"Unsupported router score_mode {score_mode!r}; expected 'sigmoid' or 'sqrt_softplus'")
     assert E <= 512 and E % 32 == 0 and top_k <= 32
     # Without this the sigmoid path copies logits and bias through SrcA, which keeps 10 of the 23 mantissa bits.
-    full_bits = score_mode == "sqrt_softplus" or os.environ.get("STRATA_ROUTER_FULL_BITS", "0") == "1"
+    full_bits = score_mode == "sqrt_softplus" or os.environ.get("STRATA_ROUTER_FULL_BITS", "1") == "1"
     if full_bits and score_mode == "sigmoid":
         path_in_use("STRATA_ROUTER_FULL_BITS")
     dev = logits_f32_tile.device()

@@ -13,7 +13,11 @@
   `weight_sums.json` with a sum for every tensor; a tensor that differs is read from
   the disk again. `python -m tt_strata.packers.weight_sums STORE` writes the list.
   Packs without it load as before, with a note.
-- Keep all mantissa bits in the fused router with `STRATA_ROUTER_FULL_BITS=1`.
+- Spread the gate and up products of all experts over every worker on
+  Ling-3.2-flash. Ten percent more tokens per second, same tokens.
+  `STRATA_GU_SPREAD=0` goes back, `=1` turns it on for other models.
+- Keep all mantissa bits in the fused router of GLM-5.3-Flash and hydra-1-flash.
+  `STRATA_ROUTER_FULL_BITS=0` goes back to the copy that keeps ten of them.
 - Wait for both routes of a four-chip gather. On a ring, `ttnn.all_gather` (TT-NN
   0.83) signals completion on one of its two routes, so the next op could read a
   row before all of it had arrived. Gathers now use `all_gather_async` there.
