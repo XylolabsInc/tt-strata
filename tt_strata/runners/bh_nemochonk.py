@@ -98,10 +98,44 @@ class BlackholeWideReadout:
     def read_normed(self, streams: list, norm_w, eps: float, *, memory_config=None):
         import ttnn
         from . import bh_tp4_ops as tp4
+        if os.environ.get("STRATA_NEMO_WIDE_NORM") == "1":
+            from tt_strata.kernels import bh_wide_read_norm
+
+            out = bh_wide_read_norm.wide_read_norm(
+                streams, ((self.read_w, norm_w),), eps, memory_config=memory_config,
+            )
+            if out is not None:
+                return out[0]
         mix = self.read(streams, memory_config=memory_config)
         out = tp4.fast_rms_norm(mix, norm_w, eps, memory_config=memory_config)
         ttnn.deallocate(mix)
         return out
+
+    def read_normed_pair(
+        self,
+        streams: list,
+        norm_w,
+        other: "BlackholeWideReadout",
+        other_norm_w,
+        eps: float,
+        *,
+        memory_config=None,
+    ):
+        if os.environ.get("STRATA_NEMO_WIDE_NORM") == "1":
+            from tt_strata.kernels import bh_wide_read_norm
+
+            out = bh_wide_read_norm.wide_read_norm(
+                streams,
+                ((self.read_w, norm_w), (other.read_w, other_norm_w)),
+                eps,
+                memory_config=memory_config,
+            )
+            if out is not None:
+                return out
+        return (
+            self.read_normed(streams, norm_w, eps, memory_config=memory_config),
+            other.read_normed(streams, other_norm_w, eps, memory_config=memory_config),
+        )
 
 
 class BlackholeWideResidual(BlackholeWideReadout):

@@ -127,28 +127,18 @@ SEND_PRODUCERS = {
 NOC_READ = "A completed NoC read supplies the payload."
 PACKER = "The packer supplies the payload before cb_wait_front returns."
 EXCEPTIONS = {
-    "bh_kv_rollback.cpp": (
-        (PACKER, (
-            "noc_async_write(tiles_l1+t*CBYTES,cache_acc.get_noc_addr(page+t),CBYTES)",
-        )),
-    ),
-    "bh_gdn_ring_writer.cpp": (
-        ("Local start flag: the reader needs no payload with it.", (
-            "noc_semaphore_set(sem0,1)",
-        )),
+    "bh_wide_read_norm_data.cpp": (
         ("Private reset after the semaphore wait.", (
-            "noc_semaphore_set(sem1,0)",
-        )),
-        ("The writing branch ends with its own read-back.", (
-            "noc_async_write(rb+o_cs_out+c*sx,cs_out_acc.get_noc_addr(page,0),3u*32u)",
-            "noc_async_write(rb+o_cs_out+c*sx+512u,cs_out_acc.get_noc_addr(page,512u),3u*32u)",
+            "noc_semaphore_set(semaphore,0)",
         )),
         (PACKER, (
-            "noc_async_write_page(bh*kv+t,d_acc,rd+t*ts)",
+            "noc_async_write(src,worker_address(xy_rms,mail_base+dst_left),send_bytes)",
+            "noc_async_write(src+512u,worker_address(xy_rms,mail_base+dst_right),send_bytes)",
+            "noc_async_write(source,worker_address(get_arg_val<uint32_t>(1u+j),dest),row_bytes)",
         )),
-        (NOC_READ, (
-            "noc_async_write_page(b*HV*Vt+hv*Vt+t,o_acc,stage+t*to)",
-            "noc_async_write_page(b*HV*Vt+hv*Vt+t,o_acc,stage+t*to)",
+        ("A completed NoC write barrier has already ordered the transfer.", (
+            "noc_semaphore_inc(worker_address(xy_rms,get_semaphore(b==0u?mix0_ready:mix1_ready)),1)",
+            "noc_semaphore_inc(worker_address(get_arg_val<uint32_t>(1u+j),sem_addr),1)",
         )),
     ),
     "bh_clamped_swiglu_writer.cpp": (

@@ -690,8 +690,13 @@ class NemoChonkDecoderBlock:
     def decode(self, streams: list, cur_pos, *, use_sparse_dsa: bool = False) -> list:
         import ttnn
 
-        x_attn = self.attn_wr.read_normed(streams, self.attn_norm, self.eps)
-        shortcut = self.sc_readout.read_normed(streams, self.sc_norm, self.eps) if self.ffn_type == "moe" else None
+        if self.ffn_type == "moe":
+            x_attn, shortcut = self.attn_wr.read_normed_pair(
+                streams, self.attn_norm, self.sc_readout, self.sc_norm, self.eps,
+            )
+        else:
+            x_attn = self.attn_wr.read_normed(streams, self.attn_norm, self.eps)
+            shortcut = None
 
         if self.mixer_type == "gdp":
             y_attn = self.mixer.decode(x_attn)

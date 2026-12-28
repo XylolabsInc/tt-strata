@@ -414,3 +414,89 @@ def test_fused_wide_decode_ownership_and_guards(monkeypatch):
     mix.assert_not_called()
     assert ttnn.multiply.call_count == 9
     assert ttnn.add.call_count == 5
+
+
+def test_nemo_wide_norm_switch_and_l1_budget(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tt_strata.kernels import bh_wide_read_norm
+    from tt_strata.runners import bh_tp4_ops as tp4
+    from tt_strata.runners.bh_nemochonk import BlackholeWideReadout
+    from tt_strata.runners.nemochonk_runner import NemoChonkDecoderBlock
+
+    # Verify L1 circular-buffer budgets leave well over 256 KiB free per core.
+    assert bh_wide_read_norm.worker_cb_bytes(1) == 39_936
+    assert bh_wide_read_norm.worker_cb_bytes(2) == 58_368
+    assert bh_wide_read_norm.rms_cb_bytes(6) == 48_128
+    assert bh_wide_read_norm.worker_cb_bytes(2) + bh_wide_read_norm.MIN_FREE_L1 <= bh_wide_read_norm.L1_CAPACITY
+    assert bh_wide_read_norm.rms_cb_bytes(8) + bh_wide_read_norm.MIN_FREE_L1 <= bh_wide_read_norm.L1_CAPACITY
+
+    # Verify kernel source inlining for every role.
+    for role in (
+        "WIDE_RN_WORKER_READ",
+        "WIDE_RN_WORKER_WRITE",
+        "WIDE_RN_WORKER_COMPUTE",
+        "WIDE_RN_RMS_READ",
+        "WIDE_RN_RMS_WRITE",
+        "WIDE_RN_RMS_COMPUTE",
+    ):
+        src = bh_wide_read_norm._source(role)
+        assert f"#define {role} 1" in src
+        assert "#pragma once" not in src
+        assert '#include "bh_wide_read_norm.h"' not in src
+        assert '#include "dense_ops.h"' not in src
+        assert '#include "strata_store_done.h"' not in src
+
+    # Switch off (default): read_normed and read_normed_pair use the old path only.
+    ttnn = Mock()
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.delenv("STRATA_NEMO_WIDE_NORM", raising=False)
+    monkeypatch.delenv("STRATA_FUSED_WIDE", raising=False)
+    fused = Mock()
+    monkeypatch.setattr(bh_wide_read_norm, "wide_read_norm", fused)
+    norm_mock = Mock(side_effect=["out0", "out1", "out2"])
+    monkeypatch.setattr(tp4, "fast_rms_norm", norm_mock)
+
+    op0 = BlackholeWideReadout(torch.zeros(3))
+    op1 = BlackholeWideReadout(torch.ones(3))
+    streams = ["s0", "s1", "s2"]
+    assert op0.read_normed(streams, "w0", 1e-5) == "out0"
+    assert op0.read_normed_pair(streams, "w0", op1, "w1", 1e-5) == ("out1", "out2")
+    fused.assert_not_called()
+    assert norm_mock.call_count == 3
+
+    # Switch on: read_normed uses 1 branch, read_normed_pair uses 2 branches.
+    monkeypatch.setenv("STRATA_NEMO_WIDE_NORM", "1")
+    fused.side_effect = [("f0",), ("f1", "f2"), None, None, None]
+    assert op0.read_normed(streams, "w0", 1e-5) == "f0"
+    assert op0.read_normed_pair(streams, "w0", op1, "w1", 1e-5) == ("f1", "f2")
+    assert fused.call_args_list[0].args == (streams, ((op0.read_w, "w0"),), 1e-5)
+    assert fused.call_args_list[1].args == (streams, ((op0.read_w, "w0"), (op1.read_w, "w1")), 1e-5)
+
+    # Ineligible (returns None): falls back cleanly to old path.
+    norm_mock.side_effect = ["fb0", "fb1"]
+    assert op0.read_normed_pair(streams, "w0", op1, "w1", 1e-5) == ("fb0", "fb1")
+
+    # Decoder block routes MoE pre-attention through read_normed_pair.
+    blk = object.__new__(NemoChonkDecoderBlock)
+    blk.ffn_type = "moe"
+    blk.mixer_type = "gdp"
+    blk.eps = 1e-5
+    blk.attn_norm = "an"
+    blk.sc_norm = "sn"
+    blk.ffn_norm = "fn"
+    blk.attn_wr = Mock()
+    blk.attn_wr.read_normed_pair.return_value = ("x_attn", "sc")
+    blk.attn_wr.write.return_value = ["s0'", "s1'", "s2'"]
+    blk.sc_readout = "sc_r"
+    blk.mixer = SimpleNamespace(decode=lambda x: "y_attn")
+    blk.ffn_wr = Mock()
+    blk.ffn_wr.read_normed.return_value = "x_ffn"
+    blk.ffn_wr.write.return_value = ["s0''", "s1''", "s2''"]
+    blk.ffn = SimpleNamespace(decode=lambda x, sc: "y_ffn")
+    out_streams = blk.decode(streams, "pos")
+    assert out_streams == ["s0''", "s1''", "s2''"]
+    blk.attn_wr.read_normed_pair.assert_called_once_with(streams, "an", "sc_r", "sn", 1e-5)
+    blk.ffn_wr.read_normed.assert_called_once_with(["s0'", "s1'", "s2'"], "fn", 1e-5)
