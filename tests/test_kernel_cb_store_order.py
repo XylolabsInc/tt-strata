@@ -16,6 +16,7 @@ PACKER_FILES = {
     "bh_gated_add_pack_compute.cpp",
     "bh_clamped_swiglu_compute.cpp",
     "bh_gdn_gates_sfpu_compute.cpp",
+    "bh_gdp_step_compute.cpp",
     "bh_glm53_stream_prepare_compute.cpp",
     "bh_kda_1pass_compute.cpp",
     "bh_kda_gnorm_compute.cpp",
@@ -353,6 +354,18 @@ EXCEPTIONS = {
             "cb_push_back(cb_dt,1)",
             "cb_push_back(cb_an,1)",
         )),
+    ),
+    "bh_gdp_step_reader.cpp": (
+        (NOC, (
+            "cb_push_back(cb_const,1u)",
+            "cb_push_back(cb_qscale,1u)",
+            "cb_push_back(cb_tap,4u)",
+            "cb_push_back(cb_gate,2u)",
+            "cb_push_back(cb_norm_w,2u)",
+        )),
+    ),
+    "bh_gdp_step_writer.cpp": (
+        (NOC, ("cb_push_back(cb_s0,8u)",)),
     ),
     "bh_glm53_mhc_collapse.cpp": (
         (NOC, (

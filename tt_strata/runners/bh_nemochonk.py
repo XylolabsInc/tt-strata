@@ -677,19 +677,39 @@ class BlackholeGDP:
         bet_row = ttnn.slice(db, [0, 0, 0, self.dec_pad], [1, 1, 1, self.dec_pad + self.bet_pad])
         ttnn.deallocate(db)
 
-        # Causal depthwise conv1d (k=4) + SiLU + in-place ring shift
-        acc = ttnn.multiply(qkv_raw, self.conv_taps[self.conv_k - 1])
-        for j in range(self.conv_k - 1):
-            term = ttnn.multiply(self.conv_ring[j], self.conv_taps[j])
-            nxt = ttnn.add(acc, term); ttnn.deallocate(acc); ttnn.deallocate(term); acc = nxt
-        for j in range(self.conv_k - 2):
-            ttnn.copy(self.conv_ring[j + 1], self.conv_ring[j])
-        ttnn.copy(qkv_raw, self.conv_ring[self.conv_k - 2])
-        ttnn.deallocate(qkv_raw)
-        qkv_c = ttnn.silu(acc); ttnn.deallocate(acc)
+        use_fused = False
+        if os.environ.get("STRATA_FUSED_GDP") == "1":
+            from tt_strata.kernels import bh_gdp_step
 
-        o_flat = self._recurrence_one(qkv_c, gate_row, dec_row, bet_row)
-        ttnn.deallocate(qkv_c); ttnn.deallocate(gate_row); ttnn.deallocate(dec_row); ttnn.deallocate(bet_row)
+            use_fused = bh_gdp_step.eligible(
+                qkv_raw, gate_row, dec_row, bet_row, self.conv_ring, self.state,
+                self.conv_taps, self.neg_exp_a, self.dt_bias, self.o_norm_w,
+                n_heads=self.H_loc, qk_hd=self.Dk, v_hd=self.Dv, n_u=self.U, conv_k=self.conv_k,
+            )
+        if use_fused:
+            o_flat = bh_gdp_step.gdp_decode_step(
+                qkv_raw, gate_row, dec_row, bet_row,
+                self.conv_ring, self.state, self.conv_taps,
+                self.neg_exp_a, self.dt_bias, self.o_norm_w,
+                n_heads=self.H_loc, qk_hd=self.Dk, v_hd=self.Dv, n_u=self.U,
+                decay_lower_bound=self.decay_lb, eps=self.eps,
+            )
+            ttnn.deallocate(qkv_raw); ttnn.deallocate(gate_row)
+            ttnn.deallocate(dec_row); ttnn.deallocate(bet_row)
+        else:
+            # Causal depthwise conv1d (k=4) + SiLU + in-place ring shift
+            acc = ttnn.multiply(qkv_raw, self.conv_taps[self.conv_k - 1])
+            for j in range(self.conv_k - 1):
+                term = ttnn.multiply(self.conv_ring[j], self.conv_taps[j])
+                nxt = ttnn.add(acc, term); ttnn.deallocate(acc); ttnn.deallocate(term); acc = nxt
+            for j in range(self.conv_k - 2):
+                ttnn.copy(self.conv_ring[j + 1], self.conv_ring[j])
+            ttnn.copy(qkv_raw, self.conv_ring[self.conv_k - 2])
+            ttnn.deallocate(qkv_raw)
+            qkv_c = ttnn.silu(acc); ttnn.deallocate(acc)
+
+            o_flat = self._recurrence_one(qkv_c, gate_row, dec_row, bet_row)
+            ttnn.deallocate(qkv_c); ttnn.deallocate(gate_row); ttnn.deallocate(dec_row); ttnn.deallocate(bet_row)
 
         y_part = tp4.local_linear(o_flat, self.w_o, fid, mc=out_mc)
         ttnn.deallocate(o_flat)

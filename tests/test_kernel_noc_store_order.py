@@ -162,6 +162,18 @@ EXCEPTIONS = {
             "noc_async_write_page(0,beta_acc,get_read_ptr(cb_beta))",
         )),
     ),
+    "bh_gdp_step_reader.cpp": (
+        (NOC_READ, (
+            "noc_async_write(src128,na,64u)",
+            "noc_async_write(src128+64u,na+512u,64u)",
+        )),
+    ),
+    "bh_gdp_step_writer.cpp": (
+        (PACKER, (
+            "noc_async_write_page(h*8u+t,s_acc,sn_ptr+t*FP32_TILE)",
+            "noc_async_write_page(h*2u+vt,o_acc,out_ptr+vt*BF_TILE)",
+        )),
+    ),
     "bh_glm53_mhc_collapse.cpp": (
         ("The corresponding NoC write barrier has already completed the transfer.", (
             "noc_semaphore_inc(get_noc_addr(c0_x,c0_y,gather_sem_addr),1u)",
