@@ -32,7 +32,7 @@ from tt_strata.kernels.upload_check import checks_uploads
 from tt_strata.kernels import ccl, mckp_dispatch
 from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
-from . import paths as _paths, server_stop
+from . import kept_trace, paths as _paths, server_stop
 from .compressed_decode import DecodeTraceError
 from .decode_options import enable_measured
 from .expert_sharding import expert_dims as _expert_dims, resolve_expert_sharding as _resolve_expert_sharding
@@ -557,7 +557,7 @@ class Glm53StageHost:
 
     def reset_states(self):
         import ttnn
-        self.release_trace()
+        kept_trace.before_prompt(self)
         for lay in self.layers.values():
             if not lay.is_mla:
                 zs = ttnn.zeros_like(lay.attn.state); ttnn.copy(zs, lay.attn.state); ttnn.deallocate(zs)
@@ -612,7 +612,7 @@ class Glm53StageHost:
         import ttnn
         from tensix_runner import ops
 
-        self.release_trace()
+        kept_trace.before_prompt(self)
         *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq)
         if earlier and not (self.has_embed and self.has_head):
             start, n = 0, len(tokens)
@@ -737,6 +737,7 @@ class Glm53StageHost:
             return res, dumps
 
         if self.use_trace and not self._trace_failed:
+            kept_trace.before_step(self)
             if self._trace is None:
                 try:
                     self._trace_in = list(self._decode_inputs(token, pos, hyper_host_bf16, device=True))
@@ -746,6 +747,7 @@ class Glm53StageHost:
                     self._trace = tid
                     try: self._trace_out = self._decode_body(*self._trace_in)
                     finally: ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    kept_trace.recorded(self)
                     return res, {}
                 except Exception as exc:
                     self._trace_failed = True

@@ -32,7 +32,7 @@ from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels import ccl
 from ..kernels.host_memory import WeightsFile
 from ..kernels.q8_embedding import PackedEmbedding, packed_embedding_pair, read_embedding, unpack_embedding, unpack_q8_g32
-from . import paths as _paths, server_stop, server_warmup
+from . import kept_trace, paths as _paths, server_stop, server_warmup
 from .chat_requests import (
     REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens,
     request_messages, request_thinking, template_ids, template_options, validate_tools,
@@ -528,7 +528,7 @@ class Ling32FlashHost:
         print(f"  [LING32-FLASH READY {len(self.layer_ids)}L in {time.perf_counter()-t0:.1f}s] dram={dram_usage_summary(dev)}", flush=True)
 
     def reset(self):
-        self.release_trace()
+        kept_trace.before_prompt(self)
         for lid in self.layer_ids:
             self.layers[lid].reset()
 
@@ -612,7 +612,7 @@ class Ling32FlashHost:
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
-        self.release_trace()
+        kept_trace.before_prompt(self)
         *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq, self.pieces)
         for first, count, rows in earlier:
             ttnn.deallocate(self._prefill_layers(self._embed_piece(tokens[first:first + count], rows), count, first, rows))
@@ -681,6 +681,7 @@ class Ling32FlashHost:
     def decode(self, token: int, pos: int) -> int:
         import ttnn
         if self.use_trace and not self._trace_failed:
+            kept_trace.before_step(self)
             if self._trace is None:
                 try:
                     self._trace_in = [self._make_ids([token], device=True), *self._position(pos, device=True)]
@@ -703,6 +704,7 @@ class Ling32FlashHost:
                             self._trace_out = self._decode_body(*self._trace_in)
                         finally:
                             ttnn.end_trace_capture(self.device, self._trace, cq_id=0)
+                    kept_trace.recorded(self)
                 except Exception as exc:
                     if ttnn.is_trace_capture_active(self.device):
                         raise DecodeTraceError("decode trace did not finish recording") from exc
@@ -804,7 +806,7 @@ def _serve_openai(host: Ling32FlashHost, tok, eos_ids: set[int], model_name: str
                 max_new = completion_budget(len(pids), host.max_seq, max_new)
             except request_errors as exc:
                 return self._send(400, {"error": str(exc)})
-            with self.server.trace_request(lock, DecodeTraceError, release=host.release_trace) as ready:
+            with self.server.trace_request(lock, DecodeTraceError, release=lambda: kept_trace.after_request(host)) as ready:
                 if ready:
                     generated, times_ms, prefill_s = _generate(host, pids, max_new, eos_ids)
             if not ready:

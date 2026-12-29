@@ -34,7 +34,7 @@ from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels import ccl
 from ..kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
-from . import paths as _paths, server_stop
+from . import kept_trace, paths as _paths, server_stop
 from .decode_options import enable_measured
 from .prompt_pieces import attend_paged, one_row, prefill_rope, prompt_lengths, prompt_pieces, warm_up_steps
 from .trace_inputs import cached_decode_inputs
@@ -1761,7 +1761,7 @@ class Qwen38StageHost:
         import ttnn
         from tensix_runner import ops
 
-        self.release_trace()
+        kept_trace.before_prompt(self)
         *earlier, (start, n, t_pad) = prompt_pieces(len(tokens), self.max_seq)
         if earlier and (not (self.has_embed and self.has_head) or any(
             not isinstance(layer.mixer, (BlackholeQwen38GDN, BlackholeQwen38GatedAttnTP4))
@@ -1924,6 +1924,7 @@ class Qwen38StageHost:
         import ttnn
 
         if self.use_trace and not self._trace_failed:
+            kept_trace.before_step(self)
             if self._trace is None:
                 try:
                     self._trace_in = list(self._decode_inputs(token, pos, hyper_host_bf16, device=True))
@@ -1938,6 +1939,7 @@ class Qwen38StageHost:
                         self._trace_out = self._decode_body(*self._trace_in)
                     finally:
                         ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    kept_trace.recorded(self)
                     print(f"  [TRACE CAPTURED] L{self.layer_ids[0]}..{self.layer_ids[-1]} chips={self.chips}", flush=True)
                     return res
                 except Exception as e:

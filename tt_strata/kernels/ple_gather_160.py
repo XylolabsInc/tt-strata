@@ -206,14 +206,15 @@ class PleTable160:
             p2, p1 = int(prev_context[0]), int(prev_context[1])
         h = torch.zeros((1, 16), dtype=torch.int32)
         h[0, 0], h[0, 1], h[0, 2] = p2, p1, self.eos_token_id
-        if self.history is not None:
-            ttnn.deallocate(self.history)
         is_mesh = hasattr(self.device, "get_num_devices") and int(self.device.get_num_devices()) > 1
-        self.history = ttnn.from_torch(
-            h, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        host = ttnn.from_torch(
+            h, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
             **({"mesh_mapper": ttnn.ReplicateTensorToMesh(self.device)} if is_mesh else {}),
         )
+        if self.history is None:
+            self.history = ttnn.to_device(host, self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:  # a recorded decode step keeps the address
+            ttnn.copy_host_to_device_tensor(host, self.history)
 
     def _run(self, ids_or_tok, n_tok: int, hash_mode: int):
         ttnn = _ttnn()
