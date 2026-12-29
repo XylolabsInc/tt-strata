@@ -17,7 +17,7 @@ with Python 3.12) and SFPI 7.96.0 in `ttnn`'s `runtime/` directory.
 
 A standard Linux x86-64 wheel build with a C compiler packages `libstrata_trit.so` alongside the five-trit module. The vector kernels are on by default for packs with five-trit experts. `STRATA_TRIT_SFPU=0` keeps the stock path. An optional `STRATA_TRIT_HOST_LIB` points to a separately built copy.
 
-A build without a compiler produces a portable wheel. When the helper is unavailable, the loader emits one warning and converts the active layer in memory with NumPy. Startup uses the installed files and the existing store and requires no compiler or writable conversion directory.
+An editable install, a source tree and a wheel built without a compiler don't contain the library. There the loader compiles it on first use into `~/.cache/tt-strata/host` (`TT_STRATA_CACHE` moves the folder) and reuses it on later starts. Without a C compiler or a writable cache folder the loader warns once and converts each layer in memory with NumPy, which can make a start take over an hour.
 
 ## Layout conventions
 

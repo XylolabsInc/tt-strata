@@ -11,6 +11,9 @@ import json
 import logging
 import os
 import re
+import shlex
+import subprocess
+import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -30,6 +33,7 @@ from tt_strata.format.tensix_format import (
 from tt_strata.kernels import weight_sums
 from tt_strata.kernels._source import _cb_overrides
 from tt_strata.kernels.strata_moe_tp4i import align64, bank_blob_lengths
+from tt_strata.runners import paths
 
 DEFAULT_TRIT_SFPU = "1"
 CODEC_S15_5TRIT_T = 5
@@ -173,9 +177,37 @@ def _warn_numpy():
     _LOG.warning("Five-trit native converter unavailable. Using the slower NumPy converter.")
 
 
+@cache
+def _build():
+    """Compile the converter into the cache folder once per source and compiler. Returns its path, or "" if that fails."""
+    source = Path(__file__).parents[1] / "cpp/v2/trit_gu.cpp"
+    try:
+        command = [*shlex.split(os.environ.get("CC", "cc")), "-O3", "-std=c11", "-shared", "-fPIC", "-DSTRATA_TRIT_HOST"]
+        key = hashlib.sha256("\0".join([*command, *os.uname()[::4]]).encode() + source.read_bytes()).hexdigest()[:16]
+        folder = Path(paths.default_cache_dir("host"))
+        library = folder / f"libstrata_trit-{key}.so"
+        if _native(str(library)) is None:
+            folder.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".trit-", dir=folder) as work:
+                built = Path(work) / library.name
+                subprocess.run([*command, "-x", "c", str(source), "-o", str(built)],
+                               check=True, timeout=120, capture_output=True, text=True)
+                os.replace(built, library)
+            _native.cache_clear()
+        return str(library)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        _LOG.warning("Could not compile the five-trit converter: %s", (getattr(exc, "stderr", None) or str(exc)).strip())
+        return ""
+
+
 def _converter():
+    """The library named by STRATA_TRIT_HOST_LIB, else the one in the wheel, else one compiled on first use."""
+    named = os.environ.get("STRATA_TRIT_HOST_LIB")
     packaged = Path(__file__).with_name("libstrata_trit.so")
-    native = _native(os.environ.get("STRATA_TRIT_HOST_LIB", str(packaged)))
+    if named is not None:
+        native = _native(named)
+    else:
+        native = (packaged.exists() and _native(str(packaged))) or _native(_build())
     if native is None:
         _warn_numpy()
     return native

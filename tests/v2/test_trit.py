@@ -283,7 +283,7 @@ def test_prepare_falls_back_as_one_layer_if_down_fails(tmp_path, expert_image, m
         return real_convert(self, *args)
 
     monkeypatch.setattr(trit.Matrix, "convert", fail_down)
-    monkeypatch.setattr(trit, "_native", lambda _: None)
+    monkeypatch.setattr(trit, "_converter", lambda: None)
     result, status = trit.prepare(tmp_path / "absent.mckp", manifest, ep, arrays, core_slices,
                                   dn_cpb=4, appended=False)
     assert all(a is b for a, b in zip(arrays, result))
@@ -301,17 +301,56 @@ def test_prepare_falls_back_for_offsets_or_declarations(tmp_path, expert_image):
         assert reason in status["trit_fallback"]
 
 
-def test_converter_discovers_the_packaged_helper(monkeypatch):
+@pytest.fixture
+def source_tree(tmp_path, monkeypatch):
+    """A package folder without the library, and an empty cache folder."""
+    package = tmp_path / "kernels"
+    (package / "v2").mkdir(parents=True)
+    (package / "cpp").symlink_to(Path(trit.__file__).parents[1] / "cpp")
+    monkeypatch.setattr(trit, "__file__", str(package / "v2/trit.py"))
     monkeypatch.delenv("STRATA_TRIT_HOST_LIB", raising=False)
-    seen = []
+    monkeypatch.setenv("TT_STRATA_CACHE", str(tmp_path / "cache"))
+    memos = (trit._build, trit._native, trit._warn_numpy)
+    for cached in memos:
+        cached.cache_clear()
+    yield package
+    for cached in memos:
+        cached.cache_clear()
 
-    def load(path):
-        seen.append(Path(path))
-        return load
 
-    monkeypatch.setattr(trit, "_native", load)
-    assert trit._converter() is load
-    assert seen == [Path(trit.__file__).with_name("libstrata_trit.so")]
+def test_converter_prefers_the_packaged_helper(source_tree, native_library, monkeypatch):
+    (source_tree / "v2/libstrata_trit.so").write_bytes(native_library.read_bytes())
+    monkeypatch.setattr(trit, "_build", lambda: pytest.fail("compiled although the wheel has the library"))
+    assert trit._converter() is not None
+
+
+def test_converter_is_compiled_once_into_the_cache(source_tree, tmp_path, monkeypatch):
+    raw = source_tiles(40, 3)
+    first = trit.transpose(raw)
+    assert trit._converter() is not None
+    assert [p.suffix for p in (tmp_path / "cache/host").iterdir()] == [".so"]
+    trit._build.cache_clear()
+    trit._native.cache_clear()
+    monkeypatch.setattr(trit.subprocess, "run", lambda *a, **k: pytest.fail("compiled a second time"))
+    assert np.array_equal(trit.transpose(raw), first)
+    monkeypatch.setenv("STRATA_TRIT_HOST_LIB", "")
+    assert trit._converter() is None
+    assert np.array_equal(trit.transpose(raw), first)
+
+
+@pytest.mark.parametrize("compiler", ["no-such-compiler", "false", "'"])
+def test_without_a_compiler_numpy_converts(source_tree, monkeypatch, caplog, compiler):
+    monkeypatch.setenv("CC", compiler)
+    raw = source_tiles(40, 1)
+    pages = trit.transpose(raw)
+    assert trit._converter() is None
+    assert np.array_equal(trit.inverse(40, 1, pages), raw)
+    assert caplog.text.count("Could not compile") == caplog.text.count("slower NumPy") == 1
+
+
+def test_an_unwritable_cache_falls_back(source_tree, tmp_path, monkeypatch):
+    (tmp_path / "cache").write_text("a file")
+    assert trit._converter() is None
 
 
 def test_numpy_converter_warns_once(tmp_path, monkeypatch, caplog):
