@@ -110,7 +110,7 @@ NemoChonk-Flash splits every expert over the four chips, so all four work on eac
 | GLM-5.3-Flash | `pack_glm53_mckp` | `glm53_runner` | none |
 | hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | [bundle](https://huggingface.co/Xylolabs/hydra-1-flash-Strata-tt-model) |
 | Mistral 5 Flash Preview (NemoChonk-Flash-422B-A24B-Preview) | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile balanced` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
-| Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview) | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Strata-tt-model) |
+| Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview) | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-tt-model) |
 | DeepSeek-V4.1-Flash-1214 | `pack_deepseek_v41` | `deepseek_v41_runner` | none |
 | INTELLECT-4 | `pack_intellect4` | `intellect4_runner` | none |
 | Muse-Glimmer-1.5-30B | `pack_muse_glimmer` | `glimmer_runner` | [4-bit bundle](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-tt-model) for `tensix-runner` |
