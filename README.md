@@ -94,12 +94,7 @@ These options shorten a decode step; the output tokens stay the same. Together t
 | `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash with `STRATA_MOE_SHARDING=ep` |
 | `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |
 
-The defaults apply on four chips when a runner starts from the command line, with `python -m tt_strata.runners.NAME` or `tt-strata-wave2-run`. Set a variable to `0` to turn its option off. Both NemoChonk bundles start the runner this way, so they use the options. The hydra-1-flash bundle starts its own server, which leaves `STRATA_PACK_DECODE_CCL` and `STRATA_REUSE_TRACE_INPUTS` off, and the speeds on its page were measured without them. With both on, it decodes about 2% faster and gives the same text:
-
-```sh
-export STRATA_PACK_DECODE_CCL=1 STRATA_REUSE_TRACE_INPUTS=1
-tt-model serve Xylolabs/hydra-1-flash-Strata-tt-model --port 20000
-```
+The defaults apply on four chips when a runner starts from the command line, with `python -m tt_strata.runners.NAME` or `tt-strata-wave2-run`. Set a variable to `0` to turn its option off. Both NemoChonk bundles start the runner this way, so they use the options. The hydra-1-flash bundle has its own server; its `run.sh` turns on `STRATA_PACK_DECODE_CCL` and `STRATA_REUSE_TRACE_INPUTS`.
 
 Packed gather requires `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`, which the NemoChonk and Devstral-2 runners both set by default, along with `STRATA_CCL_LINKS=2` (on four chips) and `TENSIX_DECODE_PROGRAM=fast`.
 
