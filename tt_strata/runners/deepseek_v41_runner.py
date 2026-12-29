@@ -582,7 +582,10 @@ class BlackholePipelinedMHC:
             path_in_use("STRATA_DS_FAST_STREAMS")
             from tt_strata.kernels import bh_fast_aux
 
-            use_fpu = os.environ.get("STRATA_SINKHORN_FPU", "1") == "1"
+            # The scalar reduction keeps FP32. Through the matrix unit the partial sums lose 13 mantissa bits.
+            use_fpu = os.environ.get("STRATA_SINKHORN_FPU", "0") == "1"
+            if use_fpu:
+                path_in_use("STRATA_SINKHORN_FPU")
             return bh_fast_aux.mhc_proj_sinkhorn(
                 hyper_4xh, m.fn_t, m.params_rm,
                 iters=m.iters, rms_eps=m.rms_eps, hc_eps=m.hc_eps, hc=m.hc,
