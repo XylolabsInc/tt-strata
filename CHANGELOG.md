@@ -20,8 +20,9 @@
   prompts are read 3 % slower. It rounds differently, so some tokens change.
   `STRATA_FL_MODE=opt` goes back. Use it when a prompt gets fewer than about 36 answer
   tokens per 512 prompt tokens.
-- Keep all mantissa bits in the fused router of GLM-5.3-Flash and hydra-1-flash.
-  `STRATA_ROUTER_FULL_BITS=0` goes back to the copy that keeps ten of them.
+- Keep all mantissa bits in the fused router of hydra-1-flash.
+  `STRATA_ROUTER_FULL_BITS=0` goes back to the copy that keeps ten of them, `=1` turns it
+  on for GLM-5.3-Flash.
 - Wait for both routes of a four-chip gather. On a ring, `ttnn.all_gather` (TT-NN
   0.83) signals completion on one of its two routes, so the next op could read a
   row before all of it had arrived. Gathers now use `all_gather_async` there.

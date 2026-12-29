@@ -901,6 +901,8 @@ def main():
     from tokenizers import Tokenizer
 
     model_name = _resolve_model_name(store, args.model_name)
+    if (_store_source_repo(store) or GLM53_REPO) == GLM53_REPO:  # only hydra-1-flash, which shares this runner, was measured with all bits
+        os.environ.setdefault("STRATA_ROUTER_FULL_BITS", "0")
     tok = Tokenizer.from_file(str(store / "tokenizer.json"))
     if args.prompt_ids_json is None:
         prompt_ids = tok.encode(args.prompt, add_special_tokens=False).ids
