@@ -16,6 +16,10 @@
 - Spread the gate and up products of all experts over every worker on
   Ling-3.2-flash and DeepSeek-V4.1-Flash. 10 % and 3 to 4 % more tokens per second, same tokens.
   `STRATA_GU_SPREAD=0` goes back, `=1` turns it on for other models.
+- Run all dense products of Ling-3.2-flash on the fast kernel. 6 % more tokens per second,
+  prompts are read 3 % slower. It rounds differently, so some tokens change.
+  `STRATA_FL_MODE=opt` goes back. Use it when a prompt gets fewer than about 36 answer
+  tokens per 512 prompt tokens.
 - Keep all mantissa bits in the fused router of GLM-5.3-Flash and hydra-1-flash.
   `STRATA_ROUTER_FULL_BITS=0` goes back to the copy that keeps ten of them.
 - Wait for both routes of a four-chip gather. On a ring, `ttnn.all_gather` (TT-NN

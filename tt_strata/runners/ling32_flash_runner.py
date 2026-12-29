@@ -474,6 +474,7 @@ class Ling32FlashHost:
 
         os.environ.setdefault("STRATA_KDA_FUSE_ALL", "1")
         os.environ.setdefault("STRATA_KDA_FMT", "bfp4")
+        os.environ.setdefault("STRATA_FL_MODE", "all")  # 6 % faster decode for 3 % slower prompts; "opt" for long prompts with short answers
         _check_prompt_piece()
 
         self.store = store

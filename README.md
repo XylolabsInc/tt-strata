@@ -84,7 +84,7 @@ The runner checks live worker L1 and the separate linked configuration on the fi
 
 ### Decode options
 
-These options shorten a decode step; the output tokens stay the same. Together they make decode up to 30% faster (NemoChonk-Nano at 4,096 tokens).
+These options shorten a decode step; the output tokens stay the same, except with `STRATA_FL_MODE`. Together they make decode up to 30% faster (NemoChonk-Nano at 4,096 tokens).
 
 | Variable | What it does | On by default in the runners for |
 |---|---|---|
@@ -93,6 +93,7 @@ These options shorten a decode step; the output tokens stay the same. Together t
 | `STRATA_TILE_GDP`, `STRATA_DSA_ROW_IO`, `STRATA_FUSED_WIDE` | keep GDP heads in tiles, read only the score rows for the sparse mask, and fuse the three-stream residual | NemoChonk |
 | `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash with `STRATA_MOE_SHARDING=ep` |
 | `STRATA_GU_SPREAD` | spreads the gate and up products of all experts over every worker core | Ling-3.2-flash, DeepSeek-V4.1-Flash |
+| `STRATA_FL_MODE=all` | runs all dense products on the fast kernel, which rounds differently, so some tokens change; reads prompts 3 % slower; `opt` turns it off | Ling-3.2-flash |
 | `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |
 
 The defaults apply on four chips when a runner starts from the command line, with `python -m tt_strata.runners.NAME` or `tt-strata-wave2-run`. Set a variable to `0` to turn its option off. Both NemoChonk bundles start the runner this way, so they use the options. The hydra-1-flash bundle has its own server; its `run.sh` turns on `STRATA_PACK_DECODE_CCL` and `STRATA_REUSE_TRACE_INPUTS`.
