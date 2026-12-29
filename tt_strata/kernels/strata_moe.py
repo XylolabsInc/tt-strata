@@ -60,8 +60,9 @@ _H128_DEV: Dict[int, object] = {}
 _ROW_SPLIT_XY: Dict[tuple, object] = {}
 
 
-# (H, I) of the models that ran faster on the chips with STRATA_GU_SPREAD, with the same tokens: Ling-3.2-flash.
-SPREAD_SHAPES = {(4096, 1280)}
+# (H, I) of the models that ran faster on the chips with STRATA_GU_SPREAD, with the same tokens: Ling-3.2-flash and
+# DeepSeek-V4.1-Flash.
+SPREAD_SHAPES = {(4096, 1280), (5120, 2304)}
 
 
 def _kernel_text(filename: str) -> str:

@@ -14,7 +14,7 @@
   the disk again. `python -m tt_strata.packers.weight_sums STORE` writes the list.
   Packs without it load as before, with a note.
 - Spread the gate and up products of all experts over every worker on
-  Ling-3.2-flash. Ten percent more tokens per second, same tokens.
+  Ling-3.2-flash and DeepSeek-V4.1-Flash. 10 % and 3 to 4 % more tokens per second, same tokens.
   `STRATA_GU_SPREAD=0` goes back, `=1` turns it on for other models.
 - Keep all mantissa bits in the fused router of GLM-5.3-Flash and hydra-1-flash.
   `STRATA_ROUTER_FULL_BITS=0` goes back to the copy that keeps ten of them.
