@@ -362,7 +362,7 @@ __attribute__((noinline)) void read_columns(
 // @trit {"kernel":"gu","name":"reader_legacy_buffer","left":"\n","right":"    for (uint32_t u = 0; u < n_units; ++u) {\n","size":51,"sha256":"73d29ddbc5c5c7f6c58fd545ca5d3e9e701e7b311a592c68aaa5ec330cf6984c"}
 // @end-trit
 
-// @trit {"kernel":"gu","name":"reader_codecs","left":"\n","right":"            load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);\n","size":3608,"sha256":"9108584c93578a6bfb215850b2628464b7d4df583e57413b9d40c20878d1e3b0"}
+// @trit {"kernel":"gu","name":"reader_codecs","left":"\n","right":"            load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);\n","size":3754,"sha256":"ea834a1b8e4ddeef8a61351896227981e44a49d7aa74318a60f9f9870bf7dbf5"}
         if (codec == strata_trit::CODEC_S15_5TRIT_T) {
             load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
             for (uint32_t pass = 0; pass < NP; ++pass) {
@@ -379,7 +379,7 @@ __attribute__((noinline)) void read_columns(
 // @trit {"kernel":"gu","name":"writer_legacy_buffer","left":"\n","right":"    const uint32_t stages[2] = {stage0_l1, stage1_l1};\n","size":53,"sha256":"ef0f4bfcafd2fe00c4de0a6cab8c0fa0bb39ed71f0946519de6393c506028b03"}
 // @end-trit
 
-// @trit {"kernel":"gu","name":"writer_legacy_io","left":"\n","right":"        cb_wait_front(cb_out, OUT_STEP);\n","size":3282,"sha256":"c9fc10b52b4714f8fc40ae9cd7eddf12af6046143a7c4fd52b5c1e8305534db5"}
+// @trit {"kernel":"gu","name":"writer_legacy_io","left":"\n","right":"        cb_wait_front(cb_out, OUT_STEP);\n","size":3461,"sha256":"94ab8e2c2a708bd7bca936dae104f2a387cbb557c155f30cda801957f2057c16"}
 // @end-trit
 
 // @trit {"kernel":"gu","name":"compute_support","left":"#include \"strata_compat.h\"\n","right":"#include \"api/compute/eltwise_unary/eltwise_unary.h\"\n","size":0}

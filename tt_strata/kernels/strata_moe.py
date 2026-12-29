@@ -211,6 +211,29 @@ def _row_split_xy_table(device, coords: Sequence[ttnn.CoreCoord]):
     return tbl
 
 
+def _place_spread(device, banks: int, workers: int) -> List[Tuple[ttnn.CoreCoord, int]]:
+    g = device.compute_with_storage_grid_size()
+    try:
+        best = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)
+    except (RuntimeError, AttributeError):
+        best = None
+    if best is None or len(best) < banks:
+        return [(ttnn.CoreCoord(i % g.x, i // g.x), i * banks // workers) for i in range(workers)]
+
+    free = {(x, y) for x in range(g.x) for y in range(g.y)}
+    per_bank = [[] for _ in range(banks)]
+    limits = [(b * workers + banks - 1) // banks for b in range(banks + 1)]
+    for j in range((workers + banks - 1) // banks):
+        for b in range(banks):
+            if j >= limits[b + 1] - limits[b]:
+                continue
+            origin = best[b]
+            x, y = min(free, key=lambda f: (abs(f[0] - origin.x) + abs(f[1] - origin.y), f[1], f[0]))
+            free.remove((x, y))
+            per_bank[b].append(ttnn.CoreCoord(x, y))
+    return [(core, b) for b, cores in enumerate(per_bank) for core in cores]
+
+
 def _fwht_work_x(device, n_blocks: int) -> List[Tuple[ttnn.CoreCoord, int, int]]:
     g = device.compute_with_storage_grid_size()
     ncores = min(n_blocks, g.x * g.y)
@@ -933,8 +956,8 @@ def gate_up(
     nc = 6
     np_cnt = ((kt // gt) + 31) // 32
     g_sz = dev.compute_with_storage_grid_size()
-    grid_cores = int(g_sz.x) * int(g_sz.y)
-    max_exp_cpb = max(1, grid_cores // (banks * gu_ps))
+    workers = int(g_sz.x) * int(g_sz.y)
+    max_exp_cpb = max(1, workers // (banks * gu_ps))
     from tt_strata.kernels.strata_moe_tp4i import (
         GU_ROW_SPLIT_MAX_WORKERS,
         gu_row_split_eligible,
@@ -944,13 +967,13 @@ def gate_up(
         gu_row_split_enabled()
         and "gu" not in P.get("trit_parts", ())
         and gu_row_split_eligible(
-            H, I, k, banks, gu_ps, mode, grid_cores=grid_cores, group_size=gt * TILE
+            H, I, k, banks, gu_ps, mode, grid_cores=workers, group_size=gt * TILE
         )
     )
     rs_work = None
     xy_table = None
     if row_split:
-        n_workers = min(grid_cores, GU_ROW_SPLIT_MAX_WORKERS)
+        n_workers = min(workers, GU_ROW_SPLIT_MAX_WORKERS)
         rs_work = _place_row_split_cores(dev, banks, n_workers)
         xy_table = _row_split_xy_table(dev, [c for c, _ in rs_work])
         if xy_table is None:
@@ -972,6 +995,19 @@ def gate_up(
     lim_bits = 0 if (swiglu_limit is None or float(swiglu_limit) <= 0.0) else struct.unpack("<I", struct.pack("<f", float(swiglu_limit)))[0]
     two_inv_lim_bits = 0 if lim_bits == 0 else struct.unpack("<I", struct.pack("<f", 2.0 / float(swiglu_limit)))[0]
     total_cpb = gu_ps * exp_cpb
+    # Share the column pairs of all local experts evenly between all workers. A unit holds at least one pair,
+    # so at most 16 pairs per worker fit the kernel's 16 units. KT=24 always computes a bank's two pairs together.
+    # A split layout always runs all k experts, so both schedules are known here. GLM's busiest worker has two pairs in
+    # either one and would only get them in two units.
+    stock_peak = -(-k // exp_cpb) * -(-(-(-pairs // banks)) // gu_ps)
+    no_gain = P.get("sharding", "ep") == "tp4_i" and -(-pairs * k // workers) >= stock_peak
+    spread = (
+        os.environ.get("STRATA_GU_SPREAD", "0") == "1" and not row_split and not no_gain
+        and workers > banks * total_cpb and pairs * k <= 16 * workers and kt != 24
+    )
+    if spread:
+        path_in_use("STRATA_GU_SPREAD")
+    schedule = 2 if spread else int(balance)
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     h = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, k * I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     fidelity = _moe_fidelity()
@@ -1148,7 +1184,10 @@ def gate_up(
             raise
         return h
 
-    work = _place_cores(dev, banks, total_cpb)
+    if spread:
+        work = [(c, b, i, workers) for i, (c, b) in enumerate(_place_spread(dev, banks, workers))]
+    else:
+        work = [(c, b, *divmod(j, exp_cpb)) for c, b, j in _place_cores(dev, banks, total_cpb)]
     key = (
         "strata_gu_bh",
         str(fidelity),
@@ -1160,6 +1199,7 @@ def gate_up(
         k,
         exp_cpb,
         balance,
+        spread,
         gt,
         bool(ids32),
         lim_bits,
@@ -1171,11 +1211,20 @@ def gate_up(
         str(mc),
     )
 
+    def set_runtime_args(rd, wr):
+        gu_addr = P["gu"].buffer_address()
+        meta_addr = P["gu_meta"].buffer_address()
+        ids_addr = ids.buffer_address()
+        x_addr, w_addr, h_addr = x_rot.buffer_address(), w.buffer_address(), h.buffer_address()
+        for c, b, split, j_exp in work:
+            rd[c.x][c.y] = [x_addr, gu_addr, meta_addr, ids_addr, w_addr, b, split, j_exp, b & 3]
+            wr[c.x][c.y] = [h_addr, gu_addr, meta_addr, ids_addr, b, split, j_exp, b & 3]
+
     def build_program(fast_mode):
         cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
         prog = _PROGRAMS.get(cache_key)
         if prog is None:
-            cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+            cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _, _ in work])
             w4_pages = 2 * kw * nc  # 96
             w2_pages = 2 * kw * nc  # 96
             wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
@@ -1197,40 +1246,16 @@ def gate_up(
                 _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w2_pages),
                 _cb(cores, 16, ttnn.bfloat16, BF_TILE, 12),
             ]
-            ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, gt, int(balance)]
+            ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, gt, schedule]
             for t in (x_rot, ids, w, P["gu_meta"]):
                 ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-            ct_w = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id, int(balance)]
+            ct_w = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, act_mode_id, schedule]
             for t in (h, ids, P["gu_meta"]):
                 ct_w.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
             ct_c = [kt, kw, lim_bits, act_mode_id, two_inv_lim_bits, gt, int(clamp_after_silu)]
 
             rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-            for c, b, idx_in_bank in work:
-                ps = idx_in_bank // exp_cpb
-                j_exp = idx_in_bank % exp_cpb
-                vc = b & 3
-                rd[c.x][c.y] = [
-                    x_rot.buffer_address(),
-                    P["gu"].buffer_address(),
-                    P["gu_meta"].buffer_address(),
-                    ids.buffer_address(),
-                    w.buffer_address(),
-                    b,
-                    ps,
-                    j_exp,
-                    vc,
-                ]
-                wr[c.x][c.y] = [
-                    h.buffer_address(),
-                    P["gu"].buffer_address(),
-                    P["gu_meta"].buffer_address(),
-                    ids.buffer_address(),
-                    b,
-                    ps,
-                    j_exp,
-                    vc,
-                ]
+            set_runtime_args(rd, wr)
 
             prog = ttnn.ProgramDescriptor(
                 kernels=[
@@ -1269,32 +1294,7 @@ def gate_up(
             )
             _PROGRAMS[cache_key] = prog
         else:
-            rd, wr = prog.kernels[0].runtime_args, prog.kernels[1].runtime_args
-            for c, b, idx_in_bank in work:
-                ps = idx_in_bank // exp_cpb
-                j_exp = idx_in_bank % exp_cpb
-                vc = b & 3
-                rd[c.x][c.y] = [
-                    x_rot.buffer_address(),
-                    P["gu"].buffer_address(),
-                    P["gu_meta"].buffer_address(),
-                    ids.buffer_address(),
-                    w.buffer_address(),
-                    b,
-                    ps,
-                    j_exp,
-                    vc,
-                ]
-                wr[c.x][c.y] = [
-                    h.buffer_address(),
-                    P["gu"].buffer_address(),
-                    P["gu_meta"].buffer_address(),
-                    ids.buffer_address(),
-                    b,
-                    ps,
-                    j_exp,
-                    vc,
-                ]
+            set_runtime_args(prog.kernels[0].runtime_args, prog.kernels[1].runtime_args)
         return prog
 
     try:

@@ -488,6 +488,133 @@ inline uint32_t plan_row_split(
 }
 #endif
 
+constexpr uint32_t MAX_UNITS = 16;
+constexpr uint32_t SPREAD_META_BYTES = MAX_UNITS * 64u;
+constexpr uint32_t FIVE_TRIT_PAIR_BYTES = 2u * S15_5TRIT_DB;
+constexpr uint32_t FIVE_TRIT_PAIR_STRIDE = 448u;
+
+struct SpreadUnit {
+    uint32_t slot, bank, local_p0, pairs;
+};
+
+template <uint32_t K, uint32_t BANKS, uint32_t PAIRS>
+[[gnu::noinline]] uint32_t assign_spread(
+    const uint32_t* ids, uint32_t meta, uint32_t worker, uint32_t workers, SpreadUnit* units) {
+    constexpr uint32_t Q = PAIRS / BANKS, R = PAIRS % BANKS;
+    uint32_t slots[K], rotations[K], local = 0;
+    for (uint32_t s = 0; s < K; ++s) {
+        if (ids[s] == 0xFFFFu) continue;
+        const auto codec = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta + s * 64u);
+        if (codec == CODEC_SKIP) continue;
+        slots[local] = s;
+        rotations[local] = ids[s] % BANKS;
+        ++local;
+    }
+
+    const uint32_t total = local * PAIRS;
+    const uint32_t first = worker * total / workers;
+    const uint32_t last = (worker + 1u) * total / workers;
+    if (first == last) return 0;
+
+    // A unit has at least one pair and the host gives a worker at most 16 pairs.
+    uint32_t n = 0, end = 0;
+    for (uint32_t b = 0; b < BANKS; ++b) {
+        for (uint32_t j = 0; j < local; ++j) {
+            const uint32_t rank = b >= rotations[j] ? b - rotations[j] : b + BANKS - rotations[j];
+            const uint32_t start = end;
+            end += Q + (rank < R ? 1u : 0u);
+            uint32_t p = first > start ? first : start;
+            const uint32_t limit = last < end ? last : end;
+            while (p < limit) {
+                const uint32_t count = limit - p < 3u ? limit - p : 3u;
+                units[n++] = {slots[j], b, p - start, count};
+                p += count;
+            }
+            if (end >= last) return n;
+        }
+    }
+    return n;
+}
+
+template <uint32_t BANKS, typename Accessor>
+void read_spread_meta(
+    const uint32_t* ids, uint32_t bank, const SpreadUnit* units, uint32_t count, uint32_t fresh,
+    const Accessor& meta) {
+    for (uint32_t u = 0; u < count; ++u) {
+        if (units[u].bank != bank) {
+            noc_async_read_page(ids[units[u].slot] * BANKS + units[u].bank, meta, fresh + u * 64u);
+        }
+    }
+    if (count != 0u) noc_async_read_barrier();
+}
+
+// Legacy blobs are K-major inside each packed split. Gather the requested columns.
+template <uint32_t KT, uint32_t KW, uint32_t PS>
+[[gnu::noinline]] uint32_t read_spread_pass(
+    uint32_t bank, uint32_t vc, uint32_t base, uint32_t dst, uint32_t pass,
+    uint32_t bcols, uint32_t col, uint32_t cols, uint32_t tile_bytes) {
+    const uint32_t q = bcols / 2u / PS, r = (bcols / 2u) % PS;
+    const uint32_t row_bytes = cols * tile_bytes;
+    const uint32_t limit = col + cols;
+    uint32_t offset = 0, prefixes = 0;
+    for (uint32_t s = 0, start = 0; start < limit; ++s) {
+        const uint32_t width = 2u * (q + (s < r ? 1u : 0u));
+        const uint32_t end = start + width;
+        if (col < end) {
+            const uint32_t stop = limit < end ? limit : end;
+            const uint32_t take = stop - col;
+            uint32_t src = base + (start * KT + pass * KW * width + col - start) * tile_bytes;
+            if (take == width && take == cols && tile_bytes != S15_5TRIT_DB) {
+                read_dram_chunked(bank, src, dst, KW * row_bytes, vc);
+                return 0;
+            }
+            for (uint32_t k = 0; k < KW; ++k, src += width * tile_bytes) {
+                if (tile_bytes == S15_5TRIT_DB) {
+                    // Each pair starts at offset 0 or 32 in a 64-byte DRAM block.
+                    for (uint32_t c = 0; c < take; c += 2u) {
+                        const uint32_t p = (k * cols + offset + c) / 2u;
+                        const uint32_t at = src + c * S15_5TRIT_DB;
+                        const uint32_t prefix = at & 63u;
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, at - prefix),
+                                       dst + p * FIVE_TRIT_PAIR_STRIDE, FIVE_TRIT_PAIR_BYTES + prefix, noc_index, vc);
+                        prefixes |= (prefix >> 5u) << p;
+                    }
+                } else {
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, src),
+                                   dst + k * row_bytes + offset * tile_bytes, take * tile_bytes, noc_index, vc);
+                }
+            }
+            offset += take;
+            col = stop;
+        }
+        start = end;
+    }
+    return prefixes;
+}
+
+template <bool SPREAD, uint32_t KT, uint32_t KW, uint32_t PS>
+[[gnu::always_inline]] inline uint32_t read_gu_pass(
+    uint32_t bank, uint32_t vc, uint32_t base, uint32_t dst, uint32_t pass,
+    uint32_t bcols, uint32_t col, uint32_t cols, uint32_t tile_bytes) {
+    if constexpr (SPREAD) {
+        return read_spread_pass<KT, KW, PS>(bank, vc, base, dst, pass, bcols, col, cols, tile_bytes);
+    } else {
+        const uint32_t sbase = base + col * KT * tile_bytes;
+        const uint32_t nbytes = KW * cols * tile_bytes;
+        read_dram_chunked(bank, sbase + pass * nbytes, dst, nbytes, vc);
+        return 0;
+    }
+}
+
+template <bool SPREAD>
+[[gnu::always_inline]] inline uint32_t five_trit_offset(uint32_t tile, uint32_t prefixes) {
+    if constexpr (SPREAD) {
+        const uint32_t pair = tile / 2u;
+        return pair * FIVE_TRIT_PAIR_STRIDE + ((prefixes >> pair) & 1u) * 32u + (tile & 1u) * S15_5TRIT_DB;
+    }
+    return tile * S15_5TRIT_DB;
+}
+
 }  // namespace smoe
 #endif
 
@@ -924,7 +1051,8 @@ void kernel_main() {
     constexpr uint32_t W2_PAGES = get_compile_time_arg_val(8);
     constexpr uint32_t GU_PS = get_compile_time_arg_val(9);    // pair splits per bank (1 or 4)
     constexpr uint32_t GT = get_compile_time_arg_val(10);      // 2 (G=64) or 4 (G=128)
-    constexpr bool BALANCE = get_compile_time_arg_val(11) != 0;
+    constexpr bool BALANCE = get_compile_time_arg_val(11) == 1u;
+    constexpr bool SPREAD = get_compile_time_arg_val(11) == 2u;
     constexpr auto x_args = TensorAccessorArgs<12>();
     constexpr auto i_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
@@ -948,10 +1076,10 @@ void kernel_main() {
     const uint32_t meta_addr = get_arg_val<uint32_t>(a++);
     const uint32_t ids_addr = get_arg_val<uint32_t>(a++);
     const uint32_t w_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t bank = get_arg_val<uint32_t>(a++);
+    uint32_t bank = get_arg_val<uint32_t>(a++);
     const uint32_t split = get_arg_val<uint32_t>(a++);
     const uint32_t j_exp = get_arg_val<uint32_t>(a++);
-    const uint32_t vc = get_arg_val<uint32_t>(a++);
+    uint32_t vc = get_arg_val<uint32_t>(a++);
 
     const auto x_acc = TensorAccessor(x_args, x_addr, BF_TILE);
     const auto i_acc = TensorAccessor(i_args, ids_addr, 64);
@@ -964,7 +1092,9 @@ void kernel_main() {
     const uint32_t ids_l1 = scr;
     const uint32_t w_l1 = scr + 64u;
     const uint32_t meta_l1 = scr + 128u;
-    const uint32_t stage0_l1 = (scr + 1152u + 63u) & ~63u;
+    // Keep weight DMA clear of metadata pages the RISC has read.
+    const uint32_t spread_meta_l1 = (scr + 1152u + 63u) & ~63u;
+    const uint32_t stage0_l1 = spread_meta_l1 + (SPREAD ? smoe::SPREAD_META_BYTES : 0u);
     const uint32_t stage1_l1 = stage0_l1 + 12288u;
     uint16_t* const lut243 = reinterpret_cast<uint16_t*>(stage1_l1 + 12288u);
 
@@ -1000,27 +1130,48 @@ void kernel_main() {
 
     uint32_t u_slot[16], u_codec[16], u_pc[16], u_bcols[16], u_coloff[16];
     uint32_t u_woff[16], u_soff[16], u_hoff[16], u_wbits[16];
+    uint32_t u_bank[smoe::MAX_UNITS];
+    smoe::SpreadUnit units[smoe::MAX_UNITS];
+    uint32_t entries = K;
+    if constexpr (SPREAD) {
+        entries = smoe::assign_spread<K, BANKS, PAIRS>(s_eid, meta_l1, split, j_exp, units);
+        smoe::read_spread_meta<BANKS>(s_eid, bank, units, entries, spread_meta_l1, m_acc);
+    }
     bool need_x = false, need_xs = false, need_s15 = false, need_5trit = false;
     uint32_t n_units = 0;
     const auto work = smoe::assign<K, GU_PS, EXP_CPB, BALANCE>(split, j_exp, s_eid, meta_l1);
     const uint32_t ps = work.ps;
     uint32_t act_idx = 0;
-    for (uint32_t s = 0; s < K; ++s) {
+    for (uint32_t i = 0; i < entries; ++i) {
+        const uint32_t s = SPREAD ? units[i].slot : i;
+        const uint32_t unit_bank = SPREAD ? units[i].bank : bank;
         const uint32_t e = s_eid[s];
-        if (e == 0xFFFFu) continue;
+        if constexpr (!SPREAD) {
+            if (e == 0xFFFFu) continue;
+        }
+        const uint32_t page = unit_bank == bank ? meta_l1 + s * 64u : spread_meta_l1 + i * 64u;
         const volatile tt_l1_ptr uint32_t* m =
-            reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta_l1 + s * 64u);
+            reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(page);
         const uint32_t c = m[0];
-        if (c == CODEC_SKIP) continue;
-        const uint32_t cur_act = act_idx++;
-        if ((cur_act % work.slots) != work.slot) continue;
-        const uint32_t rank = smoe::rank_of<BANKS>(bank, e);
+        if constexpr (!SPREAD) {
+            if (c == CODEC_SKIP) continue;
+            const uint32_t cur_act = act_idx++;
+            if ((cur_act % work.slots) != work.slot) continue;
+        }
+        const uint32_t rank = smoe::rank_of<BANKS>(unit_bank, e);
         const uint32_t b_pairs = Q + (rank < R ? 1u : 0u);
-        const uint32_t sub_q = b_pairs / work.splits;
-        const uint32_t sub_r = b_pairs % work.splits;
-        const uint32_t pc = sub_q + (ps < sub_r ? 1u : 0u);
-        const uint32_t local_p0 = ps * sub_q + (ps < sub_r ? ps : sub_r);
-        if (pc == 0u) continue;
+        uint32_t pc, local_p0;
+        if constexpr (SPREAD) {
+            pc = units[i].pairs;
+            local_p0 = units[i].local_p0;
+            u_bank[n_units] = unit_bank;
+        } else {
+            const uint32_t sub_q = b_pairs / work.splits;
+            const uint32_t sub_r = b_pairs % work.splits;
+            pc = sub_q + (ps < sub_r ? 1u : 0u);
+            local_p0 = ps * sub_q + (ps < sub_r ? ps : sub_r);
+            if (pc == 0u) continue;
+        }
         u_slot[n_units] = s;
         u_pc[n_units] = pc;
         u_bcols[n_units] = b_pairs * 2u;
@@ -1053,6 +1204,12 @@ void kernel_main() {
         }
 #if STRATA_CB_GU_META
         strata::store_done(md + (n_units > 0u ? 4u * n_units + 3u : 1u));
+#else
+        if constexpr (SPREAD) {  // read the last word back before compute may start (strata_store_done.h)
+            asm volatile("" ::: "memory");
+            const uint32_t last = md[n_units > 0u ? 4u * n_units + 3u : 1u];
+            asm volatile("addi zero, %0, 0" :: "r"(last) : "memory");
+        }
 #endif
     }
     cb_push_back(cb_meta, 1);
@@ -1128,6 +1285,7 @@ void kernel_main() {
             } else {
                 smoe::read_dram_chunked(bank, p_off, stage0_l1, cols * r_act * 64u, vc);
                 noc_async_read_barrier();
+                if constexpr (SPREAD) invalidate_l1_cache();
                 smoe::unpack_compact_scales(stage0_l1, dst, cols, r_act);
             }
             cb_push_back(cb_s, NC);
@@ -1136,6 +1294,10 @@ void kernel_main() {
 
     const uint32_t w4_base = get_write_ptr(cb_w4);
     for (uint32_t u = 0; u < n_units; ++u) {
+        if constexpr (SPREAD) {
+            bank = u_bank[u];
+            vc = bank & 3u;
+        }
         const uint32_t codec = u_codec[u];
         const uint32_t cols = u_pc[u] * 2u;
         const uint32_t bcols = u_bcols[u];
@@ -1144,9 +1306,6 @@ void kernel_main() {
 
         if (codec == CODEC_BFP4_R) {
             constexpr uint32_t CB_STEP = KW * NC;
-            const uint32_t sbase = wbase + col_off * KT * BFP4_TB;
-            const uint32_t ntiles = KW * cols;
-            const uint32_t nbytes = ntiles * BFP4_TB;
             constexpr uint32_t M = NCH / 2u;
             uint32_t p = 0;
             for (; p + 1u < M; p += 2u) {
@@ -1154,9 +1313,9 @@ void kernel_main() {
                 const uint32_t dst0 = get_write_ptr(cb_w4);
                 const uint32_t dst1 = (dst0 == w4_base) ? (w4_base + CB_STEP * BFP4_TB) : w4_base;
                 noc_async_read_set_trid(1);
-                smoe::read_dram_chunked(bank, sbase + (2u * p) * nbytes, dst0, nbytes, vc);
+                smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(bank, vc, wbase, dst0, 2u * p, bcols, col_off, cols, BFP4_TB);
                 noc_async_read_set_trid(2);
-                smoe::read_dram_chunked(bank, sbase + (2u * p + 2u) * nbytes, dst1, nbytes, vc);
+                smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(bank, vc, wbase, dst1, 2u * p + 2u, bcols, col_off, cols, BFP4_TB);
                 noc_async_read_barrier_with_trid(1);
                 cb_push_back(cb_w4, CB_STEP);
                 noc_async_read_barrier_with_trid(2);
@@ -1165,7 +1324,8 @@ void kernel_main() {
             noc_async_read_set_trid(0);
             if (p < M) {
                 cb_reserve_back(cb_w4, CB_STEP);
-                smoe::read_dram_chunked(bank, sbase + (2u * p) * nbytes, get_write_ptr(cb_w4), nbytes, vc);
+                smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(
+                    bank, vc, wbase, get_write_ptr(cb_w4), 2u * p, bcols, col_off, cols, BFP4_TB);
                 noc_async_read_barrier();
                 cb_push_back(cb_w4, CB_STEP);
             }
@@ -1176,27 +1336,30 @@ void kernel_main() {
             constexpr uint32_t CB_STEP = KW * NC;
             const bool is_5trit = (codec == CODEC_S15_5TRIT);
             const uint32_t db = is_5trit ? S15_5TRIT_DB : BFP2_DB;
-            const uint32_t sbase = wbase + col_off * KT * db;
             const uint32_t ntiles = KW * cols;
-            const uint32_t nbytes = ntiles * db;
             const uint32_t stages[2] = {stage0_l1, stage1_l1};
+            uint32_t prefixes[2];
             constexpr uint32_t M = NCH / 2u;
             noc_async_read_set_trid(1);
-            smoe::read_dram_chunked(bank, sbase, stages[0], nbytes, vc);
+            prefixes[0] = smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(
+                bank, vc, wbase, stages[0], 0u, bcols, col_off, cols, db);
             for (uint32_t p = 0; p < M; ++p) {
                 const uint32_t cur = p & 1u;
                 const uint32_t nxt = cur ^ 1u;
                 if (p + 1u < M) {
                     noc_async_read_set_trid(nxt + 1u);
-                    smoe::read_dram_chunked(bank, sbase + ((p + 1u) * 2u) * nbytes, stages[nxt], nbytes, vc);
+                    prefixes[nxt] = smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(
+                        bank, vc, wbase, stages[nxt], (p + 1u) * 2u, bcols, col_off, cols, db);
                 }
                 cb_reserve_back(cb_w2, CB_STEP);
                 const uint32_t dst = get_write_ptr(cb_w2);
                 noc_async_read_barrier_with_trid(cur + 1u);
                 const uint32_t stg = stages[cur];
                 if (is_5trit) {
+                    if constexpr (SPREAD) invalidate_l1_cache();
                     for (uint32_t t = 0; t < ntiles; ++t) {
-                        smoe::unpack_s15_5trit_tile_to_bfp2_mant(stg + t * S15_5TRIT_DB, dst + t * BFP2_TB + 64u, lut243);
+                        const uint32_t off = smoe::five_trit_offset<SPREAD>(t, prefixes[cur]);
+                        smoe::unpack_s15_5trit_tile_to_bfp2_mant(stg + off, dst + t * BFP2_TB + 64u, lut243);
                     }
 #if STRATA_CB_GU_5TRIT_READER
                     if (ntiles > 0u) strata::store_done(dst + ntiles * BFP2_TB - 4u);
@@ -1519,7 +1682,8 @@ void kernel_main() {
     constexpr uint32_t W2_PAGES = get_compile_time_arg_val(8);
     constexpr uint32_t GU_PS = get_compile_time_arg_val(9);
     constexpr uint32_t ACT_MODE = get_compile_time_arg_val(10);  // 0=SwiGLU, 1=ClampedReLU2Pair
-    constexpr bool BALANCE = get_compile_time_arg_val(11) != 0;
+    constexpr bool BALANCE = get_compile_time_arg_val(11) == 1u;
+    constexpr bool SPREAD = get_compile_time_arg_val(11) == 2u;
     constexpr auto h_args = TensorAccessorArgs<12>();
     constexpr auto i_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto m_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
@@ -1534,10 +1698,10 @@ void kernel_main() {
     const uint32_t gu_addr = get_arg_val<uint32_t>(a++);
     const uint32_t meta_addr = get_arg_val<uint32_t>(a++);
     const uint32_t ids_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t bank = get_arg_val<uint32_t>(a++);
+    uint32_t bank = get_arg_val<uint32_t>(a++);
     const uint32_t split = get_arg_val<uint32_t>(a++);
     const uint32_t j_exp = get_arg_val<uint32_t>(a++);
-    const uint32_t vc = get_arg_val<uint32_t>(a++);
+    uint32_t vc = get_arg_val<uint32_t>(a++);
 
     const auto h_acc = TensorAccessor(h_args, h_addr, BF_TILE);
     const auto i_acc = TensorAccessor(i_args, ids_addr, 64);
@@ -1547,7 +1711,8 @@ void kernel_main() {
     const uint32_t scr = get_write_ptr(cb_wscr);
     const uint32_t ids_l1 = scr;
     const uint32_t meta_l1 = scr + 64u;
-    const uint32_t stage0_l1 = (scr + 1088u + 63u) & ~63u;
+    const uint32_t spread_meta_l1 = (scr + 1088u + 63u) & ~63u;
+    const uint32_t stage0_l1 = spread_meta_l1 + (SPREAD ? smoe::SPREAD_META_BYTES : 0u);
     const uint32_t stage1_l1 = stage0_l1 + 12288u;
     uint16_t* const lut243 = reinterpret_cast<uint16_t*>(stage1_l1 + 12288u);
 
@@ -1567,28 +1732,50 @@ void kernel_main() {
     noc_async_read_barrier();
 
     uint32_t u_slot[16], u_pc[16], u_p0[16], u_coloff[16], u_codec[16], u_woff[16];
+    uint32_t u_bank[smoe::MAX_UNITS], u_bcols[smoe::MAX_UNITS];
+    smoe::SpreadUnit units[smoe::MAX_UNITS];
+    uint32_t entries = K;
+    if constexpr (SPREAD) {
+        entries = smoe::assign_spread<K, BANKS, PAIRS>(s_eid, meta_l1, split, j_exp, units);
+        smoe::read_spread_meta<BANKS>(s_eid, bank, units, entries, spread_meta_l1, m_acc);
+    }
     bool need_s15 = false, need_5trit = false;
     uint32_t n_units = 0;
     const auto work = smoe::assign<K, GU_PS, EXP_CPB, BALANCE>(split, j_exp, s_eid, meta_l1);
     const uint32_t ps = work.ps;
     uint32_t act_idx = 0;
-    for (uint32_t s = 0; s < K; ++s) {
+    for (uint32_t i = 0; i < entries; ++i) {
+        const uint32_t s = SPREAD ? units[i].slot : i;
+        const uint32_t unit_bank = SPREAD ? units[i].bank : bank;
         const uint32_t e = s_eid[s];
-        if (e == 0xFFFFu) continue;
+        if constexpr (!SPREAD) {
+            if (e == 0xFFFFu) continue;
+        }
+        const uint32_t page = unit_bank == bank ? meta_l1 + s * 64u : spread_meta_l1 + i * 64u;
         const volatile tt_l1_ptr uint32_t* m =
-            reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta_l1 + s * 64u);
+            reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(page);
         const uint32_t c = m[0];
-        if (c == CODEC_SKIP) continue;
-        const uint32_t cur_act = act_idx++;
-        if ((cur_act % work.slots) != work.slot) continue;
-        const uint32_t rank = smoe::rank_of<BANKS>(bank, e);
+        if constexpr (!SPREAD) {
+            if (c == CODEC_SKIP) continue;
+            const uint32_t cur_act = act_idx++;
+            if ((cur_act % work.slots) != work.slot) continue;
+        }
+        const uint32_t rank = smoe::rank_of<BANKS>(unit_bank, e);
         const uint32_t b_pairs = Q + (rank < R ? 1u : 0u);
         const uint32_t b_p0 = rank * Q + (rank < R ? rank : R);
-        const uint32_t sub_q = b_pairs / work.splits;
-        const uint32_t sub_r = b_pairs % work.splits;
-        const uint32_t pc = sub_q + (ps < sub_r ? 1u : 0u);
-        const uint32_t local_p0 = ps * sub_q + (ps < sub_r ? ps : sub_r);
-        if (pc == 0u) continue;
+        uint32_t pc, local_p0;
+        if constexpr (SPREAD) {
+            pc = units[i].pairs;
+            local_p0 = units[i].local_p0;
+            u_bank[n_units] = unit_bank;
+            u_bcols[n_units] = b_pairs * 2u;
+        } else {
+            const uint32_t sub_q = b_pairs / work.splits;
+            const uint32_t sub_r = b_pairs % work.splits;
+            pc = sub_q + (ps < sub_r ? 1u : 0u);
+            local_p0 = ps * sub_q + (ps < sub_r ? ps : sub_r);
+            if (pc == 0u) continue;
+        }
         u_slot[n_units] = s;
         u_pc[n_units] = pc;
         u_p0[n_units] = b_p0 + local_p0;
@@ -1610,25 +1797,29 @@ void kernel_main() {
     const uint32_t stages[2] = {stage0_l1, stage1_l1};
     constexpr uint32_t M = NCH / 2u;
     for (uint32_t u = 0; u < n_units; ++u) {
+        if constexpr (SPREAD) {
+            bank = u_bank[u];
+            vc = bank & 3u;
+        }
         const uint32_t codec = u_codec[u];
         const uint32_t pc = u_pc[u];
         const uint32_t cols = pc * 2u;
         const uint32_t wbase = gu_addr + u_woff[u];
         const uint32_t col_off = u_coloff[u];
+        [[maybe_unused]] const uint32_t bcols = SPREAD ? u_bcols[u] : 0u;
 
         if (codec == CODEC_BFP4_R) {
-            const uint32_t sbase = wbase + col_off * KT * BFP4_TB;
-            const uint32_t ntiles = KW * cols;
-            const uint32_t nbytes = ntiles * BFP4_TB;
             uint32_t p = 0;
             for (; p + 1u < M; p += 2u) {
                 cb_reserve_back(cb_w4b, 2u * CB_STEP);
                 const uint32_t dst0 = get_write_ptr(cb_w4b);
                 const uint32_t dst1 = (dst0 == w4b_base) ? (w4b_base + CB_STEP * BFP4_TB) : w4b_base;
                 noc_async_read_set_trid(1);
-                smoe::read_dram_chunked(bank, sbase + (2u * p + 1u) * nbytes, dst0, nbytes, vc);
+                smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(
+                    bank, vc, wbase, dst0, 2u * p + 1u, bcols, col_off, cols, BFP4_TB);
                 noc_async_read_set_trid(2);
-                smoe::read_dram_chunked(bank, sbase + (2u * p + 3u) * nbytes, dst1, nbytes, vc);
+                smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(
+                    bank, vc, wbase, dst1, 2u * p + 3u, bcols, col_off, cols, BFP4_TB);
                 noc_async_read_barrier_with_trid(1);
                 cb_push_back(cb_w4b, CB_STEP);
                 noc_async_read_barrier_with_trid(2);
@@ -1637,7 +1828,8 @@ void kernel_main() {
             noc_async_read_set_trid(0);
             if (p < M) {
                 cb_reserve_back(cb_w4b, CB_STEP);
-                smoe::read_dram_chunked(bank, sbase + (2u * p + 1u) * nbytes, get_write_ptr(cb_w4b), nbytes, vc);
+                smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(
+                    bank, vc, wbase, get_write_ptr(cb_w4b), 2u * p + 1u, bcols, col_off, cols, BFP4_TB);
                 noc_async_read_barrier();
                 cb_push_back(cb_w4b, CB_STEP);
             }
@@ -1645,25 +1837,28 @@ void kernel_main() {
         } else if (codec == CODEC_S15 || codec == CODEC_S15_5TRIT) {
             const bool is_5trit = (codec == CODEC_S15_5TRIT);
             const uint32_t db = is_5trit ? S15_5TRIT_DB : BFP2_DB;
-            const uint32_t sbase = wbase + col_off * KT * db;
             const uint32_t ntiles = KW * cols;
-            const uint32_t nbytes = ntiles * db;
+            uint32_t prefixes[2];
             noc_async_read_set_trid(1);
-            smoe::read_dram_chunked(bank, sbase + nbytes, stages[0], nbytes, vc);
+            prefixes[0] = smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(
+                bank, vc, wbase, stages[0], 1u, bcols, col_off, cols, db);
             for (uint32_t p = 0; p < M; ++p) {
                 const uint32_t cur = p & 1u;
                 const uint32_t nxt = cur ^ 1u;
                 if (p + 1u < M) {
                     noc_async_read_set_trid(nxt + 1u);
-                    smoe::read_dram_chunked(bank, sbase + ((p + 1u) * 2u + 1u) * nbytes, stages[nxt], nbytes, vc);
+                    prefixes[nxt] = smoe::read_gu_pass<SPREAD, KT, KW, GU_PS>(
+                        bank, vc, wbase, stages[nxt], (p + 1u) * 2u + 1u, bcols, col_off, cols, db);
                 }
                 cb_reserve_back(cb_w2b, CB_STEP);
                 const uint32_t dst = get_write_ptr(cb_w2b);
                 noc_async_read_barrier_with_trid(cur + 1u);
                 const uint32_t stg = stages[cur];
                 if (is_5trit) {
+                    if constexpr (SPREAD) invalidate_l1_cache();
                     for (uint32_t t = 0; t < ntiles; ++t) {
-                        smoe::unpack_s15_5trit_tile_to_bfp2_mant(stg + t * S15_5TRIT_DB, dst + t * BFP2_TB + 64u, lut243);
+                        const uint32_t off = smoe::five_trit_offset<SPREAD>(t, prefixes[cur]);
+                        smoe::unpack_s15_5trit_tile_to_bfp2_mant(stg + off, dst + t * BFP2_TB + 64u, lut243);
                     }
 #if STRATA_CB_GU_5TRIT_WRITER
                     if (ntiles > 0u) strata::store_done(dst + ntiles * BFP2_TB - 4u);
