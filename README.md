@@ -78,15 +78,22 @@ DeepSeek can record again as the compressed cache grows during a long answer. Us
 
 These options shorten a decode step; the output tokens stay the same. Together they make decode up to 30% faster (NemoChonk-Nano at 4,096 tokens).
 
-| Variable | What it does | On by default for |
+| Variable | What it does | On by default in the runners for |
 |---|---|---|
-| `STRATA_PACK_DECODE_CCL` | sends only the valid row of each tile in the all-gather | the runners for Ling-3.2-air, Qwen3.8-Flash-Next (with `--fast-kernels`), GLM-5.3-Flash, hydra-1-flash and NemoChonk; Devstral-2 |
-| `STRATA_REUSE_TRACE_INPUTS` | reuses the host input buffers between traced steps | the same runners, without Devstral-2 |
+| `STRATA_PACK_DECODE_CCL` | sends only the valid row of each tile in the all-gather | Ling-3.2-air, Qwen3.8-Flash-Next (with `--fast-kernels`), GLM-5.3-Flash, hydra-1-flash, NemoChonk and Devstral-2 |
+| `STRATA_REUSE_TRACE_INPUTS` | reuses the host input buffers between traced steps | the same models, without Devstral-2 |
 | `STRATA_TILE_GDP`, `STRATA_DSA_ROW_IO`, `STRATA_FUSED_WIDE` | keep GDP heads in tiles, read only the score rows for the sparse mask, and fuse the three-stream residual | NemoChonk |
 | `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash with `STRATA_MOE_SHARDING=ep` |
 | `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |
 
-The defaults apply on four chips. Set a variable to `0` to turn its option off. Packed gather requires `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`, which the NemoChonk and Devstral-2 runners both set by default, along with `STRATA_CCL_LINKS=2` (on four chips) and `TENSIX_DECODE_PROGRAM=fast`.
+The defaults apply on four chips when a runner starts from the command line, with `python -m tt_strata.runners.NAME` or `tt-strata-wave2-run`. Set a variable to `0` to turn its option off. Both NemoChonk bundles start the runner this way, so they use the options. The hydra-1-flash bundle starts its own server, which leaves `STRATA_PACK_DECODE_CCL` and `STRATA_REUSE_TRACE_INPUTS` off, and the speeds on its page were measured without them. With both on, it decodes about 2% faster and gives the same text:
+
+```sh
+export STRATA_PACK_DECODE_CCL=1 STRATA_REUSE_TRACE_INPUTS=1
+tt-model serve Xylolabs/hydra-1-flash-Strata-tt-model --port 20000
+```
+
+Packed gather requires `STRATA_CCL_MODE=ag_r4` and `STRATA_CCL_L1=1`, which the NemoChonk and Devstral-2 runners both set by default, along with `STRATA_CCL_LINKS=2` (on four chips) and `TENSIX_DECODE_PROGRAM=fast`.
 
 NemoChonk-Flash splits every expert over the four chips, so all four work on each expert. With `STRATA_MOE_SHARDING=ep` each expert sits whole on one chip, as in v0.1.2. Stores packed with v0.1.2 load in both layouts; the split takes 80 to 105 seconds longer to load from them, and `pack_nemochonk_flash --sharding tp4_i` packs a store that is already split.
 
