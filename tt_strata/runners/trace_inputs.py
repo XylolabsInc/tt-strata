@@ -4,6 +4,8 @@
 
 import os
 
+from tt_strata.kernels._source import path_in_use
+
 
 def _replicated_inputs(device, chips, ids_width, ple, index):
     import torch
@@ -58,6 +60,7 @@ def cached_decode_inputs(owner, token, pos, *, ids_width=32, ple=False, index=Tr
         owner._trace_host_key = key
     if owner._trace_host_inputs is None:
         return None
+    path_in_use("STRATA_REUSE_TRACE_INPUTS")
     tensors, tokens, positions = owner._trace_host_inputs
     for view in tokens:
         view[0] = token

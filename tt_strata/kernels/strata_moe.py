@@ -2432,6 +2432,8 @@ def _gather_partials(y, mc, *, can_pack=True, force_pack: bool = False, num_link
     if can_pack and mc == ttnn.L1_MEMORY_CONFIG and _packable_row(y, force_pack=force_pack):
         from tt_strata.kernels import bh_fast_aux as fa
 
+        if not force_pack:
+            path_in_use("STRATA_PACK_DECODE_CCL")
         packed_width = int(y.shape[-1])
         packed = fa.pack_decode_row(y)
         ttnn.deallocate(y)
