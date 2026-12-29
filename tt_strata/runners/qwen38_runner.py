@@ -746,7 +746,7 @@ class BlackholeQwen38GDN:
         ttnn.deallocate(o_3d)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), R)
 
-    def decode(self, h, cos, sin, pos, mcs):
+    def decode(self, h, cos, sin, pos, mcs, *, defer_reduce: bool = False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4

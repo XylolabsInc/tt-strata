@@ -3,7 +3,7 @@
 
 // Down projection fragments, spliced by the versioned Python adapter.
 
-// @trit {"kernel":"dn","name":"reader_support","left":"#include \"api/dataflow/dataflow_api.h\"\n","right":"\n","size":0}
+// @trit {"kernel":"dn","name":"reader_support","left":"#include \"strata_cb_order.h\"\n","right":"#if (STRATA_CB_","size":0}
 // @trit-support
 // @end-trit
 

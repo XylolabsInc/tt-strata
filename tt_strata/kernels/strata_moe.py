@@ -72,6 +72,11 @@ def _source(filename: str, role_define: str) -> str:
     return _SOURCES[key]
 
 
+def _row_split_source(source: str, codecs: int) -> str:
+    role, sep, body = source.partition("\n")
+    return f"{role}{sep}#define STRATA_GU_ROW_SPLIT {codecs}u\n{body}"
+
+
 def _dn_expert_split_enabled() -> bool:
     val = os.environ.get("STRATA_DN_EXPERT_SPLIT", "0").strip()
     if val not in ("0", "1"):
@@ -1669,6 +1674,8 @@ def down(
                 split_plan = cand_plan
                 split_workers = placed
     use_split = split_plan is not None
+    if use_split:
+        path_in_use("STRATA_DN_EXPERT_SPLIT")
 
     work = None if use_split else _place_cores(dev, banks, cpb)
     fidelity = _moe_fidelity()
@@ -2192,7 +2199,10 @@ def pack_layer_from_bfp4_store(
             def _sl_np(name):
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
+            def _meta_np(name):
+                t = epm["tensors"][name]
+                return np.fromfile(bfp4_ep_bin, dtype=np.uint8, count=t["nbytes"], offset=t["off"]).reshape(t["shape"])
+            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _meta_np("gu_meta"), _sl_np("dn"), _meta_np("dn_meta")
             from tt_strata.format.mckp_metadata import validate_banked_codecs
 
             routed_codecs, local_experts = validate_banked_codecs(
@@ -2711,7 +2721,10 @@ def pack_layer_from_mixed_store(
             def _sl_np(name):
                 t = epm["tensors"][name]
                 return raw_ep[t["off"] : t["off"] + t["nbytes"]].reshape(t["shape"])
-            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _sl_np("gu_meta"), _sl_np("dn"), _sl_np("dn_meta")
+            def _meta_np(name):
+                t = epm["tensors"][name]
+                return np.fromfile(bh_ep_bin, dtype=np.uint8, count=t["nbytes"], offset=t["off"]).reshape(t["shape"])
+            gu_arr, gum_arr, dn_arr, dnm_arr = _sl_np("gu"), _meta_np("gu_meta"), _sl_np("dn"), _meta_np("dn_meta")
             gu_declared = epm.get("codecs")
             if gu_declared is None:
                 gu_declared = record_codec_declaration(records, E, label=str(meta_path))

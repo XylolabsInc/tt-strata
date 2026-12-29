@@ -27,6 +27,7 @@ from tt_strata.format.tensix_format import (
     CODEC_S3K,
     CODEC_S15_5TRIT,
 )
+from tt_strata.kernels._source import _cb_overrides
 from tt_strata.kernels.strata_moe_tp4i import align64, bank_blob_lengths
 
 DEFAULT_TRIT_SFPU = "1"
@@ -429,11 +430,12 @@ def _overlay(family):
             raise ValueError(f"overlapping five-trit source edits in {family}")
         source = source[:start] + text + source[end:]
         pos = start
-    for header in ("strata_compat.h", "strata_gu_tail.h"):
+    overrides = _cb_overrides(source)
+    for header in ("strata_compat.h", "strata_gu_tail.h", "strata_store_done.h", "strata_cb_order.h"):
         include = f'#include "{header}"'
         if include in source:
             source = source.replace(include, (_CPP / header).read_text())
-    return "#define STRATA_TRIT_SFPU 1\n" + source
+    return "#define STRATA_TRIT_SFPU 1\n" + overrides + source
 
 
 @cache

@@ -505,8 +505,32 @@ def test_compose_all_four_v2_sources():
             source = trit.kernel_source(f"strata_moe_{family}.cpp", f"{stem}_{role}")
             assert source.startswith(f"#define {stem}_{role} 1\n#define STRATA_TRIT_SFPU 1\n")
             assert "strata_trit::" in source and "// @trit" not in source
+            assert '#include "strata_' not in source
         if stem.endswith("GU"):
             assert "static_assert(KT % 20u != 12u," in source
+
+
+def test_five_trit_sources_follow_the_read_back_switches(monkeypatch):
+    # Other tests can replace the module, so use the one that trit imported from.
+    config = trit._cb_overrides.__globals__
+
+    def flags():
+        trit._overlay.cache_clear()
+        trit.kernel_source.cache_clear()
+        monkeypatch.setitem(config, "_CB_OVERRIDES", None)
+        found = {}
+        for family, stem in trit._OPERATIONS:
+            text = trit.kernel_source(f"strata_moe_{family}.cpp", f"{stem}_READER")
+            found[family] = [line for line in text.splitlines()[:20] if line.startswith("#define STRATA_CB_")]
+        return found
+
+    monkeypatch.delenv("STRATA_CB_ALL", raising=False)
+    assert not any(flags().values())
+    monkeypatch.setenv("STRATA_CB_ALL", "1")
+    assert all(flags().values())
+    monkeypatch.undo()
+    trit._overlay.cache_clear()
+    trit.kernel_source.cache_clear()
 
 
 @pytest.mark.parametrize(("kt", "cols"), [(0, 2), (36, 2), (40, 0)])

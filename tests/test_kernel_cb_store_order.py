@@ -14,6 +14,7 @@ from test_kernel_noc_store_order import COMMENTS, CPP, compact, kernel_paths
 
 PACKER_FILES = {
     "bh_wide_read_norm_compute.cpp",
+    "bh_gated_add_pack_compute.cpp",
     "bh_clamped_swiglu_compute.cpp",
     "bh_gdn_gates_sfpu_compute.cpp",
     "bh_gdp_step_compute.cpp",
@@ -28,8 +29,10 @@ PACKER_FILES = {
     "bh_sinkhorn_fpu_compute.cpp",
     "bh_wide_compute.cpp",
     "fast_rmsnorm_compute.cpp",
+    "trit_dn.cpp",
 }
 PACKER_ROLES = {
+    "bh_ds_fused_attn.cpp": ("STRATA_DS_ATTN_COMPUTE",),
     "strata_moe_dn_mckp_split_batch.cpp": ("STRATA_BMDNS_COMPUTE",),
     "bh_glm53_mhc_collapse.cpp": ("MHC_COL_COMPUTE",),
     "bh_group_router_logits.cpp": ("STRATA_GRL_COMPUTE",),
@@ -316,7 +319,33 @@ GUARDED_FRAGMENTS = {
 }
 
 NOC = "A completed NoC read supplied the payload."
+PACKER = "The packer wrote the payload."
 EXCEPTIONS = {
+    "bh_wide_read_norm_data.cpp": (
+        ("The writing branch ends with its own read-back.", (
+            "cb_push_back(cb_s_in,num_streams)",
+        )),
+        ("The partial rows came by NoC and wait_ready reads the semaphore back.", (
+            "cb_push_back(cb_mail,np)",
+        )),
+    ),
+    "bh_sinkhorn_fpu_reader_n32.cpp": (
+        ("The writing branch ends with its own read-back.", (
+            "cb_push_back(cb_one,1)",
+        )),
+    ),
+    "bh_gated_add_pack_reader.cpp": (
+        ("The writing branch ends with its own read-back.", (
+            "cb_push_back(cb_yr,1)",
+            "cb_push_back(cb_sh,1)",
+        )),
+    ),
+    "bh_gdn_ring_writer.cpp": (
+        (NOC, (
+            "cb_push_back(cb_S0,kv)",
+            "cb_push_back(cb_oasm,Vt)",
+        )),
+    ),
     "strata_moe_dn_mckp_split_batch.cpp": (
         (NOC, (
             "cb_push_back(cb_h,IT)",
@@ -540,6 +569,14 @@ EXCEPTIONS = {
             "cb_push_back(cb_code,3)",
             "cb_push_back(cb_code,3)",
             "cb_push_back(cb_code,3)",
+        )),
+    ),
+    "trit_gu.cpp": (
+        (NOC, ("cb_push_back(code_cb,code_step)",)),
+        (PACKER, (
+            "cb_push_back(decode_weights,Capacity)",
+            "cb_push_back(Output,16)",
+            "cb_push_back(cb_d,NC_FIXED)",
         )),
     ),
 }

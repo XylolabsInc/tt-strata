@@ -3,7 +3,7 @@
 
 // Batched gate/up and down fragments, spliced by the versioned Python adapter.
 
-// @trit {"kernel":"gu_mckp_batch","name":"reader_support","left":"#include \"api/dataflow/dataflow_api.h\"\n","right":"\n","size":0}
+// @trit {"kernel":"gu_mckp_batch","name":"reader_support","left":"#include \"strata_cb_order.h\"\n","right":"#if (STRATA_CB_","size":0}
 // @trit-support
 // @end-trit
 
@@ -29,7 +29,7 @@
                 }
 // @end-trit
 
-// @trit {"kernel":"dn_mckp_batch","name":"reader_support","left":"#include \"api/dataflow/dataflow_api.h\"\n","right":"\n","size":0}
+// @trit {"kernel":"dn_mckp_batch","name":"reader_support","left":"#include \"strata_cb_order.h\"\n","right":"#if (STRATA_CB_","size":0}
 // @trit-support
 // @end-trit
 

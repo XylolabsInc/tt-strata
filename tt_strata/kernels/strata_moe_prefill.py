@@ -26,6 +26,7 @@ from tt_strata.kernels import bucket_layout as bkl
 from tt_strata.kernels import mckp_dispatch
 from tt_strata.kernels import scatter_mm_layout as sml
 from tt_strata.kernels import strata_moe as sm
+from tt_strata.kernels._source import path_in_use
 from tt_strata.kernels.strata_moe import _uses_trits
 from tt_strata.kernels.strata_moe_tp4i import mckp_bucket_capacity
 
@@ -829,6 +830,7 @@ def _down_mckp_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
         and set(routed_codecs).issubset({CODEC_S2K, CODEC_S3K})
         and max(bnc for _, bnc in P["bank_cols"]) >= 1
     ):
+        path_in_use("STRATA_SPLIT_PROMPT_FAST")
         return _down_mckp_split_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     dev = h_rot_bkt.device()
     H, I, banks, cpb = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["dn_cpb"])

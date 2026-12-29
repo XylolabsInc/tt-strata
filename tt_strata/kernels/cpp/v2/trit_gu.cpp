@@ -352,7 +352,7 @@ __attribute__((noinline)) void read_columns(
 #endif
 // @end-support
 
-// @trit {"kernel":"gu","name":"reader_support","left":"#include \"api/dataflow/dataflow_api.h\"\n","right":"\n","size":0}
+// @trit {"kernel":"gu","name":"reader_support","left":"#include \"strata_cb_order.h\"\n","right":"#if (STRATA_CB_","size":0}
 // @trit-support
 // @end-trit
 
@@ -362,7 +362,7 @@ __attribute__((noinline)) void read_columns(
 // @trit {"kernel":"gu","name":"reader_legacy_buffer","left":"\n","right":"    for (uint32_t u = 0; u < n_units; ++u) {\n","size":51,"sha256":"73d29ddbc5c5c7f6c58fd545ca5d3e9e701e7b311a592c68aaa5ec330cf6984c"}
 // @end-trit
 
-// @trit {"kernel":"gu","name":"reader_codecs","left":"\n","right":"            load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);\n","size":3485,"sha256":"74b036433460463ce7b4abe1e94c18f75205b45f58ae25a156852880e397fa15"}
+// @trit {"kernel":"gu","name":"reader_codecs","left":"\n","right":"            load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);\n","size":3608,"sha256":"9108584c93578a6bfb215850b2628464b7d4df583e57413b9d40c20878d1e3b0"}
         if (codec == strata_trit::CODEC_S15_5TRIT_T) {
             load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
             for (uint32_t pass = 0; pass < NP; ++pass) {
@@ -379,7 +379,7 @@ __attribute__((noinline)) void read_columns(
 // @trit {"kernel":"gu","name":"writer_legacy_buffer","left":"\n","right":"    const uint32_t stages[2] = {stage0_l1, stage1_l1};\n","size":53,"sha256":"ef0f4bfcafd2fe00c4de0a6cab8c0fa0bb39ed71f0946519de6393c506028b03"}
 // @end-trit
 
-// @trit {"kernel":"gu","name":"writer_legacy_io","left":"\n","right":"        cb_wait_front(cb_out, OUT_STEP);\n","size":3159,"sha256":"ce79a56af9a1cb2fefae7d7c4ab3ebd3d29b245cf41880658bfcad08b456dd26"}
+// @trit {"kernel":"gu","name":"writer_legacy_io","left":"\n","right":"        cb_wait_front(cb_out, OUT_STEP);\n","size":3282,"sha256":"c9fc10b52b4714f8fc40ae9cd7eddf12af6046143a7c4fd52b5c1e8305534db5"}
 // @end-trit
 
 // @trit {"kernel":"gu","name":"compute_support","left":"#include \"strata_compat.h\"\n","right":"#include \"api/compute/eltwise_unary/eltwise_unary.h\"\n","size":0}
