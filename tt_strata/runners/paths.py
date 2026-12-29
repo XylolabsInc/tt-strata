@@ -78,10 +78,10 @@ def default_1x4_mgd(override: str | None = None) -> str:
 
 def default_cache_dir(name: str, cache_root: str | Path | None = None) -> str:
     """Per-stage TT-NN compile cache directory (override with `--cache-dir` or `TENSIX_STRATA_CACHE`)."""
-    base = Path(cache_root) if cache_root else Path(
-        os.environ.get("TT_STRATA_CACHE", os.environ.get("TENSIX_STRATA_CACHE", str(Path.home() / ".cache" / "tt-strata")))
-    )
-    return str(base / name)
+    base = cache_root or os.environ.get("TT_STRATA_CACHE", os.environ.get("TENSIX_STRATA_CACHE"))
+    if base is None:  # a user without a home folder can still name one of the above
+        base = Path.home() / ".cache" / "tt-strata"
+    return str(Path(base) / name)
 
 
 def default_store_dir(name: str) -> str:

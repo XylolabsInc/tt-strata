@@ -194,6 +194,8 @@ def _build():
                                check=True, timeout=120, capture_output=True, text=True)
                 os.replace(built, library)
             _native.cache_clear()
+            if _native(str(library)) is None:
+                raise OSError(f"{library} was compiled but can't be loaded")
         return str(library)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         _LOG.warning("Could not compile the five-trit converter: %s", (getattr(exc, "stderr", None) or str(exc)).strip())

@@ -27,6 +27,14 @@ def native_library(tmp_path_factory):
     return path
 
 
+@pytest.fixture(scope="session", autouse=True)
+def private_cache(tmp_path_factory):
+    """Keep a converter compiled on first use out of the user's own cache folder."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TT_STRATA_CACHE", str(tmp_path_factory.mktemp("strata-cache")))
+        yield
+
+
 def source_tiles(kt, cols, seed=0):
     raw = np.zeros((kt, cols, 208), dtype=np.uint8)
     raw[:, :, :205] = (np.arange(kt * cols * 205, dtype=np.uint32).reshape(kt, cols, 205) + seed) % 243
@@ -348,9 +356,23 @@ def test_without_a_compiler_numpy_converts(source_tree, monkeypatch, caplog, com
     assert caplog.text.count("Could not compile") == caplog.text.count("slower NumPy") == 1
 
 
-def test_an_unwritable_cache_falls_back(source_tree, tmp_path, monkeypatch):
+def test_an_unwritable_cache_falls_back(source_tree, tmp_path):
     (tmp_path / "cache").write_text("a file")
     assert trit._converter() is None
+
+
+def test_a_named_cache_needs_no_home(source_tree, monkeypatch):
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    assert trit._converter() is not None
+
+
+def test_a_library_that_does_not_load_is_reported(source_tree, monkeypatch, caplog):
+    monkeypatch.setattr(trit.subprocess, "run", lambda command, **_: Path(command[-1]).write_bytes(b"not a library"))
+    assert trit._converter() is None
+    assert "compiled but can't be loaded" in caplog.text
 
 
 def test_numpy_converter_warns_once(tmp_path, monkeypatch, caplog):
