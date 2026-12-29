@@ -3,7 +3,7 @@
 
 # Changelog
 
-## Unreleased
+## v0.1.6
 
 - Check every weight in device memory while a model loads. The chips sum their own
   memory; a tensor that arrived wrong is sent again, and loading stops if it never
@@ -16,6 +16,13 @@
 - Prepare the four streams of GLM-5.3-Flash and hydra-1-flash in one program by
   default. The new rounding can change greedy text compared with v0.1.5.1.
   `STRATA_FUSED_MHC_PREPARE=0` goes back to the separate steps.
+- `STRATA_CB_ALL=1` reads the last word back from memory before a kernel hands a
+  buffer to the next processor of its core, so that processor can't start on old
+  data. It is off by default in this version. Bundles that install it turn the
+  read-back on, and `STRATA_CB_ALL=0` turns it off there.
+- Run five-trit experts on our own vector kernels by default. Loading them needs a
+  C compiler at install time; without one, converting takes about a minute per
+  layer instead of a second (see docs/agent-quickstart.md).
 - Add prefill expert results to their token rows on the matrix engine with
   `STRATA_MATMUL_SCATTER=1`. It takes blocks of up to 2,048 tokens. The software
   loop stays the default.
@@ -54,6 +61,12 @@
   decode intermediates before recapture.
 - Enable fast unpack by default for four-chip GLM-5.3-Flash in EP and TP4_I.
 - Packers that round routed experts without calibration now require `--rtn` and mark those stores as uncalibrated.
+
+## v0.1.5.1
+
+- DeepSeek-V4.1-Flash and Ling-3.2-flash could load without an end on four chips
+  when the host's IOMMU translates addresses. All runners now copy tensors from
+  the weights files into ordinary memory before an upload.
 
 ## v0.1.5
 

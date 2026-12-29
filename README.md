@@ -35,7 +35,7 @@ The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning 
 sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.1.5.1 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.6 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --torch-backend cpu -e ".[quant]"
@@ -68,7 +68,7 @@ TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), 
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|
-| NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8, lossless from MXFP4 | 24.96 | 552.17 | 33.33 | 28.06 | 5.06 |
+| NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8 from MXFP4 | 24.96 | 552.17 | 33.33 | 28.06 | 5.06 |
 | NemoChonk-Flash-422B-A24B-Preview, 180 W per chip | 422B | S2_K, S3_K, calibrated, split over the chips | 31.31 | 217.76 | 17.69 | 15.53 | 10.18 |
 
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
@@ -157,7 +157,7 @@ For single-chip Strata stores, the runner budgets resident weights and caches pe
 is reserved (prefill and decode can also allocate temporary buffers); every routed expert slice needs a
 compatible `.bh_ep1.json` manifest and `.bh_ep1.bin` payload. On four Blackhole chips, the runner rejects
 Flash Strata's BF16 trunk at `--max-seq 4224` and above. It makes no such check for other multi-chip profiles
-or the lossless Nano pack.
+or the BFP8 pack of Nano.
 
 ## Links
 
