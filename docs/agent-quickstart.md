@@ -75,6 +75,9 @@ Needs the device: the QuietBox 2 host, with SFPI 7.96.0 in `ttnn`'s `runtime/` d
 ```bash
 git clone --branch v0.3.0 --depth 1 https://github.com/XylolabsInc/tensix-kernels.git ../tensix-kernels
 uv pip install -e ".[tensix]"    # installs ttnn 0.83.0
+# Converts five-trit experts at load: about 1 second per layer instead of 1 minute
+cc -O3 -std=c11 -shared -fPIC -DSTRATA_TRIT_HOST -x c \
+  tt_strata/kernels/cpp/v2/trit_gu.cpp -o tt_strata/kernels/v2/libstrata_trit.so
 export TENSIX_KERNELS=$(cd ../tensix-kernels && pwd)
 python -m tt_strata.packers.pack_nemochonk_nano \
   --repo mistralai/NemoChonk-Nano-95B-A7B-Preview --out-dir /data/nemochonk-nano
