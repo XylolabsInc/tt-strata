@@ -3,6 +3,41 @@
 
 # Changelog
 
+## v0.1.8
+
+- Decode NemoChonk-Flash on four chips at 31.35 tokens per second, up from
+  25.74, with the short sparse attention, QKVG projection, expert gate/up,
+  Q/K normalization, router/down, GDP preparation and row gather paths.
+  The compared tokens and logits were bit-equal. With head RMSNorm on, GDP
+  preparation and row gathers raised decode from 30.81 to 32.82 tokens per
+  second with equal tokens and logits. `STRATA_NEMO_SHORT_DSA`,
+  `STRATA_NEMO_QKVG`, `STRATA_NEMO_GU_48`, `STRATA_NEMO_QK_L2`,
+  `STRATA_NEMO_ROUTER_DOWN`, `STRATA_NEMO_GDP_PREP` and `STRATA_NEMO_ROW_CCL`
+  each turn one path off with `0`.
+- Fuse head RMSNorm on four-chip NemoChonk-Flash. It rounds differently, so
+  some tokens can change. `STRATA_HEAD_RMS=0` restores the earlier rounding.
+  INTELLECT-4 keeps its earlier rounding by default and uses the fusion with
+  `STRATA_HEAD_RMS=1`.
+- Decode INTELLECT-4 on four chips at 21.67 tokens per second, up from 21.00,
+  with split stream preparation and a narrower attention input and output
+  layout. The compared tokens and logits were bit-equal. Set
+  `STRATA_STREAM_SPLIT=0` or `STRATA_I4_ATTN_IO=0` to turn either change off.
+- Decode Qwen3.8-Flash-Next on four chips at 64.75 tokens per second, up from
+  63.02, with a fused decode gather and mHC. The 512-token prompt
+  rate rose from 423.88 to 444.62 tokens per second. The compared tokens and
+  logits were bit-equal. `STRATA_QWEN38_FUSED_CCL_MHC=0` turns off the decode
+  change. `STRATA_Q38_PP_GDN`, `STRATA_Q38_PP_L1` and `STRATA_TILE_FWHT`
+  each turn a prompt change off with `0`.
+- Decode Muse-Glimmer-1.5-30B on four chips at 30.64 tokens per second, up
+  from 16.32, with a second BFP4 copy of the expert codes, paired reads and
+  expert work spread across worker cores. Some greedy tokens change.
+  Set `STRATA_GLIM_GU_NATIVE=0` and `STRATA_GLIM_DN_NATIVE=0` before loading
+  to skip the second copy. Set `STRATA_GLIM_PACK`, `STRATA_GLIM_POST`,
+  `STRATA_GLIM_SPREAD`, `STRATA_GLIM_GU_PAIR`, `STRATA_GLIM_PREFETCH` and
+  `STRATA_GLIM_DOWN13` to `0` as well to restore the earlier decode path.
+- Read a weight from disk again if its host copy changes after the first
+  checksum check. Loading stops if the fresh copy also fails the check.
+
 ## v0.1.7
 
 - Decode NemoChonk-Flash on four chips at 25.3 tokens per second, up from 17.7.

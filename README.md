@@ -35,7 +35,7 @@ The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning 
 sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.1.7 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.8 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --torch-backend cpu -e ".[quant]"
@@ -64,7 +64,7 @@ Changes per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Results
 
-TT-QuietBox 2, four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, tt-strata v0.1.7, traced decode, one user, MTP off, host CPU boost off, 30 December 2026. The prompt has 512 tokens of English prose. Decode generates 128 tokens near the start of the context (d0) or behind position 4,096 (d4096). Power and energy come from the chips' `hwmon` sensors, summed over all four and read at 4 Hz. All rows ran with the [decode options](#decode-options) below.
+TT-QuietBox 2, four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, tt-strata v0.1.7, traced decode, one user, MTP off, host CPU boost off, 30 December 2026. The prompt has 512 tokens of English prose. Decode generates 128 tokens near the start of the context (d0) or behind position 4,096 (d4096). Power and energy come from the chips' `hwmon` sensors, summed over all four and read at 4 Hz. All rows ran with the v0.1.7 decode defaults.
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | W | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
@@ -97,6 +97,13 @@ These options shorten a decode step. The output tokens stay the same unless the 
 | `STRATA_TILE_GDP`, `STRATA_DSA_ROW_IO`, `STRATA_FUSED_WIDE` | keep GDP heads in tiles, read only the score rows for the sparse mask, and fuse the three-stream residual | NemoChonk |
 | `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash with `STRATA_MOE_SHARDING=ep` |
 | `STRATA_NEMO_GDP_ROWS`, `_GDP_L1`, `_GDP_CONV`, `_ROUTER`, `_DN_PAIR`, `_DN_UNPACK`, `_DN_PREFETCH`, `_WIDE_PACK` | fuse the recurrence, the router, the expert down products and the residual reads of NemoChonk-Flash; `_GDP_CONV` and `_WIDE_PACK` round differently, so some tokens change | NemoChonk-Flash |
+| `STRATA_NEMO_SHORT_DSA`, `STRATA_NEMO_QKVG`, `STRATA_NEMO_GU_48`, `STRATA_NEMO_QK_L2`, `STRATA_NEMO_ROUTER_DOWN`, `STRATA_NEMO_GDP_PREP`, `STRATA_NEMO_ROW_CCL` | shorten sparse attention, projections, expert work, normalization, routing, GDP preparation and row gather | NemoChonk-Flash |
+| `STRATA_HEAD_RMS` | fuses head RMSNorm; rounds differently, so some tokens can change | NemoChonk-Flash |
+| `STRATA_STREAM_SPLIT`, `STRATA_I4_ATTN_IO` | split stream preparation and narrow the attention input and output | INTELLECT-4 |
+| `STRATA_QWEN38_FUSED_CCL_MHC` | fuses decode gather and mHC | Qwen3.8-Flash-Next with `--fast-kernels` |
+| `STRATA_Q38_PP_GDN`, `STRATA_Q38_PP_L1`, `STRATA_TILE_FWHT` | speed up prompt processing | Qwen3.8-Flash-Next |
+| `STRATA_GLIM_GU_NATIVE`, `STRATA_GLIM_DN_NATIVE` | keep a second BFP4 copy of expert codes; some tokens can change; set both to `0` before loading to skip it | Muse-Glimmer-1.5-30B |
+| `STRATA_GLIM_PACK`, `STRATA_GLIM_POST`, `STRATA_GLIM_SPREAD`, `STRATA_GLIM_GU_PAIR`, `STRATA_GLIM_PREFETCH`, `STRATA_GLIM_DOWN13` | pack and spread expert work, pair and prefetch reads, and shorten down projection and postprocessing | Muse-Glimmer-1.5-30B |
 | `STRATA_I4_FAST` | fuses stream mixing, sink attention, compression and routing; rounds differently, so some tokens change | INTELLECT-4 |
 | `STRATA_GU_SPREAD` | spreads the gate and up products of all experts over every worker core | Ling-3.2-flash, DeepSeek-V4.1-Flash |
 | `STRATA_FL_MODE=all` | runs all dense products on the fast kernel, which rounds differently, so some tokens change; reads prompts 3 % slower; `opt` turns it off | Ling-3.2-flash |
