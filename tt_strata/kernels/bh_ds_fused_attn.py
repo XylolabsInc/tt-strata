@@ -91,7 +91,11 @@ def ds_fused_decode_attn(
     """
     import ttnn
 
-    if int(qb_flat.shape[-1]) != h_loc * HEAD_DIM or int(kv.shape[-1]) != HEAD_DIM:
+    # INTELLECT-4 normalizes each head first. Each head still occupies
+    # HEAD_DIM/32 consecutive tiles with its only live row at offset zero.
+    per_head = (tuple(qb_flat.shape) == (1, h_loc, 1, HEAD_DIM)
+                and tuple(qb_flat.padded_shape) == (1, h_loc, TILE, HEAD_DIM))
+    if (not per_head and int(qb_flat.shape[-1]) != h_loc * HEAD_DIM) or int(kv.shape[-1]) != HEAD_DIM:
         raise ValueError(
             f"ds_fused_decode_attn: expected qb_flat width {h_loc * HEAD_DIM} and kv width {HEAD_DIM}, "
             f"got {tuple(qb_flat.shape)} and {tuple(kv.shape)}"
@@ -140,7 +144,7 @@ def ds_fused_decode_attn(
         w_tiles,
         c_tiles,
         scale_bits,
-        str(qb_flat.memory_config()),
+        per_head, str(qb_flat.memory_config()),
         str(kv.memory_config()),
         str(cos_rm.memory_config()),
         str(sin_rm.memory_config()),

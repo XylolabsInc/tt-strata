@@ -54,7 +54,7 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
     sm = SimpleNamespace(
         pack_layer_from_mixed_store=Mock(return_value={"sharding": "ep", "chips": 4, "routed_codecs": {CODEC_S2K}}),
         moe_layer_ep=lambda *a, **kw: calls.append(("decode", kw["gu_exp_cpb"], kw["reduce"])) or "routed",
-        reduce_sum_mesh=lambda a, n: calls.append(("reduce", a, n)) or "reduced",
+        reduce_sum_mesh=lambda a, n, **kw: calls.append(("reduce", a, n)) or "reduced",
     )
     smp = SimpleNamespace(moe_prefill_mckp_ep=lambda *a, **kw:
                           calls.append(("prefill", kw["T"], kw["gu_exp_cpb"], kw["reduce"])) or "routed")

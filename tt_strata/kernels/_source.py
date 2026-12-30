@@ -68,7 +68,7 @@ def load_cpp(name: str, role_define: str | None = None) -> str:
         overrides = _cb_overrides(txt)
         for header in (
             "strata_compat.h", "dense_ops.h", "q8_embedding.h", "strata_gu_tail.h",
-            "strata_store_done.h", "strata_cb_order.h",
+            "strata_store_done.h", "strata_cb_order.h", "bh_mhc_fixed.h",
         ):
             include = f'#include "{header}"'
             if include in txt:

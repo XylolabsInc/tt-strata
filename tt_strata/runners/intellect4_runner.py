@@ -8,12 +8,13 @@ ZERO host compute: embedding, 4-stream Sinkhorn-20 mHC (`BlackholeSinkhornMHC`),
 attention (16Q/chip TP4, `D=512`, trailing-64 interleaved RoPE via `J_64` + inverse output RoPE, exact
 `attn_sink` softmax, sliding_window=128 + CSA/HCA compressor, 8-group `wo_a` + `wo_b`), `L0..2` hash router
 & `L3..42` `sqrtsoftplus` top-6 router, stock `strata_moe` EP4 or TP4_I (`MCKP_2.95`, `swiglu_limit=10.0`,
-ZERO C++ kernel changes!), TP4 Megatron `BlackholeSwiGLUClamped` shared expert, HyperHead collapse, final
+optional fused decode), TP4 Megatron `BlackholeSwiGLUClamped` shared expert, HyperHead collapse, final
 RMSNorm, and TP4 `lm_head_fast_top1` argmax ALL run on Blackhole silicon (~26.6 GiB/chip resident).
 """
 from __future__ import annotations
 
 import argparse
+from copy import copy
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -27,6 +28,8 @@ from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .chat_requests import REQUEST_ERRORS, completion_budget, read_request, request_max_tokens, request_messages
+from . import v4_decode as v4
+from .v4_decode import apply_trailing_rope as _apply_trailing_rope_npu
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
@@ -183,29 +186,6 @@ def _build_dsv4_rope_dev(dev, chips: int, cfg: dict, max_seq: int) -> dict[str, 
     return out
 
 
-def _apply_trailing_rope_npu(x, cos_d, sin_d, j64, *, inverse: bool = False):
-    """100% on-NPU trailing-64 interleaved RoPE on `[..., T, 512]` (tile-aligned 448 + 64 split!)."""
-    import ttnn
-
-    sh = list(x.shape)
-    d = sh[-1]
-    r = int(cos_d.shape[-1])
-    x_pass = ttnn.slice(x, [0, 0, 0, 0], [sh[0], sh[1], sh[2], d - r])
-    x_rot = ttnn.slice(x, [0, 0, 0, d - r], [sh[0], sh[1], sh[2], d])
-    xr_j = ttnn.matmul(x_rot, j64)
-    p1 = ttnn.multiply(x_rot, cos_d)
-    ttnn.deallocate(x_rot)
-    p2 = ttnn.multiply(xr_j, sin_d)
-    ttnn.deallocate(xr_j)
-    xr_out = ttnn.subtract(p1, p2) if inverse else ttnn.add(p1, p2)
-    ttnn.deallocate(p1)
-    ttnn.deallocate(p2)
-    out = ttnn.concat([x_pass, xr_out], dim=3)
-    ttnn.deallocate(x_pass)
-    ttnn.deallocate(xr_out)
-    return out
-
-
 class BlackholeDeepseekV4Attention:
     """100% on-NPU TP4 DeepseekV4Attention (16Q/chip, 1KV replicated, D=512, trailing-64 RoPE, exact attn_sink)."""
 
@@ -237,19 +217,7 @@ class BlackholeDeepseekV4Attention:
         self.fmt = attn_fmt
         self.max_seq = max_seq
 
-        self.w_qa = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.wq_a.weight"), attn_fmt, chips)
-        self.q_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.q_norm.weight"), offset=0.0)
-        self.w_qb = tp4.sharded_col_matrix(dev, store.get_layer(lid, "attn.wq_b.weight"), attn_fmt, chips)
-        self.w_kv = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.wkv.weight"), attn_fmt, chips)
-        self.kv_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.kv_norm.weight"), offset=0.0)
-
-        # wo_a: [8 groups, 1024, 4096] -> 2 groups/chip TP4
-        woa = store.get_layer(lid, "attn.wo_a.weight").reshape(self.o_groups, self.o_rank, -1)
-        self.w_oa_groups = []
-        for g_loc in range(self.o_groups_loc):
-            ranks = [woa[r * self.o_groups_loc + g_loc].contiguous() for r in range(chips)]
-            self.w_oa_groups.append(tp4.sharded_col_ranks(dev, ranks, attn_fmt, chips))
-        self.w_ob = tp4.sharded_row_matrix(dev, store.get_layer(lid, "attn.wo_b.weight"), attn_fmt, chips)
+        v4.load_attention_weights(self, store, lid, fast_dense=False)
 
         # Per-chip attn_sink [1, H_loc, 1, 1] sharded on dim=1 across chips
         sinks_full = store.get_layer(lid, "attn.attn_sink").to(torch.bfloat16).reshape(1, self.n_q, 1, 1).contiguous()
@@ -361,37 +329,8 @@ class BlackholeDeepseekV4Attention:
         return out
 
     def _finish_output_npu(self, ao_1htd, cos_q, sin_q, t_pad: int, real_n: int):
-        """Undo query RoPE -> 2 local `wo_a` groups/chip -> concat -> TP4 `wo_b` -> CCL reduce."""
-        import ttnn
-        from tensix_runner import ops
-        from . import bh_tp4_ops as tp4
-
-        fid = ops.fidelity_for(self.fmt)
-        ao_unrot = _apply_trailing_rope_npu(ao_1htd, cos_q, sin_q, self.j64, inverse=True)
-        ttnn.deallocate(ao_1htd)
-        # [1, 16, t_pad, 512] -> permute [1, t_pad, 16, 512] -> split into 2 groups of [1, 1, t_pad, 8*512=4096]
-        ao_rm = ttnn.to_layout(ao_unrot, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(ao_unrot)
-        ao_p = ttnn.permute(ao_rm, (0, 2, 1, 3))
-        ttnn.deallocate(ao_rm)
-        ao_flat = ttnn.reshape(ao_p, (1, 1, t_pad, self.H_loc * self.D))
-        grp_w = (self.H_loc // self.o_groups_loc) * self.D  # 4096
-        oa_outs = []
-        for gl in range(self.o_groups_loc):
-            g_rm = ttnn.slice(ao_flat, [0, 0, 0, gl * grp_w], [1, 1, t_pad, (gl + 1) * grp_w])
-            g_tile = ttnn.to_layout(g_rm, ttnn.TILE_LAYOUT)
-            ttnn.deallocate(g_rm)
-            oa_outs.append(tp4.local_linear(g_tile, self.w_oa_groups[gl], fid))
-            ttnn.deallocate(g_tile)
-        del ao_flat
-        ttnn.deallocate(ao_p)
-        oa_cat = ttnn.concat(oa_outs, dim=3)
-        for t in oa_outs:
-            ttnn.deallocate(t)
-        y_part = tp4.local_linear(oa_cat, self.w_ob, fid)
-        ttnn.deallocate(oa_cat)
-        y = tp4.reduce_sum_mesh(y_part, self.chips) if self.chips > 1 else y_part
-        return ops.rows(y, t_pad)
+        oa_outs, fid = v4.output_groups(self, ao_1htd, cos_q, sin_q, t_pad)
+        return v4.project_output(self, self.chips, oa_outs, fid, t_pad, reduce=True, packed=False, retile=False)
 
     def _update_paged_one(self, pages, table, row_tile, idx: int) -> None:
         import ttnn
@@ -565,14 +504,44 @@ class BlackholeDeepseekV4Attention:
             ttnn.deallocate(ckv_rm)
             ttnn.deallocate(cg_rm)
 
-    def _compress_decode(self, x_dev, group):
+    def prepare_fast_weights(self, store, lid):
+        self.fast = v4.load_attention_weights(self, store, lid, fast_dense=True, decode_only=True)
+        if self.has_comp:
+            from . import bh_tp4_ops as tp4
+
+            for name in ("wkv", "wgate"):
+                weight = store.get_layer(lid, f"attn.compressor.{name}.weight")
+                setattr(self.fast, "comp_" + name, tp4.replicated_matrix(
+                    self.dev, weight, self.fmt, self.chips, force_fl=True,
+                ))
+
+    def _compress_decode(self, x_dev, group, *, fast=False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
         fid = ops.fidelity_for(self.fmt)
-        key = tp4.local_linear(x_dev, self.comp_wkv, fid)
-        gate = tp4.local_linear(x_dev, self.comp_wgate, fid)
+        w = self.fast if fast else self
+        key = tp4.local_linear(x_dev, w.comp_wkv, fid)
+        gate = tp4.local_linear(x_dev, w.comp_wgate, fid)
+        if fast:
+            pooled = self.decode_tail.update_pool(key, gate, group, self.comp_ape_dev)
+        else:
+            pooled = self._pool_stock(key, gate, group)
+        normed = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
+        if fast:
+            from ..kernels.bh_compressed import rotate_write
+            rotate_write(self, group, normed, self.comp_pages)
+            return
+        cos, sin = rope_rows(self.cos_c_rm, self.sin_c_rm, group.rope)
+        rot = _apply_trailing_rope_npu(normed, cos, sin, self.j64)
+        ttnn.deallocate(normed); ttnn.deallocate(cos); ttnn.deallocate(sin)
+        write_row(self.comp_pages, self.comp_table, self.cache_shard, rot, group.row)
+        ttnn.deallocate(rot)
+
+    def _pool_stock(self, key, gate, group):
+        import ttnn
+
         keys, gates = self.decode_tail.update(key, gate, group)
         if self.overlap:
             rate, d = self.comp_rate, self.D
@@ -598,12 +567,7 @@ class BlackholeDeepseekV4Attention:
         else:
             g = ttnn.add(gates, self.comp_ape_dev)
             pooled = pool_group(ttnn.clone(keys), g)
-        normed = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
-        cos, sin = rope_rows(self.cos_c_rm, self.sin_c_rm, group.rope)
-        rot = _apply_trailing_rope_npu(normed, cos, sin, self.j64)
-        ttnn.deallocate(normed); ttnn.deallocate(cos); ttnn.deallocate(sin)
-        write_row(self.comp_pages, self.comp_table, self.cache_shard, rot, group.row)
-        ttnn.deallocate(rot)
+        return pooled
 
     def _with_compressed_rows(self, window, capacity):
         import ttnn
@@ -615,17 +579,18 @@ class BlackholeDeepseekV4Attention:
         ttnn.deallocate(window); ttnn.deallocate(rows)
         return out
 
-    def forward(self, x_dev, real_n: int, start_pos: int, *, decode=None):
+    def forward(self, x_dev, real_n: int, start_pos: int, *, decode=None, fast=False, reduce=True):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
         fid = ops.fidelity_for(self.fmt)
         t_pad = int(x_dev.shape[-2])
-        qa_raw = tp4.local_linear(x_dev, self.w_qa, fid)
+        w = self.fast if fast else self
+        qa_raw = tp4.local_linear(x_dev, w.w_qa, fid)
         qa = tp4.fast_rms_norm(qa_raw, self.q_norm_w, self.eps); ttnn.deallocate(qa_raw)
-        qb_flat = tp4.local_linear(qa, self.w_qb, fid); ttnn.deallocate(qa)
-        kv_raw = tp4.local_linear(x_dev, self.w_kv, fid)
+        qb_flat = tp4.local_linear(qa, w.w_qb, fid); ttnn.deallocate(qa)
+        kv_raw = tp4.local_linear(x_dev, w.w_kv, fid)
         kv = tp4.fast_rms_norm(kv_raw, self.kv_norm_w, self.eps); ttnn.deallocate(kv_raw)
 
         # Reshape Q [1, 1, t_pad, 16*512] -> [1, 16, t_pad, 512] TILE + unweighted RMSNorm
@@ -633,6 +598,15 @@ class BlackholeDeepseekV4Attention:
         qb_4 = ttnn.permute(ttnn.reshape(qb_rm, (1, t_pad, self.H_loc, self.D)), (0, 2, 1, 3)); ttnn.deallocate(qb_rm)
         q_t = ttnn.to_layout(qb_4, ttnn.TILE_LAYOUT); ttnn.deallocate(qb_4)
         q_n = ops.rms_norm(q_t, None, self.eps); ttnn.deallocate(q_t)
+
+        if fast:
+            group = decode.groups[self.comp_rate] if self.has_comp else None
+            if group is not None:
+                self._compress_decode(x_dev, group, fast=True)
+            return v4.fused_attention(
+                self, w, q_n, kv, decode, fid, self.comp_pages if group else None,
+                group.mask if group else None, group.capacity if group else 0, reduce=reduce, packed=True,
+            )
 
         # Fetch cos/sin [1, 1, t_pad, 64] on NPU
         if decode is not None:
@@ -699,7 +673,6 @@ class BlackholeDeepseekV4MoE:
     def __init__(self, dev, chips: int, store: Intellect4Store, lid: int, h128, *, expert_sharding: str = "ep", mckp_selector=None):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
-        from .bh_kda_mla import BlackholeSwiGLUClamped
         from . import bh_tp4_ops as tp4
 
         c = store.cfg
@@ -732,15 +705,7 @@ class BlackholeDeepseekV4MoE:
         m_k[0, 0, 0, : self.k] = 1.0
         self.mask_k6 = _to_dev_rep(dev, m_k, chips)
 
-        self.shared_mlp = BlackholeSwiGLUClamped(
-            dev,
-            store.get_layer(lid, "ffn.shared_experts.w1.weight"),
-            store.get_layer(lid, "ffn.shared_experts.w3.weight"),
-            store.get_layer(lid, "ffn.shared_experts.w2.weight"),
-            fmt="bfp8",
-            swiglu_limit=self.limit,
-            chips=chips,
-        )
+        self.shared_mlp = v4.shared_expert(dev, store, lid, chips, self.limit, fast_dense=False)
         prefix = store.expert_prefix(lid)
         if self.tp4i:
             from tt_strata.kernels.strata_moe_tp4i import upload_packed_layer
@@ -813,21 +778,22 @@ class BlackholeDeepseekV4MoE:
             return ids_out, w_out
         return ids_rm_all, w_rm_all
 
-    def decode(self, x_row, tok_ids_dev):
-        import ttnn
-        from tt_strata.kernels import strata_moe as sm
+    def prepare_fast_weights(self, store, lid):
+        if not self.is_hash:
+            # Preserve the rounding of the bias in the stock top-k path.
+            bias = store.get_layer(lid, "ffn.gate.bias").to(torch.bfloat16)
+            self.fast_router = v4.router_weights(self.dev, store, lid, self.chips, bias)
+        self.fast_shared = v4.shared_expert(self.dev, store, lid, self.chips, self.limit, fast_dense=True)
 
-        ids_d, w_d = self._route_npu(x_row, 1, tok_ids_dev)
-        yr_loc = sm.moe_layer_ep(
-            x_row, self.P, ids_d, w_d, self.k, self.h128,
-            gu_exp_cpb=self.k if self.tp4i else 10,
-            swiglu_limit=self.limit, act_mode="swiglu", reduce=False, memory_config=ttnn.L1_MEMORY_CONFIG,
+    def decode(self, x_row, tok_ids_dev, *, fast=False, reduce=True):
+        if fast and not self.is_hash:
+            ids, weights = v4.learned_route(self, x_row, *self.fast_router)
+        else:
+            ids, weights = self._route_npu(x_row, 1, tok_ids_dev)
+        return v4.experts(
+            self, x_row, ids, weights, self.fast_shared if fast else self.shared_mlp,
+            reduce=reduce, packed=fast, spread=fast, gu_exp_cpb=self.k if self.tp4i else 10, retile=fast,
         )
-        ttnn.deallocate(ids_d); ttnn.deallocate(w_d)
-        ys_loc = self.shared_mlp.forward_partial(x_row, rows=1, out_mc=ttnn.L1_MEMORY_CONFIG)
-        y_loc = ttnn.add(yr_loc, ys_loc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
-        return sm.reduce_sum_mesh(y_loc, self.chips) if self.chips > 1 else y_loc
 
     def prefill(self, x_tile, real_n: int, tok_ids_dev):
         import ttnn
@@ -924,6 +890,10 @@ class Intellect4StrataHost:
         j64 = _make_j64_dev(dev, chips, int(self.cfg["qk_rope_head_dim"]))
         self.h128 = sm.fwht128_matrix(dev)
 
+        # Keep prefill and the baseline on the original weights. A single loaded
+        # mesh can change modes between prompts without duplicating the experts.
+        self.fast_available = use_trace and chips == 4 and os.environ.get("STRATA_I4_FAST", "1") != "0"
+        self.fast_decode = self.fast_available
         self.layers = []
         for l in range(self.n_layers):
             self.layers.append({
@@ -954,6 +924,17 @@ class Intellect4StrataHost:
                     expert_sharding=self.expert_sharding, mckp_selector=mckp_selector,
                 ),
             })
+            if self.fast_available:
+                lay = self.layers[-1]
+                for name in ("attn", "ffn"):
+                    hc = copy(lay[name + "_hc"])
+                    if hc.fn_t is None or hc.fn_t.dtype != ttnn.bfloat16 or (self.hc_mult, self.H) != (4, 4096):
+                        raise ValueError("STRATA_I4_FAST needs the standard BF16 4x4096 stream weights")
+                    hc.use_fast_aux = True
+                    hc.use_fpu = False
+                    lay[name + "_fast_hc"] = hc
+                lay["attn"].prepare_fast_weights(store, l)
+                lay["moe"].prepare_fast_weights(store, l)
             if (l + 1) % 8 == 0 or l == self.n_layers - 1:
                 print(f"[intellect4_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
@@ -1050,7 +1031,7 @@ class Intellect4StrataHost:
         yield from self._decode_trace.warm_eager(steps)
         if self.use_trace and not self._decode_trace._trace_failed:
             yield "preparing the decode traces", lambda: self._decode_trace.warm(
-                prefill=self.prefill, reset=self.reset_states, eager=self._decode_eager, record=record,
+                prefill=self.prefill, reset=self.reset_states, eager=self._decode_trace.run if self.fast_decode else self._decode_eager, record=record,
             )
 
     def _prefill_piece(self, ids: list[int], start: int, t_pad: int) -> tuple:
@@ -1078,6 +1059,7 @@ class Intellect4StrataHost:
         import ttnn
 
         self._decode_trace.begin_prompt()
+        self.fast_decode = self.fast_available and os.environ.get("STRATA_I4_FAST", "1") != "0"
         self.reset_states()
         *earlier, (start, real_n, t_pad) = prompt_pieces(len(ids), self.max_seq, trim_to_limit=False)
         for first, count, rows in earlier:
@@ -1112,6 +1094,9 @@ class Intellect4StrataHost:
         hyper = ttnn.to_layout(st4_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(st4_rm)
 
         for lay in self.layers:
+            if decode is not None and self.fast_decode:
+                hyper = self._fast_layer(lay, hyper, t_ids, decode)
+                continue
             post_a, comb_a, col_a = lay["attn_hc"].collapse(hyper)
             xn = tp4.fast_rms_norm(col_a, lay["attn_norm"], self.eps); ttnn.deallocate(col_a)
             ao = lay["attn"].forward(ops.rows(xn, 1), 1, pos_int, decode=decode); ttnn.deallocate(xn)
@@ -1124,6 +1109,34 @@ class Intellect4StrataHost:
         hn = self._hyper_head(hyper)
         ttnn.deallocate(hyper)
         return hn
+
+    def _fast_layer(self, lay, hyper, t_ids, decode):
+        import ttnn
+        from ..kernels.mckp_dispatch import RetryMckpTrace
+
+        # INTELLECT-4 uses this branch's stream projection before each norm.
+        # Each branch returns a local partial for the fused reduce + injection.
+        fold = os.environ.get("STRATA_CCL_MODE", "ag_r4").lower() == "ag_r4"
+        for name in ("attn", "ffn"):
+            hc = lay[name + "_fast_hc"]
+            post, comb, x = hc.prepare_decode(hyper, lay[name + "_norm"], self.eps, fuse=True, bf16_fn=True)
+            try:
+                if name == "attn":
+                    y = lay["attn"].forward(x, 1, 0, decode=decode, fast=True, reduce=not fold)
+                else:
+                    y = lay["moe"].decode(x, t_ids, fast=True, reduce=not fold)
+            except RetryMckpTrace:
+                # No injection will consume this branch's inputs.
+                for tensor in (hyper, post, comb):
+                    ttnn.deallocate(tensor)
+                raise
+            finally:
+                ttnn.deallocate(x)
+            if fold:
+                hyper = hc.gather_inject_reduce4(hyper, y, post, comb, pack_row=True)
+            else:
+                hyper = hc.inject(hyper, y, post, comb)
+        return hyper
 
     def _decode_eager(self, tok_id, pos_int):
         import ttnn
@@ -1140,6 +1153,12 @@ class Intellect4StrataHost:
     def _decode_body(self, inputs):
         import ttnn
 
+        if self.fast_decode:
+            from ..kernels._source import path_in_use
+            from ..kernels.bh_compressed import position_inputs
+
+            path_in_use("STRATA_I4_FAST")
+            position_inputs(inputs)
         e = ttnn.embedding(inputs.ids, self.embed_w, layout=ttnn.TILE_LAYOUT)
         e = ttnn.reshape(e, (1, 1, 1, self.H), (1, 1, TILE, self.H))
         return head_output(self, self._decode_layers(inputs.ids, e, 0, decode=inputs))

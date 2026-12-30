@@ -46,6 +46,8 @@ from .chat_requests import (
     REQUEST_ERRORS, completion_budget, read_request, request_effort, request_max_tokens,
     request_messages, request_thinking, template_ids, template_options, validate_tools,
 )
+from . import v4_decode as v4
+from .v4_decode import apply_trailing_rope as _apply_trailing_rope_npu
 from .compressed_decode import (
     CompressedDecode, CompressedTail, DecodeTraceError, free_head, head_output, pool_group, prepare_tables,
     read_head, read_window, rope_rows, warmed_model, window_pages, write_row,
@@ -428,24 +430,6 @@ def _build_dsv41_rope_dev(dev, chips: int, tc: dict, max_seq: int) -> dict[str, 
     return out
 
 
-def _apply_trailing_rope_npu(x, cos_d, sin_d, j64, *, inverse: bool = False):
-    import ttnn
-
-    sh = list(x.shape)
-    d = sh[-1]
-    r = int(cos_d.shape[-1])
-    x_pass = ttnn.slice(x, [0, 0, 0, 0], [sh[0], sh[1], sh[2], d - r])
-    x_rot = ttnn.slice(x, [0, 0, 0, d - r], [sh[0], sh[1], sh[2], d])
-    xr_j = ttnn.matmul(x_rot, j64)
-    p1 = ttnn.multiply(x_rot, cos_d); ttnn.deallocate(x_rot)
-    p2 = ttnn.multiply(xr_j, sin_d); ttnn.deallocate(xr_j)
-    xr_out = ttnn.subtract(p1, p2) if inverse else ttnn.add(p1, p2)
-    ttnn.deallocate(p1); ttnn.deallocate(p2)
-    out = ttnn.concat([x_pass, xr_out], dim=3)
-    ttnn.deallocate(x_pass); ttnn.deallocate(xr_out)
-    return out
-
-
 class BlackholeEngram:
     """100% on-NPU Engram gated residual injection (`layers [1, 14]`), TP4-sharded `wkv` (`39 MB/chip`)."""
 
@@ -753,18 +737,7 @@ class BlackholeDeepSeekV41Attention:
         fast_dense = _ds_fast_dense()
         if fast_dense:
             path_in_use("STRATA_DS_FAST_DENSE")
-        self.w_qa = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.wq_a.weight"), attn_fmt, chips, force_fl=fast_dense)
-        self.q_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.q_norm.weight"), offset=0.0)
-        self.w_qb = tp4.sharded_col_matrix(dev, store.get_layer(lid, "attn.wq_b.weight"), attn_fmt, chips, force_fl=fast_dense)
-        self.w_kv = tp4.replicated_matrix(dev, store.get_layer(lid, "attn.wkv.weight"), attn_fmt, chips, force_fl=fast_dense)
-        self.kv_norm_w = ops.norm_weight(dev, store.get_layer(lid, "attn.kv_norm.weight"), offset=0.0)
-
-        woa = store.get_layer(lid, "attn.wo_a.weight").reshape(self.o_groups, self.o_rank, -1)
-        self.w_oa_groups = []
-        for gl in range(self.o_groups_loc):
-            ranks = [woa[r * self.o_groups_loc + gl].contiguous() for r in range(chips)]
-            self.w_oa_groups.append(tp4.sharded_col_ranks(dev, ranks, attn_fmt, chips, force_fl=fast_dense))
-        self.w_ob = tp4.sharded_row_matrix(dev, store.get_layer(lid, "attn.wo_b.weight"), attn_fmt, chips, force_fl=fast_dense)
+        v4.load_attention_weights(self, store, lid, fast_dense=fast_dense)
 
         sinks_full = store.get_layer(lid, "attn.attn_sink").to(torch.bfloat16).reshape(1, self.n_q, 1, 1).contiguous()
         if chips > 1:
@@ -976,24 +949,36 @@ class BlackholeDeepSeekV41Attention:
 
         fid = ops.fidelity_for(self.fmt)
         key = tp4.local_linear(x_dev, self.comp_wkv, fid)
+        fast_pool = os.environ.get("STRATA_DS_FUSED_POOL") == "1"
         if self.comp_ratio == 1:
             pooled = key
         else:
             gate = tp4.local_linear(x_dev, self.comp_wgate, fid)
-            keys, gates = self.decode_tail.update(key, gate, group)
-            logical = (1, 1, self.comp_ratio, self.D)
-            padded = (1, 1, self.decode_tail.rows, self.D)
-            pooled = pool_group(*(ttnn.clone(ttnn.reshape(t, logical, padded)) for t in (keys, gates)))
+            if fast_pool:
+                pooled = self.decode_tail.update_pool(key, gate, group)
+            else:
+                keys, gates = self.decode_tail.update(key, gate, group)
+                logical = (1, 1, self.comp_ratio, self.D)
+                padded = (1, 1, self.decode_tail.rows, self.D)
+                pooled = pool_group(*(ttnn.clone(ttnn.reshape(t, logical, padded)) for t in (keys, gates)))
         latent = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
-        cos, sin = rope_rows(self.cos_c_rm, self.sin_c_rm, group.rope)
+        if not fast_pool:
+            cos, sin = rope_rows(self.cos_c_rm, self.sin_c_rm, group.rope)
         ik = tp4.local_linear(latent, self.idx_wk, fid)
         ik_n = ops.rms_norm(ik, self.idx_k_norm_w, self.eps); ttnn.deallocate(ik)
-        ik_rot = _apply_trailing_rope_npu(ik_n, cos, sin, self.j64); ttnn.deallocate(ik_n)
-        kv_rot = _apply_trailing_rope_npu(latent, cos, sin, self.j64); ttnn.deallocate(latent)
-        ttnn.deallocate(cos); ttnn.deallocate(sin)
-        write_row(self.idx_k_pages, self.comp_table, self.idx_k_shard, ik_rot, group.row)
-        write_row(self.comp_pages, self.comp_table, self.cache_shard, kv_rot, group.row)
-        ttnn.deallocate(ik_rot); ttnn.deallocate(kv_rot)
+        if fast_pool:
+            from ..kernels.bh_compressed import rotate_write
+
+            path_in_use("STRATA_DS_FUSED_POOL")
+            rotate_write(self, group, ik_n, self.idx_k_pages)
+            rotate_write(self, group, latent, self.comp_pages)
+        else:
+            ik_rot = _apply_trailing_rope_npu(ik_n, cos, sin, self.j64); ttnn.deallocate(ik_n)
+            kv_rot = _apply_trailing_rope_npu(latent, cos, sin, self.j64); ttnn.deallocate(latent)
+            ttnn.deallocate(cos); ttnn.deallocate(sin)
+            write_row(self.idx_k_pages, self.comp_table, self.idx_k_shard, ik_rot, group.row)
+            write_row(self.comp_pages, self.comp_table, self.cache_shard, kv_rot, group.row)
+            ttnn.deallocate(ik_rot); ttnn.deallocate(kv_rot)
         self._share_cache(shared, 0)
 
     def _compute_indexer_mask_npu(self, x_dev, qr, cos_q, sin_q, real_n, start_pos, c_pad, shared, *, mask=None):
@@ -1062,59 +1047,17 @@ class BlackholeDeepSeekV41Attention:
         return out
 
     def _finish_output_npu(self, ao_1htd, cos_q, sin_q, t_pad: int, real_n: int, *, reduce: bool = True):
-        import ttnn
-        from tensix_runner import ops
-        from . import bh_tp4_ops as tp4
-
-        fid = ops.fidelity_for(self.fmt)
-        ao_unrot = _apply_trailing_rope_npu(ao_1htd, cos_q, sin_q, self.j64, inverse=True); ttnn.deallocate(ao_1htd)
-        ao_rm = ttnn.to_layout(ao_unrot, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(ao_unrot)
-        ao_p = ttnn.permute(ao_rm, (0, 2, 1, 3)); ttnn.deallocate(ao_rm)
-        ao_flat = ttnn.reshape(ao_p, (1, 1, t_pad, self.H_loc * self.D))
-        grp_w = (self.H_loc // self.o_groups_loc) * self.D
-        oa_outs = []
-        for gl in range(self.o_groups_loc):
-            g_rm = ttnn.slice(ao_flat, [0, 0, 0, gl * grp_w], [1, 1, t_pad, (gl + 1) * grp_w])
-            g_tile = ttnn.to_layout(g_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(g_rm)
-            oa_outs.append(tp4.local_linear(g_tile, self.w_oa_groups[gl], fid)); ttnn.deallocate(g_tile)
-        del ao_flat; ttnn.deallocate(ao_p)
+        oa_outs, fid = v4.output_groups(self, ao_1htd, cos_q, sin_q, t_pad)
         return self._project_output(oa_outs, fid, t_pad, reduce)
 
     def _project_output(self, oa_outs: list, fid: str, t_pad: int, reduce: bool):
-        import ttnn
-        from tensix_runner import ops
-        from . import bh_tp4_ops as tp4
-
-        oa_cat = ttnn.concat(oa_outs, dim=3)
-        for t in oa_outs:
-            ttnn.deallocate(t)
-        if not reduce:
-            from tt_strata.kernels import strata_moe as sm
-
-            y = tp4.local_linear(oa_cat, self.w_ob, fid, mc=sm.ccl_mem_cfg()); ttnn.deallocate(oa_cat)
-        else:
-            packed_ccl = (t_pad == 1) and (self.chips == 4) and _ds_packed_ccl()
-            if packed_ccl:
-                path_in_use("STRATA_DS_PACKED_CCL")
-                y_mc = ttnn.L1_MEMORY_CONFIG if (os.environ.get("STRATA_CCL_L1", "").strip() or "1") == "1" else ttnn.DRAM_MEMORY_CONFIG
-                y_part = tp4.local_linear(oa_cat, self.w_ob, fid, mc=y_mc); ttnn.deallocate(oa_cat)
-                y = tp4.reduce_sum_mesh(y_part, self.chips, pack_row=True, num_links=2)
-            else:
-                y_part = tp4.local_linear(oa_cat, self.w_ob, fid); ttnn.deallocate(oa_cat)
-                y = tp4.reduce_sum_mesh(y_part, self.chips) if self.chips > 1 else y_part
-            ccl_mode = os.environ.get("STRATA_CCL_MODE", "").strip().lower()
-            used_reduce4 = (t_pad == 1) and (self.chips == 4) and (ccl_mode == "ag_r4" or (packed_ccl and not ccl_mode))
-            if t_pad == 1 and isinstance(self.w_ob, tp4._FLWeight) and not used_reduce4:
-                y_mc_out = y.memory_config()
-                y_rm = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(y)
-                y = ttnn.to_layout(y_rm, ttnn.TILE_LAYOUT, memory_config=y_mc_out); ttnn.deallocate(y_rm)
-        return ops.rows(y, t_pad)
+        packed = reduce and t_pad == 1 and self.chips == 4 and _ds_packed_ccl()
+        if packed:
+            path_in_use("STRATA_DS_PACKED_CCL")
+        return v4.project_output(self, self.chips, oa_outs, fid, t_pad, reduce=reduce, packed=packed)
 
     def _forward_decode_fused(self, x_dev, qa, qb_flat, kv, real_n: int, start_pos: int, shared: SharedKVState, decode, fid: str, *, reduce: bool = True):
         import ttnn
-        from tensix_runner import ops
-        from tt_strata.kernels.bh_ds_fused_attn import ds_fused_decode_attn
-        from . import bh_tp4_ops as tp4
 
         if self.is_kv_src:
             self._compress_decode(x_dev, decode.groups[self.comp_ratio], shared)
@@ -1141,34 +1084,12 @@ class BlackholeDeepSeekV41Attention:
         if group is not None:
             comp_mask = shared.comp_mask_dev if shared.comp_mask_dev is not None else group.mask
 
-        out_groups, kv_rot = ds_fused_decode_attn(
-            qb_flat,
-            kv,
-            self.cos_rm,
-            self.sin_rm,
-            decode.pos,
-            decode.first,
-            decode.kv_row,
-            self.kv_pages,
-            decode.window_mask,
-            self.sinks_dev,
-            comp_pages=comp_pages,
-            comp_mask=comp_mask,
-            h_loc=self.H_loc,
-            o_groups_loc=self.o_groups_loc,
-            window_span=decode.span,
-            c_pad=c_pad,
-            scale=self.scale,
+        packed = reduce and self.chips == 4 and _ds_packed_ccl()
+        if packed:
+            path_in_use("STRATA_DS_PACKED_CCL")
+        return v4.fused_attention(
+            self, self, qb_flat, kv, decode, fid, comp_pages, comp_mask, c_pad, reduce=reduce, packed=packed,
         )
-        ttnn.deallocate(qb_flat); ttnn.deallocate(kv)
-        write_row(self.kv_pages, self.kv_table, self.cache_shard, kv_rot, decode.kv_row)
-        ttnn.deallocate(kv_rot)
-
-        oa_outs = []
-        for gl in range(self.o_groups_loc):
-            oa_outs.append(tp4.local_linear(out_groups[gl], self.w_oa_groups[gl], fid))
-            ttnn.deallocate(out_groups[gl])
-        return self._project_output(oa_outs, fid, 1, reduce)
 
     def forward(self, x_dev, real_n: int, start_pos: int, shared: SharedKVState, *, decode=None, reduce: bool = True):
         import ttnn
@@ -1290,7 +1211,6 @@ class BlackholeDeepSeekV41MoE:
 
     def __init__(self, dev, chips: int, store: DeepSeekV41Store, lid: int, h128):
         from tt_strata.kernels import strata_moe as sm
-        from .bh_kda_mla import BlackholeSwiGLUClamped
         from . import bh_tp4_ops as tp4
 
         c = store.cfg
@@ -1313,25 +1233,12 @@ class BlackholeDeepSeekV41MoE:
         self.bias_dev = _to_dev_rep(dev, b_centered, chips, dtype=ttnn.float32)
         if fast_router:
             path_in_use("STRATA_DS_FAST_ROUTER")
-            from tt_strata.kernels.bh_group_router import pack_dense_bias_f32
-
-            # Single fast_linear weight copy in DRAM serves both decode and prefill via local_linear.
-            self.w_gate = tp4.replicated_fl_router_matrix(dev, store.get_layer(lid, "ffn.gate.weight"), chips, fmt="bf16")
-            self.bias_dense = pack_dense_bias_f32(dev, b_centered.reshape(-1), chips)
+            self.w_gate, self.bias_dense = v4.router_weights(dev, store, lid, chips, b_centered)
         else:
             self.w_gate = tp4.replicated_matrix(dev, store.get_layer(lid, "ffn.gate.weight"), "bf16", chips)
             self.bias_dense = None
 
-        self.shared_mlp = BlackholeSwiGLUClamped(
-            dev,
-            store.get_layer(lid, "ffn.shared_experts.w1.weight"),
-            store.get_layer(lid, "ffn.shared_experts.w3.weight"),
-            store.get_layer(lid, "ffn.shared_experts.w2.weight"),
-            fmt="bfp8",
-            swiglu_limit=self.limit,
-            chips=chips,
-            force_fl=fast_dense,
-        )
+        self.shared_mlp = v4.shared_expert(dev, store, lid, chips, self.limit, fast_dense=fast_dense)
         self.P = sm.pack_layer_from_mixed_store(
             dev,
             store.expert_prefix(lid),
@@ -1351,21 +1258,7 @@ class BlackholeDeepSeekV41MoE:
         from . import bh_tp4_ops as tp4
 
         if real_n == 1 and self.bias_dense is not None:
-            from tt_strata.kernels.bh_group_router import sigmoid_group_router_from_logits
-
-            logits = tp4.local_linear(x_dev, self.w_gate, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
-            ids_rm, w_rm = sigmoid_group_router_from_logits(
-                logits,
-                self.bias_dense,
-                E=self.E,
-                top_k=self.k,
-                n_group=1,
-                topk_group=1,
-                routed_scaling_factor=self.scale,
-                score_mode="sqrt_softplus",
-            )
-            ttnn.deallocate(logits)
-            return ids_rm, w_rm
+            return v4.learned_route(self, x_dev, self.w_gate, self.bias_dense)
 
         logits = tp4.local_linear(x_dev, self.w_gate, "hifi4", out32=True)  # FP32 [1, 1, t_pad, 384]
         sp = ttnn.softplus(logits); ttnn.deallocate(logits)
@@ -1387,39 +1280,9 @@ class BlackholeDeepSeekV41MoE:
         return ids_rm, w_rm
 
     def decode(self, x_row, *, reduce: bool = True):
-        import ttnn
-        from tt_strata.kernels import strata_moe as sm
-
-        ids_d, w_d = self._route_npu(x_row, 1)
-        yr_loc = sm.moe_layer_ep(
-            x_row, self.P, ids_d, w_d, self.k, self.h128,
-            swiglu_limit=self.limit, act_mode="swiglu", reduce=False, memory_config=ttnn.L1_MEMORY_CONFIG,
-        )
-        ttnn.deallocate(ids_d); ttnn.deallocate(w_d)
-        ys_loc = self.shared_mlp.forward_partial(x_row, rows=1, out_mc=ttnn.L1_MEMORY_CONFIG)
-        if not reduce:
-            y_loc = ttnn.add(yr_loc, ys_loc, memory_config=sm.ccl_mem_cfg())
-            ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
-            return y_loc
-        packed_ccl = (self.chips == 4) and _ds_packed_ccl()
-        if packed_ccl:
-            y_mc = ttnn.L1_MEMORY_CONFIG if (os.environ.get("STRATA_CCL_L1", "").strip() or "1") == "1" else ttnn.DRAM_MEMORY_CONFIG
-            y_loc = ttnn.add(yr_loc, ys_loc, memory_config=y_mc)
-            ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
-            y = sm.reduce_sum_mesh(y_loc, self.chips, pack_row=True, num_links=2)
-        else:
-            y_loc = ttnn.add(yr_loc, ys_loc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
-            y = sm.reduce_sum_mesh(y_loc, self.chips) if self.chips > 1 else y_loc
-        ccl_mode = os.environ.get("STRATA_CCL_MODE", "").strip().lower()
-        used_reduce4 = (self.chips == 4) and (ccl_mode == "ag_r4" or (packed_ccl and not ccl_mode))
-        if self.shared_mlp.megatron and not used_reduce4:
-            from . import bh_tp4_ops as tp4
-            if isinstance(self.shared_mlp.impl.w_down, tp4._FLWeight):
-                y_mc_out = y.memory_config()
-                y_rm = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(y)
-                y = ttnn.to_layout(y_rm, ttnn.TILE_LAYOUT, memory_config=y_mc_out); ttnn.deallocate(y_rm)
-        return y
+        ids, weights = self._route_npu(x_row, 1)
+        return v4.experts(self, x_row, ids, weights, self.shared_mlp, reduce=reduce,
+                          packed=reduce and self.chips == 4 and _ds_packed_ccl())
 
     def prefill(self, x_tile, real_n: int):
         import ttnn
@@ -1669,7 +1532,7 @@ class DeepSeekV41StrataHost:
         if self.use_trace and not self._decode_trace._trace_failed:
             # Only the fixed step has the fused attention, and its rounding can turn a near tie. The trace is compared
             # with the same step run directly then.
-            fused = os.environ.get("STRATA_DS_FUSED_ATTN", "0") == "1"
+            fused = any(os.environ.get(name) == "1" for name in ("STRATA_DS_FUSED_ATTN", "STRATA_DS_FUSED_POOL"))
             yield "preparing the decode traces", lambda: self._decode_trace.warm(
                 prefill=self._prefill, reset=self.reset, record=record,
                 eager=self._decode_trace.run if fused else self._decode_eager,

@@ -207,7 +207,7 @@ def test_mhc_partial_gather_forwards_layout(monkeypatch):
         monkeypatch.setattr(sm, "_gather_partials", gather)
         result = hc.gather_inject_reduce4(hyper, local, post, comb)
         assert result is inject.return_value
-        gather.assert_called_once_with(local, mc)
+        gather.assert_called_once_with(local, mc, force_pack=False, num_links=None)
         inject.assert_called_with(hyper, gathered, post, comb, packed=width is not None)
 
 

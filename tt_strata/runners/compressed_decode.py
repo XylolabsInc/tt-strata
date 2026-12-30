@@ -111,6 +111,15 @@ class CompressedTail:
                 ttnn.deallocate(tile)
             ttnn.deallocate(index)
 
+    def update_pool(self, key, gate, group, ape=None):
+        import ttnn
+        from ..kernels.bh_compressed import update_pool
+
+        pooled = update_pool(self, key, gate, group, ape)
+        ttnn.deallocate(key)
+        ttnn.deallocate(gate)
+        return pooled
+
     def update(self, key, gate, group):
         import ttnn
 
@@ -148,14 +157,16 @@ class DecodeInputs:
             ttnn.copy_host_to_device_tensor(src, self.buffers[name], cq_id=0)
         return self.buffers[name]
 
-    def write(self, pos):
+    def write(self, pos, *, position_only=False):
         def word(name, value, *, unsigned=False):
             if unsigned:
                 return self.put(name, torch.tensor([[value]], dtype=torch.uint32))
             return self.put(name, torch.tensor([value], dtype=torch.int32))
 
-        first, self.span, lead = window_span(pos, 1, self.window)
         self.pos = word("rope", pos, unsigned=True)
+        if position_only and hasattr(self, "groups"):
+            return
+        first, self.span, lead = window_span(pos, 1, self.window)
         self.kv_row = word("window write", pos + lead)
         # The v0.83.0 slice reader transfers one BF16 tile's worth of index bytes.
         for name, indices in (("first", [0, 0, first, 0]), ("end", [1, 1, first + self.span, self.width])):
@@ -283,7 +294,10 @@ class CompressedDecode:
         return tuple((r, groups_capacity(pos + 1, r, most), most) for r, most in self.rates)
 
     def _write(self, tok, pos, inputs):
-        inputs.write(pos)
+        if getattr(self.host, "fast_decode", False):
+            inputs.write(pos, position_only=True)
+        else:
+            inputs.write(pos)
         self.host._write_decode_token(inputs, tok, pos)
 
     def begin_prompt(self):

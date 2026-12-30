@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-program GLM-5.3-Flash decode stream preparation."""
+"""Single-program stream preparation for GLM-5.3-Flash and INTELLECT-4."""
 
 import os
 
@@ -17,23 +17,24 @@ COLLAPSE_PAGES = 2
 _SOURCES = {}
 
 
-def configured(hc):
+def configured(hc, *, bf16_fn=False):
     return (
         getattr(hc, "use_fast_aux", False)
         and hc.hc == 4
         and hc.iters == 20
         and os.environ.get("STRATA_MHC_PROJ_CORES", "16") == "16"
-        and os.environ.get("STRATA_FAST_RMSNORM", "0") == "1"
+        and os.environ.get("STRATA_FAST_RMSNORM", "1" if bf16_fn else "0") == "1"
     )
 
 
-def _input_device(hyper, fn, params, weight):
+def _input_device(hyper, fn, params, weight, *, bf16_fn=False):
     import ttnn
 
     bf16, tile, row = ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
+    # The shared projection reader accepts both tile sizes.
     specs = (
         (hyper, (1, 1, 4, 4096), (1, 1, 32, 4096), bf16, tile, BF_TILE),
-        (fn, (1, 1, 16384, 32), (1, 1, 16384, 32), ttnn.bfloat8_b, tile, BF8_TILE),
+        (fn, (1, 1, 16384, 32), (1, 1, 16384, 32), bf16 if bf16_fn else ttnn.bfloat8_b, tile, BF_TILE if bf16_fn else BF8_TILE),
         (params, (1, 1, 1, 32), (1, 1, 1, 32), ttnn.float32, row, 128),
         (weight, (1, 1, 128, 32), (1, 1, 128, 32), bf16, row, 64),
     )
@@ -98,10 +99,10 @@ def _source(role):
     return _SOURCES[role]
 
 
-def prepare(hyper, fn, params, weight, *, stream_eps, norm_eps):
+def prepare(hyper, fn, params, weight, *, stream_eps, norm_eps, bf16_fn=False):
     import ttnn
 
-    device = _input_device(hyper, fn, params, weight)
+    device = _input_device(hyper, fn, params, weight, bf16_fn=bf16_fn)
     grid = _grid(device)
     if grid is None:
         return None
@@ -135,13 +136,14 @@ def _build(coords, xy, tensors, stream_eps, norm_eps):
     worker_cores, gate_cores, rms_core = corerange(workers), corerange(gates), corerange([reducer])
     xy_workers, xy_gates, xy_rms = xy[:PARTS], xy[PARTS:-1], xy[-1]
     bs, fs = ttnn.bfloat16, ttnn.float32
+    fn_bytes = tensors[1].buffer_page_size()
     # Allocate a lockstep control page before the RMS-only mailbox.
     # This fixes the mailbox offset even with different persistent L1
     # high-water marks on individual cores.
     cbs = [_cb(all_cores, 30, bs, CONTROL_BYTES, 1), _cb(rms_core, 31, bs, BF_TILE, 4)]
     cbs.extend([
         _cb(worker_cores, 0, bs, BF_TILE, 8),
-        _cb(worker_cores, 1, ttnn.bfloat8_b, BF8_TILE, 8),
+        _cb(worker_cores, 1, tensors[1].dtype, fn_bytes, 8),
         _cb(worker_cores, 2, bs, BF_TILE, 1),
         _cb(worker_cores, 3, bs, BF_TILE, 1),
         _cb(worker_cores, 4, bs, BF_TILE, 1),
@@ -199,7 +201,7 @@ def _build(coords, xy, tensors, stream_eps, norm_eps):
     rms_args[reducer.x][reducer.y] = xy_workers
     kernels = [
         kernel("STREAM_WORKER_READ", worker_cores, ttnn.ReaderConfigDescriptor(),
-               [128, 4, SPAN, BF8_TILE] + accessor(hyper, fn, weight), read_args),
+               [128, 4, SPAN, fn_bytes] + accessor(hyper, fn, weight), read_args),
         kernel("STREAM_WORKER_WRITE", worker_cores, ttnn.WriterConfigDescriptor(), accessor(out), write_args),
         kernel("STREAM_WORKER_COMPUTE", worker_cores, compute_cfg(13), [4 * SPAN]),
         kernel("STREAM_GATE", gate_cores, ttnn.ReaderConfigDescriptor(),
