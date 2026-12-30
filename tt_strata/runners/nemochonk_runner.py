@@ -452,6 +452,7 @@ class NemoChonkDecoderBlock:
         self.ffn_type = spec["ffn_type"]
         self.eps = host.eps
         self.chips = host.chips
+        self.flash_decode = host.flash_decode
         max_forget = float(p["residual"]["wide_residual"]["retention"]["max_forget"])
 
         def g(k: str) -> torch.Tensor:
@@ -694,13 +695,14 @@ class NemoChonkDecoderBlock:
         if self.ffn_type == "moe":
             x_attn, shortcut = self.attn_wr.read_normed_pair(
                 streams, self.attn_norm, self.sc_readout, self.sc_norm, self.eps,
+                flash_decode=self.flash_decode,
             )
         else:
-            x_attn = self.attn_wr.read_normed(streams, self.attn_norm, self.eps)
+            x_attn = self.attn_wr.read_normed(streams, self.attn_norm, self.eps, flash_decode=self.flash_decode)
             shortcut = None
 
         if self.mixer_type == "gdp":
-            y_attn = self.mixer.decode(x_attn)
+            y_attn = self.mixer.decode(x_attn, flash_decode=self.flash_decode)
         else:
             y_attn = self.mixer.decode(x_attn, cur_pos, use_sparse=use_sparse_dsa)
         ttnn.deallocate(x_attn)
@@ -708,14 +710,17 @@ class NemoChonkDecoderBlock:
         ttnn.deallocate(y_attn)
 
         if self.ffn_type == "dense":
-            x_ffn = self.ffn_wr.read_normed(streams, self.ffn_norm, self.eps)
+            x_ffn = self.ffn_wr.read_normed(streams, self.ffn_norm, self.eps, flash_decode=self.flash_decode)
             y_ffn = self.ffn(x_ffn, rows=1)
             ttnn.deallocate(x_ffn)
             streams = self.ffn_wr.write(streams, y_ffn, dealloc_old=True)
             ttnn.deallocate(y_ffn)
         elif self.ffn_type == "moe":
-            x_ffn = self.ffn_wr.read_normed(streams, self.ffn_norm, self.eps)
-            y_ffn = self.ffn.decode(x_ffn, shortcut)
+            x_ffn = self.ffn_wr.read_normed(streams, self.ffn_norm, self.eps, flash_decode=self.flash_decode)
+            if self.flash_decode:
+                y_ffn = self.ffn.decode(x_ffn, shortcut, flash_decode=True)
+            else:
+                y_ffn = self.ffn.decode(x_ffn, shortcut)
             ttnn.deallocate(x_ffn)
             ttnn.deallocate(shortcut)
             streams = self.ffn_wr.write(streams, y_ffn, dealloc_old=True)
@@ -763,6 +768,12 @@ class NemoChonkHost:
             self._mckp_selector = mckp_dispatch.ModeSelector("nemochonk_flash", self.expert_sharding, self.chips)
         validate_expert_sharding(store, self.chips, self.expert_sharding, self.moe_mode)
         validate_prompt_piece(store, self.chips, self.max_seq, trunk_profile, self.expert_sharding, self.moe_mode)
+        moe = p.get("moe", {})
+        latent_dim = moe.get("expert_latent_dim", moe.get("latent_dim", 0))
+        self.flash_decode = (self.chips == 4 and self.moe_mode == "strata"
+                             and self.dim == 5632 and int(latent_dim) == 1536)
+        if self.flash_decode:
+            enable_measured("nemochonk_flash", chips=self.chips)
 
         if trunk_profile is None:
             # EP1 Nano fits BFP8 shared experts. The BFP4 shared projections
@@ -1036,7 +1047,7 @@ class NemoChonkHost:
                     dim=0,
                 ).to(torch.bfloat16).contiguous()
 
-        normed = self.final_readout.read_normed(streams, self.final_norm, self.eps)
+        normed = self.final_readout.read_normed(streams, self.final_norm, self.eps, flash_decode=self.flash_decode)
         for s in streams:
             ttnn.deallocate(s)
 

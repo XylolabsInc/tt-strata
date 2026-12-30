@@ -97,9 +97,15 @@ class BlackholeWideReadout:
             acc = nxt
         return acc
 
-    def read_normed(self, streams: list, norm_w, eps: float, *, memory_config=None):
+    def read_normed(self, streams: list, norm_w, eps: float, *, memory_config=None, flash_decode=False):
         import ttnn
         from . import bh_tp4_ops as tp4
+        if flash_decode and os.environ.get("STRATA_NEMO_WIDE_PACK") == "1":
+            from tt_strata.kernels import bh_nemo_wide
+
+            out = bh_nemo_wide.read_normed(streams, ((self.read_w, norm_w),), eps, memory_config)
+            if out is not None:
+                return out[0]
         if os.environ.get("STRATA_NEMO_WIDE_NORM") == "1":
             from tt_strata.kernels import bh_wide_read_norm
 
@@ -123,7 +129,16 @@ class BlackholeWideReadout:
         eps: float,
         *,
         memory_config=None,
+        flash_decode=False,
     ):
+        if flash_decode and os.environ.get("STRATA_NEMO_WIDE_PACK") == "1":
+            from tt_strata.kernels import bh_nemo_wide
+
+            out = bh_nemo_wide.read_normed(
+                streams, ((self.read_w, norm_w), (other.read_w, other_norm_w)), eps, memory_config,
+            )
+            if out is not None:
+                return out
         if os.environ.get("STRATA_NEMO_WIDE_NORM") == "1":
             from tt_strata.kernels import bh_wide_read_norm
 
@@ -137,8 +152,8 @@ class BlackholeWideReadout:
                 path_in_use("STRATA_NEMO_WIDE_NORM")
                 return out
         return (
-            self.read_normed(streams, norm_w, eps, memory_config=memory_config),
-            other.read_normed(streams, other_norm_w, eps, memory_config=memory_config),
+            self.read_normed(streams, norm_w, eps, memory_config=memory_config, flash_decode=flash_decode),
+            other.read_normed(streams, other_norm_w, eps, memory_config=memory_config, flash_decode=flash_decode),
         )
 
 
@@ -563,7 +578,7 @@ class BlackholeGDP:
         ttnn.deallocate(inv)
         return out
 
-    def _tiled_qkv(self, qkv):
+    def _tiled_qkv(self, qkv, *, packed=False):
         """Batch Q and all Householder keys for one FP32 normalization."""
         import ttnn
 
@@ -576,25 +591,70 @@ class BlackholeGDP:
         ttnn.deallocate(qk)
         normalized = self._l2_f32(qk_f)
         ttnn.deallocate(qk_f)
-        q = ttnn.slice(normalized, [0, 0, 0, 0], [1, hl, 1, dk])
-        q_n = ttnn.multiply(q, self.q_scale)
-        ttnn.deallocate(q)
-        keys = ttnn.slice(normalized, [0, hl, 0, 0], [1, hl * (u + 1), 1, dk])
-        ttnn.deallocate(normalized)
-        keys = ttnn.fill_implicit_tile_padding(keys, 0.0)
+        if not packed:
+            q = ttnn.slice(normalized, [0, 0, 0, 0], [1, hl, 1, dk])
+            q_n = ttnn.multiply(q, self.q_scale)
+            ttnn.deallocate(q)
+            keys = ttnn.slice(normalized, [0, hl, 0, 0], [1, hl * (u + 1), 1, dk])
+            ttnn.deallocate(normalized)
+            keys = ttnn.fill_implicit_tile_padding(keys, 0.0)
         v = ttnn.slice(qkv, [0, 0, 0, split], [1, 1, 1, self.c_conv])
         values = ttnn.typecast(ttnn.experimental.view(v, (hl, u, 1, dv)), ttnn.float32)
         ttnn.deallocate(v)
+        if packed:
+            return normalized, values
         return q_n, ttnn.experimental.view(keys, (hl, u, 1, dk)), values
 
-    def _recurrence_one(self, qkv_c_row, gate_row, dec_f32_row, bet_f32_row):
+    def _convolve(self, qkv_raw):
+        import ttnn
+        # Causal depthwise conv1d (k=4) + SiLU + in-place ring shift
+        acc = ttnn.multiply(qkv_raw, self.conv_taps[self.conv_k - 1])
+        for j in range(self.conv_k - 1):
+            term = ttnn.multiply(self.conv_ring[j], self.conv_taps[j])
+            nxt = ttnn.add(acc, term); ttnn.deallocate(acc); ttnn.deallocate(term); acc = nxt
+        for j in range(self.conv_k - 2):
+            ttnn.copy(self.conv_ring[j + 1], self.conv_ring[j])
+        ttnn.copy(qkv_raw, self.conv_ring[self.conv_k - 2])
+        ttnn.deallocate(qkv_raw)
+        qkv_c = ttnn.silu(acc); ttnn.deallocate(acc)
+        return qkv_c
+
+    def _convolve_projected(self, qkvg, db):
+        import ttnn
+        from tt_strata.kernels.bh_gdp_l1 import convolution
+
+        acc, gate, decay, beta = convolution(qkvg, db, self.conv_ring, self.conv_taps)
+        ttnn.deallocate(qkvg)
+        ttnn.deallocate(db)
+        qkv_c = ttnn.silu(acc)
+        ttnn.deallocate(acc)
+        return qkv_c, gate, decay, beta
+
+    def _bounded_decay(self, dec_f32_row):
+        import ttnn
+        dec_sh = ttnn.add(dec_f32_row, self.dt_bias)
+        sp = ttnn.softplus(dec_sh); ttnn.deallocate(dec_sh)
+        g_pad = ttnn.multiply(self.neg_exp_a, sp); ttnn.deallocate(sp)
+        if self.decay_lb is not None:
+            g_cl = ttnn.clamp(g_pad, min=self.decay_lb); ttnn.deallocate(g_pad); g_pad = g_cl
+        exp_g_pad = ttnn.exp(g_pad); ttnn.deallocate(g_pad)
+        return exp_g_pad
+
+    def _recurrence_one(self, qkv_c_row, gate_row, dec_f32_row, bet_f32_row, *, flash_decode=False):
         """Exact 1-token GDP Householder recurrence + RMSNormGated -> [1, 1, 1, g_loc] BF16 TILE."""
         import ttnn
 
         hl = self.H_loc
-        tiled = (os.environ.get("STRATA_TILE_GDP") == "1" and self.Dk % TILE == self.Dv % TILE == 0
+        use_rows = flash_decode and os.environ.get("STRATA_NEMO_GDP_ROWS") == "1"
+        tiled = (os.environ.get("STRATA_TILE_GDP", "1" if use_rows else "0") == "1"
+                 and self.Dk % TILE == self.Dv % TILE == 0
                  and self.U > 1 and not qkv_c_row.is_sharded() and not gate_row.is_sharded())
-        if tiled:
+        packed = (tiled and use_rows
+                  and (self.chips, hl, self.U, self.Dk, self.Dv, self.conv_k) == (4, 10, 3, 128, 64, 4)
+                  and not dec_f32_row.is_sharded() and not bet_f32_row.is_sharded())
+        if packed:
+            normalized, values = self._tiled_qkv(qkv_c_row, packed=True)
+        elif tiled:
             q_n, k_r4, v_r4 = self._tiled_qkv(qkv_c_row)
         else:
             # 1) Split convolved q, k, v in TILE (all exact multiples of 32!)
@@ -614,27 +674,42 @@ class BlackholeGDP:
             v_r4 = ttnn.reshape(v_rm, (1, hl, self.U, self.Dv))
 
         # 2) Bounded log-decay in FP32: g = clamp(-exp(A_log) * softplus(dec + dt_bias), min=decay_lb)
-        dec_sh = ttnn.add(dec_f32_row, self.dt_bias)
-        sp = ttnn.softplus(dec_sh); ttnn.deallocate(dec_sh)
-        g_pad = ttnn.multiply(self.neg_exp_a, sp); ttnn.deallocate(sp)
-        if self.decay_lb is not None:
-            g_cl = ttnn.clamp(g_pad, min=self.decay_lb); ttnn.deallocate(g_pad); g_pad = g_cl
-        exp_g_pad = ttnn.exp(g_pad); ttnn.deallocate(g_pad)
-        exp_g_rm = ttnn.to_layout(exp_g_pad, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(exp_g_pad)
-        exp_g_sl = ttnn.slice(exp_g_rm, [0, 0, 0, 0], [1, 1, 1, hl]); ttnn.deallocate(exp_g_rm)
-        exp_g = ttnn.to_layout(ttnn.reshape(exp_g_sl, (1, hl, 1, 1)), ttnn.TILE_LAYOUT); ttnn.deallocate(exp_g_sl)
+        exp_g_pad = self._bounded_decay(dec_f32_row)
+        if not packed:
+            exp_g_rm = ttnn.to_layout(exp_g_pad, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(exp_g_pad)
+            exp_g_sl = ttnn.slice(exp_g_rm, [0, 0, 0, 0], [1, 1, 1, hl]); ttnn.deallocate(exp_g_rm)
+            exp_g = ttnn.to_layout(ttnn.reshape(exp_g_sl, (1, hl, 1, 1)), ttnn.TILE_LAYOUT); ttnn.deallocate(exp_g_sl)
 
         # 3) FP32 sigmoid beta: [1, 1, 1, bet_pad] -> [1, H_loc, U, 1] RM
         bet_sig = ttnn.sigmoid(bet_f32_row)
-        bet_rm = ttnn.to_layout(bet_sig, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(bet_sig)
-        bet_sl = ttnn.slice(bet_rm, [0, 0, 0, 0], [1, 1, 1, hl * self.U]); ttnn.deallocate(bet_rm)
-        bet_r4 = ttnn.reshape(bet_sl, (1, hl, self.U, 1))
+        if packed and os.environ.get("STRATA_NEMO_GDP_L1") == "1":
+            from tt_strata.kernels.bh_gdp_l1 import recurrence
+
+            out = recurrence(normalized, values, exp_g_pad, bet_sig, self.state, self.q_scale)
+            for src in (normalized, values, exp_g_pad, bet_sig):
+                ttnn.deallocate(src)
+            return self._gate_output(out, gate_row, tiled=True)
+
+        if packed:
+            from tt_strata.kernels.bh_gdp_rows import split
+
+            q, keys_u, values_u, exp_g, betas_u = split(normalized, values, exp_g_pad, bet_sig)
+            for src in (normalized, values, exp_g_pad, bet_sig):
+                ttnn.deallocate(src)
+            q_n = ttnn.multiply(q, self.q_scale)
+            ttnn.deallocate(q)
+        else:
+            bet_rm = ttnn.to_layout(bet_sig, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(bet_sig)
+            bet_sl = ttnn.slice(bet_rm, [0, 0, 0, 0], [1, 1, 1, hl * self.U]); ttnn.deallocate(bet_rm)
+            bet_r4 = ttnn.reshape(bet_sl, (1, hl, self.U, 1))
 
         # 4) Decay state + U Householder updates in FP32
         st = ttnn.multiply(self.state, exp_g)
         ttnn.deallocate(exp_g)
         for u in range(self.U):
-            if tiled:
+            if packed:
+                ku, vu, bu = keys_u[u], values_u[u], betas_u[u]
+            elif tiled:
                 ku = ttnn.experimental.view(
                     ttnn.slice(k_r4, [0, u, 0, 0], [hl, u + 1, 1, self.Dk]), (1, hl, 1, self.Dk))
                 vu = ttnn.experimental.view(
@@ -650,8 +725,9 @@ class BlackholeGDP:
                 vu_t = ttnn.to_layout(vu_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(vu_rm)
                 vu = ttnn.typecast(vu_t, ttnn.float32); ttnn.deallocate(vu_t)
 
-            bu_rm = ttnn.slice(bet_r4, [0, 0, u, 0], [1, hl, u + 1, 1])
-            bu = ttnn.to_layout(bu_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(bu_rm)
+            if not packed:
+                bu_rm = ttnn.slice(bet_r4, [0, 0, u, 0], [1, hl, u + 1, 1])
+                bu = ttnn.to_layout(bu_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(bu_rm)
 
             pred = ttnn.matmul(ku, st, compute_kernel_config=self._ck_f32)
             diff = ttnn.subtract(vu, pred); ttnn.deallocate(vu); ttnn.deallocate(pred)
@@ -663,13 +739,19 @@ class BlackholeGDP:
             st_nxt = ttnn.add(st, upd); ttnn.deallocate(st); ttnn.deallocate(upd)
             st = st_nxt
 
-        ttnn.deallocate(k_r4 if tiled else k_rm)
-        ttnn.deallocate(v_r4 if tiled else v_rm)
-        ttnn.deallocate(bet_sl)
+        if not packed:
+            ttnn.deallocate(k_r4 if tiled else k_rm)
+            ttnn.deallocate(v_r4 if tiled else v_rm)
+            ttnn.deallocate(bet_sl)
         ttnn.copy(st, self.state)
         out = ttnn.matmul(q_n, st, compute_kernel_config=self._ck_f32)  # [1, hl, 1, Dv] FP32
         ttnn.deallocate(q_n); ttnn.deallocate(st)
 
+        return self._gate_output(out, gate_row, tiled)
+
+    def _gate_output(self, out, gate_row, tiled):
+        import ttnn
+        hl = self.H_loc
         # 5) RMSNormGated(norm_before_gate=False, group_size=Dv, activation="silu")
         if tiled:
             g_f = ttnn.typecast(ttnn.experimental.view(gate_row, (1, hl, 1, self.Dv)), ttnn.float32)
@@ -698,7 +780,7 @@ class BlackholeGDP:
         flat = ttnn.to_layout(ttnn.reshape(norm_rm, (1, 1, 1, self.g_loc)), ttnn.TILE_LAYOUT); ttnn.deallocate(norm_rm)
         return flat
 
-    def decode(self, x_row, *, reduce: bool = True, out_mc=None):
+    def decode(self, x_row, *, reduce: bool = True, out_mc=None, flash_decode=False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -706,14 +788,23 @@ class BlackholeGDP:
         fid = ops.fidelity_for(self.fmt)
         x1 = ops.rows(x_row, 1)
         qkvg = tp4.local_linear(x1, self.w_qkvg, fid)
-        qkv_raw = ttnn.slice(qkvg, [0, 0, 0, 0], [1, 1, 1, self.c_conv])
-        gate_row = ttnn.slice(qkvg, [0, 0, 0, self.c_conv], [1, 1, 1, self.c_conv + self.g_loc])
-        ttnn.deallocate(qkvg)
+        use_conv = (flash_decode and os.environ.get("STRATA_NEMO_GDP_CONV") == "1"
+                    and os.environ.get("STRATA_FUSED_GDP") != "1"
+                    and (self.chips, self.c_conv, self.conv_k, self.g_loc, self.dec_pad, self.bet_pad)
+                    == (4, 7040, 4, 640, 32, 32)
+                    and not qkvg.is_sharded() and qkvg.dtype == ttnn.bfloat16)
+        if not use_conv:
+            qkv_raw = ttnn.slice(qkvg, [0, 0, 0, 0], [1, 1, 1, self.c_conv])
+            gate_row = ttnn.slice(qkvg, [0, 0, 0, self.c_conv], [1, 1, 1, self.c_conv + self.g_loc])
+            ttnn.deallocate(qkvg)
 
         db = tp4.local_linear(x1, self.w_db, "hifi4", out32=True)
-        dec_row = ttnn.slice(db, [0, 0, 0, 0], [1, 1, 1, self.dec_pad])
-        bet_row = ttnn.slice(db, [0, 0, 0, self.dec_pad], [1, 1, 1, self.dec_pad + self.bet_pad])
-        ttnn.deallocate(db)
+        if use_conv:
+            qkv_c, gate_row, dec_row, bet_row = self._convolve_projected(qkvg, db)
+        else:
+            dec_row = ttnn.slice(db, [0, 0, 0, 0], [1, 1, 1, self.dec_pad])
+            bet_row = ttnn.slice(db, [0, 0, 0, self.dec_pad], [1, 1, 1, self.dec_pad + self.bet_pad])
+            ttnn.deallocate(db)
 
         use_fused = False
         if os.environ.get("STRATA_FUSED_GDP") == "1":
@@ -736,18 +827,9 @@ class BlackholeGDP:
             ttnn.deallocate(qkv_raw); ttnn.deallocate(gate_row)
             ttnn.deallocate(dec_row); ttnn.deallocate(bet_row)
         else:
-            # Causal depthwise conv1d (k=4) + SiLU + in-place ring shift
-            acc = ttnn.multiply(qkv_raw, self.conv_taps[self.conv_k - 1])
-            for j in range(self.conv_k - 1):
-                term = ttnn.multiply(self.conv_ring[j], self.conv_taps[j])
-                nxt = ttnn.add(acc, term); ttnn.deallocate(acc); ttnn.deallocate(term); acc = nxt
-            for j in range(self.conv_k - 2):
-                ttnn.copy(self.conv_ring[j + 1], self.conv_ring[j])
-            ttnn.copy(qkv_raw, self.conv_ring[self.conv_k - 2])
-            ttnn.deallocate(qkv_raw)
-            qkv_c = ttnn.silu(acc); ttnn.deallocate(acc)
-
-            o_flat = self._recurrence_one(qkv_c, gate_row, dec_row, bet_row)
+            if not use_conv:
+                qkv_c = self._convolve(qkv_raw)
+            o_flat = self._recurrence_one(qkv_c, gate_row, dec_row, bet_row, flash_decode=flash_decode)
             ttnn.deallocate(qkv_c); ttnn.deallocate(gate_row); ttnn.deallocate(dec_row); ttnn.deallocate(bet_row)
 
         y_part = tp4.local_linear(o_flat, self.w_o, fid, mc=out_mc)
@@ -1349,13 +1431,24 @@ class BlackholeLatentRouter:
             **kw,
         )
 
-    def route_row(self, x_row):
+    def route_row(self, x_row, *, flash_decode=False):
         """Route one `[1, 1, 1, D]` token -> `(ids_u16 [1,1,1,32] L1 RM, w_bf16 [1,1,1,32] L1 RM)`."""
         import ttnn
         from tt_strata.kernels.bh_group_router import sigmoid_group_router_fused
         from . import bh_tp4_ops as tp4
 
         logits = tp4.local_linear(x_row, self.w_gate, "hifi4", out32=True)
+        if (flash_decode and os.environ.get("STRATA_NEMO_ROUTER") == "1" and self.bias_space == "logit"
+                and (self.chips, self.E, self.top_k) == (4, 512, 10)):
+            from tt_strata.kernels.bh_group_router import sigmoid_group_router_from_logits
+
+            result = sigmoid_group_router_from_logits(
+                logits, self.bias, E=512, top_k=10, n_group=1, topk_group=1,
+                routed_scaling_factor=self.scale, score_mode="logit_bias")
+            ttnn.deallocate(logits)
+            path_in_use("STRATA_NEMO_ROUTER")
+            return result
+
         scores = ttnn.sigmoid(logits)
         choice = ttnn.add(logits if self.bias_space == "logit" else scores, self.bias)
         ttnn.deallocate(logits)
@@ -1469,7 +1562,7 @@ class BlackholeFlashStrataMoE:
             chips=self.chips,
         )
 
-    def decode(self, ffn_in_row, shortcut_row):
+    def decode(self, ffn_in_row, shortcut_row, *, flash_decode=False):
         import ttnn
         from tensix_runner import ops
         from tt_strata.kernels import strata_moe as sm
@@ -1479,7 +1572,7 @@ class BlackholeFlashStrataMoE:
         x_sc = ops.rows(shortcut_row, 1)
         x_ffn = ops.rows(ffn_in_row, 1)
 
-        ids_l1, w_l1 = self.router.route_row(x_sc)
+        ids_l1, w_l1 = self.router.route_row(x_sc, flash_decode=flash_decode)
         z = tp4.local_linear(x_sc, self.w_down, fid, mc=ttnn.L1_MEMORY_CONFIG)
         z_rot = sm.fwht128(z, self.h128, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(z)
@@ -1499,6 +1592,7 @@ class BlackholeFlashStrataMoE:
                 x_rot=z_rot,
                 reduce=False,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
+                flash_decode=flash_decode,
             )
             if yr_loc is None:
                 yr_loc = y_s

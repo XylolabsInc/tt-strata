@@ -3,9 +3,8 @@
 """Decode options that are on by default, per runner.
 
 Each option was timed on four chips against the same build with the option off,
-with identical token ids and bit-equal layer outputs. A runner turns on only the
-options measured with its own models. The other runners leave them off. Set a
-variable to 0 to turn its option off.
+with identical token IDs. A runner turns on the options measured with its own
+models. Set a variable to 0 to turn its option off.
 """
 
 import os
@@ -19,6 +18,11 @@ MEASURED = {
     # STRATA_BALANCE_MCKP_GU acts only on the NemoChonk-Flash expert shape.
     "nemochonk": _SHARED + (
         "STRATA_TILE_GDP", "STRATA_DSA_ROW_IO", "STRATA_FUSED_WIDE", "STRATA_BALANCE_MCKP_GU",
+    ),
+    "nemochonk_flash": (
+        "STRATA_NEMO_GDP_ROWS", "STRATA_NEMO_GDP_L1", "STRATA_NEMO_DN_PAIR",
+        "STRATA_NEMO_DN_UNPACK", "STRATA_NEMO_ROUTER", "STRATA_NEMO_DN_PREFETCH",
+        "STRATA_NEMO_GDP_CONV", "STRATA_NEMO_WIDE_PACK",
     ),
     "devstral2_123b": ("STRATA_PACK_DECODE_CCL", "STRATA_REUSE_DECODE_ROPE"),
 }

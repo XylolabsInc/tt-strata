@@ -34,8 +34,15 @@ void kernel_main() {
     const uint32_t l_dst = get_write_ptr(cb_logits);
     const uint32_t b_dst = get_write_ptr(cb_bias);
 
+#if !defined(STRATA_GRL_LOGIT_BIAS)
     noc_async_read(bias_acc.get_noc_addr(0), b_dst, FP32_TILE);
+#endif
     for (uint32_t t = 0; t < NT; ++t) {
+#if defined(STRATA_GRL_LOGIT_BIAS)
+        const uint64_t ba = bias_acc.get_noc_addr(t);
+        noc_async_read(ba, b_dst + t * 64u, 64u);
+        noc_async_read(ba + 1024u, b_dst + 1024u + t * 64u, 64u);
+#endif
         const uint64_t la = logits_acc.get_noc_addr(t);
         noc_async_read(la, l_dst + t * 64u, 64u);
         noc_async_read(la + 1024u, l_dst + 1024u + t * 64u, 64u);
@@ -130,6 +137,10 @@ void kernel_main() {
     copy_init(cb_bias);
     copy_tile(cb_bias, 0, 1);
 #endif
+#if defined(STRATA_GRL_LOGIT_BIAS)
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 2);
+#endif
     sigmoid_tile_init<false>();
     sigmoid_tile<VectorMode::R, false, true>(0);
 
@@ -138,8 +149,10 @@ void kernel_main() {
     copy_init(cb_bias);
     copy_tile(cb_bias, 0, 1);
 #endif
+#if !defined(STRATA_GRL_LOGIT_BIAS)
     add_binary_tile_init();
     add_binary_tile(0, 1, 2);
+#endif
     tile_regs_commit();
 
     tile_regs_wait();

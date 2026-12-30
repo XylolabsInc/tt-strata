@@ -86,7 +86,7 @@ def write(root, known: set | None = None) -> Path | None:
     config = root / "config.json"
     config = json.loads(config.read_text()) if config.is_file() else {}
     config = config.get("text_config", config)
-    for path in sorted(p for d in (root, *(x for x in root.iterdir() if x.is_dir())) for p in d.iterdir()):
+    for path in sorted(p for d in (root, *(x for x in root.iterdir() if x.is_dir() and x.name[0] != ".")) for p in d.iterdir()):
         name = str(path.relative_to(root))
         if name in (known or ()):
             continue

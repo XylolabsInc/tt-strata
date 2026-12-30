@@ -35,7 +35,7 @@ The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning 
 sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.1.6 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.7 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --torch-backend cpu -e ".[quant]"
@@ -84,7 +84,7 @@ The runner checks live worker L1 and the separate linked configuration on the fi
 
 ### Decode options
 
-These options shorten a decode step; the output tokens stay the same, except with `STRATA_FL_MODE`. Together they make decode up to 30% faster (NemoChonk-Nano at 4,096 tokens).
+These options shorten a decode step. The output tokens stay the same unless the table says otherwise.
 
 | Variable | What it does | On by default in the runners for |
 |---|---|---|
@@ -92,6 +92,8 @@ These options shorten a decode step; the output tokens stay the same, except wit
 | `STRATA_REUSE_TRACE_INPUTS` | reuses the host input buffers between traced steps | the same models, without Devstral-2 |
 | `STRATA_TILE_GDP`, `STRATA_DSA_ROW_IO`, `STRATA_FUSED_WIDE` | keep GDP heads in tiles, read only the score rows for the sparse mask, and fuse the three-stream residual | NemoChonk |
 | `STRATA_BALANCE_MCKP_GU` | splits gate columns across idle expert workers | NemoChonk-Flash with `STRATA_MOE_SHARDING=ep` |
+| `STRATA_NEMO_GDP_ROWS`, `_GDP_L1`, `_GDP_CONV`, `_ROUTER`, `_DN_PAIR`, `_DN_UNPACK`, `_DN_PREFETCH`, `_WIDE_PACK` | fuse the recurrence, the router, the expert down products and the residual reads of NemoChonk-Flash; `_GDP_CONV` and `_WIDE_PACK` round differently, so some tokens change | NemoChonk-Flash |
+| `STRATA_I4_FAST` | fuses stream mixing, sink attention, compression and routing; rounds differently, so some tokens change | INTELLECT-4 |
 | `STRATA_GU_SPREAD` | spreads the gate and up products of all experts over every worker core | Ling-3.2-flash, DeepSeek-V4.1-Flash |
 | `STRATA_FL_MODE=all` | runs all dense products on the fast kernel, which rounds differently, so some tokens change; reads prompts 3 % slower; `opt` turns it off | Ling-3.2-flash |
 | `STRATA_REUSE_DECODE_ROPE` | gathers the RoPE rows once per token | Devstral-2 |

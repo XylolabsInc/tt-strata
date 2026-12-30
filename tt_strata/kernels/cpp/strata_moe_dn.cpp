@@ -427,6 +427,14 @@ void kernel_main() {
 
     uint32_t s_eid[16];
     for (uint32_t s = 0; s < K; ++s) {
+#if defined(STRATA_DN_STAGE)
+        // TP4_I has all ten experts on this chip. The writer publishes
+        // five individual products and scales in ascending slot order.
+        if (s / 5u != get_arg_val<uint32_t>(9)) {
+            s_eid[s] = 0xFFFFu;
+            continue;
+        }
+#endif
         const uint32_t e = IDS32 ? ids32[s] : ids16[s];
         s_eid[s] = e;
         if (e != 0xFFFFu) {
@@ -518,7 +526,12 @@ void kernel_main() {
         smdn::zero_l1(z, get_write_ptr(cb_x), BF_TILE);
     }
     if (need_xs) {
+#if defined(STRATA_DN_PREFETCH)
+        // Both activation slots have the same live rows for every expert.
+        smdn::zero_l1(z, get_write_ptr(cb_xs), 2u * IT * BF_TILE);
+#else
         smdn::zero_l1(z, get_write_ptr(cb_xs), IT * BF_TILE);
+#endif
         if constexpr (R_ACT < 32u) {
             smdn::zero_l1(z, get_write_ptr(cb_s), S_PAGES * BF_TILE);
         }
@@ -1885,6 +1898,12 @@ void kernel_main() {
     silu_tile_init();
 
     cb_wait_front(cb_one, 1);
+#if defined(STRATA_DN_REDUCE)
+    constexpr uint32_t ncols = 1;
+    constexpr bool has_bfp4 = false, has_strata = true;
+    cb_reserve_back(cb_ds, 1);
+    for (uint32_t s = 0; s < K; ++s) smdn_c::accum_ds(1, s != 0);
+#else
     cb_wait_front(cb_meta, 1);
     uint32_t ncols = read_tile_value(cb_meta, 0, 0);
     uint32_t s_codec[16];
@@ -1901,6 +1920,9 @@ void kernel_main() {
     for (uint32_t s = 0; s < K; ++s) {
         const uint32_t codec = s_codec[s];
         if (codec == CODEC_SKIP) continue;
+#if defined(STRATA_DN_STAGE)
+        if (codec != CODEC_S2K && codec != CODEC_S3K) continue;
+#endif
 #if defined(STRATA_DN_SPLIT)
         if (!dn_routed(codec)) continue;
 #endif
@@ -1956,8 +1978,10 @@ void kernel_main() {
             cb_push_back(cb_d, ncols);
             sm_ops::pop(cb_xs, IT);
 
+#if !defined(STRATA_DN_STAGE)
             smdn_c::accum_ds(ncols, has_strata);
             has_strata = true;
+#endif
         } else if (codec == CODEC_S2K) {
             cb_wait_front(cb_xs, IT);
             cb_reserve_back(cb_d, ncols);
@@ -2108,8 +2132,10 @@ void kernel_main() {
             cb_push_back(cb_d, ncols);
             sm_ops::pop(cb_xs, IT);
 
+#if !defined(STRATA_DN_STAGE)
             smdn_c::accum_ds(ncols, has_strata);
             has_strata = true;
+#endif
         } else if (codec == CODEC_S3K) {
             cb_wait_front(cb_xs, IT);
             cb_reserve_back(cb_d, ncols);
@@ -2316,10 +2342,19 @@ void kernel_main() {
             cb_push_back(cb_d, ncols);
             sm_ops::pop(cb_xs, IT);
 
+#if !defined(STRATA_DN_STAGE)
             smdn_c::accum_ds(ncols, has_strata);
             has_strata = true;
+#endif
         }
     }
+
+#if defined(STRATA_DN_STAGE)
+    // D and S are consumed by the writer. Do not add a pair of subtotals.
+    sm_ops::pop(cb_one, 1);
+    return;
+#endif
+#endif
 
 #if defined(STRATA_DN_SPLIT)
     if (split_cnt > 1u) {

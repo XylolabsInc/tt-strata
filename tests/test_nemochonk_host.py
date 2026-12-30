@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 import torch
@@ -121,22 +123,24 @@ def test_mxfp4_unpack_and_bfp8_tiles_exact():
 
 
 @pytest.mark.parametrize(
-    "chips,lossless,profile,gdp,shared",
+    "chips,lossless,latent_dim,profile,gdp,shared,flash_decode",
     [
-        (1, False, None, "bfp8", "bfp8"),
-        (2, False, None, "bfp4", "bfp4"),
-        (4, False, None, "bfp4", "bfp4"),
-        (1, True, None, "bfp4", "bfp4"),
-        (4, True, None, "bfp4", "bfp4"),
-        (1, False, "balanced", "bfp4", "bfp4"),
-        (4, False, "gdp_bfp8", "bfp8", "bfp4"),
+        (1, False, 1536, None, "bfp8", "bfp8", False),
+        (2, False, 1536, None, "bfp4", "bfp4", False),
+        (4, False, 1536, None, "bfp4", "bfp4", True),
+        (4, False, 768, None, "bfp4", "bfp4", False),
+        (1, True, 768, None, "bfp4", "bfp4", False),
+        (4, True, 768, None, "bfp4", "bfp4", False),
+        (1, False, 1536, "balanced", "bfp4", "bfp4", False),
+        (4, False, 1536, "gdp_bfp8", "bfp8", "bfp4", True),
     ],
 )
-def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, gdp, shared):
+def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, latent_dim, profile, gdp, shared, flash_decode):
     import sys
     from types import SimpleNamespace
 
     from tt_strata import kernels
+    from tt_strata.runners.decode_options import MEASURED
     from tt_strata.runners import nemochonk_runner
 
     class FirstWeightRead(Exception):
@@ -146,6 +150,10 @@ def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, 
         raise FirstWeightRead
 
     monkeypatch.setenv("STRATA_CHECK_UPLOADS", "0")  # there is no chip here
+    options = MEASURED["nemochonk_flash"]
+    for option in options:
+        monkeypatch.setenv(option, "")
+        monkeypatch.delenv(option)
     monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=None))
     monkeypatch.setitem(
@@ -154,17 +162,23 @@ def test_nemochonk_default_trunk_profile(monkeypatch, chips, lossless, profile, 
     monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(fwht128_matrix=lambda _: None), raising=False)
     monkeypatch.setattr(nemochonk_runner, "check_ep1_context", lambda *_: None)
     store = SimpleNamespace(
-        params={"dim": 32, "vocab_size": 32, "norm_eps": 1e-5, "dsa": {"topk": 2048},
+        params={"dim": 5632, "vocab_size": 32, "norm_eps": 1e-5, "dsa": {"topk": 2048},
+                "moe": {"expert_latent_dim": latent_dim, "expert_hidden_dim": 7168 if latent_dim == 1536 else 4096,
+                        "num_experts": 512},
                 "residual": {"wide_residual": {"num_residuals": 3}}},
         blocks=[{"ffn_type": "moe", "mixer_idx": 5}],
         has_nano_ep4=lambda _: lossless,
+        has_tp4i=lambda _: latent_dim == 1536,
         get_global=get_weight,
     )
     host = nemochonk_runner.NemoChonkHost.__new__(nemochonk_runner.NemoChonkHost)
     with pytest.raises(FirstWeightRead):
-        host.__init__(store, None, chips=chips, trunk_profile=profile)
+        host.__init__(store, None, chips=chips, trunk_profile=profile,
+                      expert_sharding="ep" if latent_dim == 768 else None)
 
     assert host.moe_mode == ("nano_bfp8" if lossless else "strata")
+    assert host.flash_decode == flash_decode
+    assert {option for option in options if os.environ.get(option) == "1"} == (set(options) if flash_decode else set())
     assert (host.gdp_default_fmt, host.shared_default_fmt) == (gdp, shared)
     assert (host.dsa_fmt, host.dense_fmt, host.latent_fmt) == ("bfp8",) * 3
 
@@ -422,7 +436,7 @@ def test_nemo_wide_norm_switch_and_l1_budget(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from tt_strata.kernels import bh_wide_read_norm
+    from tt_strata.kernels import bh_nemo_wide, bh_wide_read_norm
     from tt_strata.runners import bh_tp4_ops as tp4
     from tt_strata.runners.bh_nemochonk import BlackholeWideReadout
     from tt_strata.runners.nemochonk_runner import NemoChonkDecoderBlock
@@ -457,6 +471,9 @@ def test_nemo_wide_norm_switch_and_l1_budget(monkeypatch):
     monkeypatch.delenv("STRATA_FUSED_WIDE", raising=False)
     fused = Mock()
     monkeypatch.setattr(bh_wide_read_norm, "wide_read_norm", fused)
+    packed = Mock(side_effect=[("p0",), ("p1", "p2")])
+    monkeypatch.setattr(bh_nemo_wide, "read_normed", packed)
+    monkeypatch.setenv("STRATA_NEMO_WIDE_PACK", "1")
     norm_mock = Mock(side_effect=["out0", "out1", "out2"])
     monkeypatch.setattr(tp4, "fast_rms_norm", norm_mock)
 
@@ -466,7 +483,10 @@ def test_nemo_wide_norm_switch_and_l1_budget(monkeypatch):
     assert op0.read_normed(streams, "w0", 1e-5) == "out0"
     assert op0.read_normed_pair(streams, "w0", op1, "w1", 1e-5) == ("out1", "out2")
     fused.assert_not_called()
+    packed.assert_not_called()
     assert norm_mock.call_count == 3
+    assert op0.read_normed(streams, "w0", 1e-5, flash_decode=True) == "p0"
+    assert op0.read_normed_pair(streams, "w0", op1, "w1", 1e-5, flash_decode=True) == ("p1", "p2")
 
     # Switch on: read_normed uses 1 branch, read_normed_pair uses 2 branches.
     monkeypatch.setenv("STRATA_NEMO_WIDE_NORM", "1")
@@ -484,6 +504,7 @@ def test_nemo_wide_norm_switch_and_l1_budget(monkeypatch):
     blk = object.__new__(NemoChonkDecoderBlock)
     blk.ffn_type = "moe"
     blk.mixer_type = "gdp"
+    blk.flash_decode = True
     blk.eps = 1e-5
     blk.attn_norm = "an"
     blk.sc_norm = "sn"
@@ -492,12 +513,12 @@ def test_nemo_wide_norm_switch_and_l1_budget(monkeypatch):
     blk.attn_wr.read_normed_pair.return_value = ("x_attn", "sc")
     blk.attn_wr.write.return_value = ["s0'", "s1'", "s2'"]
     blk.sc_readout = "sc_r"
-    blk.mixer = SimpleNamespace(decode=lambda x: "y_attn")
+    blk.mixer = SimpleNamespace(decode=lambda x, *, flash_decode: "y_attn")
     blk.ffn_wr = Mock()
     blk.ffn_wr.read_normed.return_value = "x_ffn"
     blk.ffn_wr.write.return_value = ["s0''", "s1''", "s2''"]
-    blk.ffn = SimpleNamespace(decode=lambda x, sc: "y_ffn")
+    blk.ffn = SimpleNamespace(decode=lambda x, sc, *, flash_decode: "y_ffn")
     out_streams = blk.decode(streams, "pos")
     assert out_streams == ["s0''", "s1''", "s2''"]
-    blk.attn_wr.read_normed_pair.assert_called_once_with(streams, "an", "sc_r", "sn", 1e-5)
-    blk.ffn_wr.read_normed.assert_called_once_with(["s0'", "s1'", "s2'"], "fn", 1e-5)
+    blk.attn_wr.read_normed_pair.assert_called_once_with(streams, "an", "sc_r", "sn", 1e-5, flash_decode=True)
+    blk.ffn_wr.read_normed.assert_called_once_with(["s0'", "s1'", "s2'"], "fn", 1e-5, flash_decode=True)

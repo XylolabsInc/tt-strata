@@ -17,6 +17,8 @@ PACKER_FILES = {
     "bh_gated_add_pack_compute.cpp",
     "bh_clamped_swiglu_compute.cpp",
     "bh_gdn_gates_sfpu_compute.cpp",
+    "bh_gdp_conv_compute.cpp",
+    "bh_gdp_l1_compute.cpp",
     "bh_gdp_step_compute.cpp",
     "bh_glm53_stream_prepare_compute.cpp",
     "bh_kda_1pass_compute.cpp",
@@ -321,6 +323,8 @@ GUARDED_FRAGMENTS = {
 NOC = "A completed NoC read supplied the payload."
 PACKER = "The packer wrote the payload."
 EXCEPTIONS = {
+    "bh_nemo_rms_reader.cpp": ((NOC, ("cb_push_back(0,6)", "cb_push_back(1,1)")),),
+    "bh_dn_reduce_reader.cpp": ((NOC, ("cb_push_back(6,10)", "cb_push_back(7,10)")),),
     "bh_wide_read_norm_data.cpp": (
         ("The writing branch ends with its own read-back.", (
             "cb_push_back(cb_s_in,num_streams)",
@@ -392,6 +396,11 @@ EXCEPTIONS = {
             "cb_push_back(cb_an,1)",
         )),
     ),
+    "bh_gdp_conv_reader.cpp": ((NOC, (
+        "cb_push_back(0,8)", "cb_push_back(1,8)", "cb_push_back(5,1)", "cb_push_back(6,4)",
+    )),),
+    "bh_gdp_l1_reader.cpp": ((NOC, ("cb_push_back(4,12)", "cb_push_back(6,3)", "cb_push_back(3,4)")),),
+    "bh_gdp_l1_writer.cpp": ((NOC, ("cb_push_back(0,4)",)),),
     "bh_gdp_step_reader.cpp": (
         (NOC, (
             "cb_push_back(cb_const,1u)",

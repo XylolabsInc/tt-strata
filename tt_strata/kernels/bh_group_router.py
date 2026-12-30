@@ -162,14 +162,18 @@ def sigmoid_group_router_from_logits(
     extra_id0: int = 0,
     score_mode: str = "sigmoid",
 ):
-    """1-core 0-sem Fused SFPU score (sigmoid or sqrt_softplus) + bias + group-limited top-k from FP32 TILE logits."""
+    """Fused SFPU score, bias and group-limited top-k from FP32 TILE logits.
+
+    logit_bias selects by logits + bias and weights by sigmoid(logits).
+    """
     import struct
     import ttnn
-    if score_mode not in ("sigmoid", "sqrt_softplus"):
-        raise ValueError(f"Unsupported router score_mode {score_mode!r}; expected 'sigmoid' or 'sqrt_softplus'")
+    if score_mode not in ("sigmoid", "sqrt_softplus", "logit_bias"):
+        raise ValueError(f"Unsupported router score_mode {score_mode!r}; "
+                         "expected 'sigmoid', 'sqrt_softplus' or 'logit_bias'")
     assert E <= 512 and E % 32 == 0 and top_k <= 32
     # Without this the sigmoid path copies logits and bias through SrcA, which keeps 10 of the 23 mantissa bits.
-    full_bits = score_mode == "sqrt_softplus" or os.environ.get("STRATA_ROUTER_FULL_BITS", "1") == "1"
+    full_bits = score_mode != "sigmoid" or os.environ.get("STRATA_ROUTER_FULL_BITS", "1") == "1"
     if full_bits and score_mode == "sigmoid":
         path_in_use("STRATA_ROUTER_FULL_BITS")
     dev = logits_f32_tile.device()
@@ -225,11 +229,13 @@ def sigmoid_group_router_from_logits(
             ]
         if score_mode == "sqrt_softplus":
             defines += "#define STRATA_GRL_SQRT_SOFTPLUS 1\n"
+        row_bias = "#define STRATA_GRL_LOGIT_BIAS 1\n" if score_mode == "logit_bias" else ""
+        defines += row_bias
         comp_src = _grl_src("STRATA_GRL_COMPUTE", defines)
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 ttnn.KernelDescriptor(
-                    kernel_source=_grl_src("STRATA_GRL_READER"),
+                    kernel_source=_grl_src("STRATA_GRL_READER", row_bias),
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=cores, compile_time_args=ct_r, runtime_args=rd,
                     config=ttnn.ReaderConfigDescriptor(),

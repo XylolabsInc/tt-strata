@@ -3,18 +3,27 @@
 
 # Changelog
 
-## v0.1.6
+## v0.1.7
 
-- Check every weight in device memory while a model loads. The chips sum their own
-  memory; a tensor that arrived wrong is sent again, and loading stops if it never
-  arrives right. `STRATA_CHECK_UPLOADS=0` turns it off. `STRATA_CHECK_FILES=1` also
-  compares the weights files with the store's `SHA256SUMS` before loading.
+- Decode NemoChonk-Flash on four chips in 38.8 ms per token, down from 56.1.
+  The recurrence reads its operands in one program and stays in L1, convolution
+  and projection splits are fused, the router scores and selects in one kernel,
+  expert down products are split, unpacked and prefetched, and residual reads are
+  packed for RMSNorm. `STRATA_NEMO_GDP_ROWS`, `STRATA_NEMO_GDP_L1`,
+  `STRATA_NEMO_GDP_CONV`, `STRATA_NEMO_ROUTER`, `STRATA_NEMO_DN_PAIR`,
+  `STRATA_NEMO_DN_UNPACK`, `STRATA_NEMO_DN_PREFETCH` and `STRATA_NEMO_WIDE_PACK`
+  turn a single change off with `0`. `GDP_CONV` and `WIDE_PACK` round differently,
+  so some greedy tokens change.
+- Decode INTELLECT-4 on four chips in 46.8 ms per token, down from 98.3. Stream
+  mixing, sink attention, compression and routing run in fused kernels, and
+  prompts are read as before. It rounds differently, so some greedy tokens change.
+  `STRATA_I4_FAST=0` before loading goes back.
 - Check the weights in host memory before they are used. A pack can carry
   `weight_sums.json` with a sum for every tensor; a tensor that differs is read from
   the disk again. `python -m tt_strata.packers.weight_sums STORE` writes the list.
   Packs without it load as before, with a note.
 - Spread the gate and up products of all experts over every worker on
-  Ling-3.2-flash and DeepSeek-V4.1-Flash. 10 % and 3 to 4 % more tokens per second, same tokens.
+  Ling-3.2-flash and DeepSeek-V4.1-Flash. The tokens stay the same.
   `STRATA_GU_SPREAD=0` goes back, `=1` turns it on for other models.
 - Run all dense products of Ling-3.2-flash on the fast kernel. 6 % more tokens per second,
   prompts are read 3 % slower. It rounds differently, so some tokens change.
@@ -23,6 +32,13 @@
 - Keep all mantissa bits in the fused router of hydra-1-flash.
   `STRATA_ROUTER_FULL_BITS=0` goes back to the copy that keeps ten of them, `=1` turns it
   on for GLM-5.3-Flash.
+
+## v0.1.6
+
+- Check every weight in device memory while a model loads. The chips sum their own
+  memory; a tensor that arrived wrong is sent again, and loading stops if it never
+  arrives right. `STRATA_CHECK_UPLOADS=0` turns it off. `STRATA_CHECK_FILES=1` also
+  compares the weights files with the store's `SHA256SUMS` before loading.
 - Wait for both routes of a four-chip gather. On a ring, `ttnn.all_gather` (TT-NN
   0.83) signals completion on one of its two routes, so the next op could read a
   row before all of it had arrived. Gathers now use `all_gather_async` there.

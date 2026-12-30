@@ -12,6 +12,11 @@ from tt_strata.wave2.model_specs import PROFILES
 
 RUNNERS = Path(__file__).parents[1] / "tt_strata" / "runners"
 OPTIONS = {option for options in MEASURED.values() for option in options}
+NEMO_FLASH_ON = {
+    "STRATA_NEMO_GDP_ROWS", "STRATA_NEMO_GDP_L1", "STRATA_NEMO_DN_PAIR",
+    "STRATA_NEMO_DN_UNPACK", "STRATA_NEMO_ROUTER", "STRATA_NEMO_DN_PREFETCH",
+    "STRATA_NEMO_GDP_CONV", "STRATA_NEMO_WIDE_PACK",
+}
 DEVSTRAL_DEFAULTS = {
     "STRATA_CCL_MODE": "ag_r4",
     "STRATA_CCL_L1": "1",
@@ -47,6 +52,17 @@ def test_explicit_zero_wins(monkeypatch):
     assert _on() == set(MEASURED["nemochonk"]) - {"STRATA_TILE_GDP"}
 
 
+def test_nemo_flash_defaults(monkeypatch):
+    assert set(MEASURED["nemochonk_flash"]) == NEMO_FLASH_ON
+    for name, options in MEASURED.items():
+        if name != "nemochonk_flash":
+            assert not NEMO_FLASH_ON.intersection(options)
+    for option in NEMO_FLASH_ON:
+        monkeypatch.setenv(option, "0")
+    enable_measured("nemochonk_flash")
+    assert not _on()
+
+
 def test_devstral_keeps_explicit_settings(monkeypatch):
     overrides = {
         "STRATA_CCL_MODE": "",
@@ -63,7 +79,7 @@ def test_devstral_keeps_explicit_settings(monkeypatch):
 
 
 @pytest.mark.parametrize("chips", [1, 2])
-@pytest.mark.parametrize("name", ["nemochonk", "devstral2_123b"])
+@pytest.mark.parametrize("name", ["nemochonk", "nemochonk_flash", "devstral2_123b"])
 def test_other_meshes_stay_off(chips, name):
     enable_measured(name, chips=chips)
     assert not _on()

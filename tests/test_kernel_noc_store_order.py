@@ -18,6 +18,13 @@ COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 # the read-back and the command. Match the sequence so a stray load cannot
 # satisfy a send in a different branch.
 ORDERED_SENDS = {
+    "bh_gdp_rows.cpp": (
+        """
+        strata::store_done(x);
+        }
+        noc_async_write_page(out, dst, buf);
+        """,
+    ),
     "bh_gdn_gates.cpp": (
         """
         if constexpr (NV > 0u) {
@@ -127,6 +134,14 @@ SEND_PRODUCERS = {
 NOC_READ = "A completed NoC read supplies the payload."
 PACKER = "The packer supplies the payload before cb_wait_front returns."
 EXCEPTIONS = {
+    "bh_nemo_wide_writer.cpp": ((PACKER, ("noc_async_write(src,dst,32)", "noc_async_write(src+512,dst+512,32)")),),
+    "bh_dn_reduce_writer.cpp": ((PACKER, ("noc_async_write_page(col,y,get_read_ptr(16))",)),),
+    "bh_dn_stage_writer.cpp": (
+        (PACKER, ("noc_async_write_page(first+j*48,d,get_read_ptr(7))",)),
+        ("Compact scales are published by the reader after store_done.", (
+            "noc_async_write_page(first+j*48,s,get_read_ptr(6))",
+        )),
+    ),
     "bh_wide_read_norm_data.cpp": (
         ("Private reset after the semaphore wait.", (
             "noc_semaphore_set(semaphore,0)",
@@ -186,6 +201,21 @@ EXCEPTIONS = {
             "noc_async_write_page(0,beta_acc,get_read_ptr(cb_beta))",
         )),
     ),
+    "bh_gdp_conv_reader.cpp": ((NOC_READ, (
+        "noc_async_write_page(base+j,r0,x+8192)", "noc_async_write_page(base+j,r1,x+12288)",
+        "noc_async_write_page(base+j,r2,x)",
+    )),),
+    "bh_gdp_conv_writer.cpp": (
+        (PACKER, ("noc_async_write_page(base+j,dst,get_read_ptr(16)+2048*j)",)),
+        (NOC_READ, (
+            "noc_async_write_page(worker,gate,get_read_ptr(5))",
+            "noc_async_write_page(0,decay,get_read_ptr(6))",
+            "noc_async_write_page(0,beta,get_read_ptr(6)+4096)",
+        )),
+    ),
+    "bh_gdp_l1_writer.cpp": ((PACKER, (
+        "noc_async_write_page(base+2*t,state,dst+t*4096)", "noc_async_write_page(i,out,get_read_ptr(16))",
+    )),),
     "bh_gdp_step_reader.cpp": (
         (NOC_READ, (
             "noc_async_write(src128,na,64u)",

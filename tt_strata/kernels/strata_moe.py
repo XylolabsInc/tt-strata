@@ -1007,7 +1007,8 @@ def gate_up(
     stock_peak = -(-k // exp_cpb) * -(-(-(-pairs // banks)) // gu_ps)
     no_gain = P.get("sharding", "ep") == "tp4_i" and -(-pairs * k // workers) >= stock_peak
     spread = (
-        os.environ.get("STRATA_GU_SPREAD", "1" if (H, I) in SPREAD_SHAPES else "0") == "1" and not row_split and not no_gain
+        (P.get("gu_spread", False) or os.environ.get("STRATA_GU_SPREAD", "1" if (H, I) in SPREAD_SHAPES else "0") == "1")
+        and not row_split and not no_gain
         and workers > banks * total_cpb and pairs * k <= 16 * workers and kt != 24
     )
     if spread:
@@ -1648,6 +1649,7 @@ def down(
     *,
     ids32: bool = False,
     memory_config=None,
+    flash_decode: bool = False,
 ):
     if _uses_trits(P, "dn"):
         from tt_strata.kernels.v2 import trit
@@ -1665,6 +1667,22 @@ def down(
     assert nc_max <= 6, f"dn_cpb={cpb} gives nc_max={nc_max} > 6"
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+
+    pair = flash_decode and os.environ.get("STRATA_NEMO_DN_PAIR") == "1"
+    fast_unpack = flash_decode and os.environ.get("STRATA_NEMO_DN_UNPACK") == "1"
+    prefetch = flash_decode and os.environ.get("STRATA_NEMO_DN_PREFETCH") == "1"
+    if pair or fast_unpack or prefetch:
+        from . import bh_nemo_down
+
+        if bh_nemo_down.eligible(P, k, ids32):
+            if pair:
+                try:
+                    return bh_nemo_down.down(h_rot, P, ids, y, fast_unpack=fast_unpack, prefetch=prefetch)
+                except Exception:
+                    ttnn.deallocate(y)
+                    raise
+        else:
+            fast_unpack = prefetch = False
 
     split_plan = None
     split_workers = None
@@ -1703,6 +1721,10 @@ def down(
     if use_split:
         codec_mask = sum(1 << c for c in P.get("routed_codecs", range(5)) if c < 5)  # 255 marks an expert of another chip
         key = (*key, ("dn_split", split_plan["sig"], codec_mask))
+    if prefetch:
+        key = (*key, "nemo_prefetch")
+    if fast_unpack:
+        key = (*key, "nemo_unpack")
 
     def build_program(fast_mode):
         cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
@@ -1722,14 +1744,15 @@ def down(
                 max_splits = 1
             w_pages = (2 if nch >= 4 else 1) * nc_lcm * kw
             wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
+            depth = 2 if prefetch else 1
             cbs = [
                 _cb(cores, 0, ttnn.bfloat16, BF_TILE, it),
-                _cb(cores, 1, ttnn.bfloat16, BF_TILE, it),
+                _cb(cores, 1, ttnn.bfloat16, BF_TILE, it * depth),
                 _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_pages),
                 _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w_pages),
-                _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+                _cb(cores, 4, ttnn.uint32, U32_TILE, 6 * depth),
                 _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
-                _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm),
+                _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm * depth),
                 _cb(cores, 7, ttnn.float32, FP32_TILE, nc_lcm),
                 _cb(cores, 8, ttnn.float32, FP32_TILE, plan_nc_max),
                 _cb(cores, 9, ttnn.bfloat16, BF_TILE, 1),
@@ -1743,7 +1766,7 @@ def down(
             ]
             if use_split:
                 cbs.append(_cb(cores, 18, ttnn.float32, FP32_TILE, (max_splits - 1) * plan_nc_max))
-            ct_r = [k, it, kw, plan_nc_max, banks, int(ids32), w_pages, nc_lcm, stage_bytes, gt]
+            ct_r = [k, it, kw, plan_nc_max, banks, int(ids32), w_pages, nc_lcm * depth, stage_bytes, gt]
             for t in (h_rot, ids, P["dn_meta"]):
                 ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
             ct_w = [k, it, kw, banks, int(ids32), w_pages, stage_bytes]
@@ -1833,6 +1856,8 @@ def down(
             )
             # The split kernels always read their circular-buffer writes back before the push.
             split_defs = (f"STRATA_DN_SPLIT {codec_mask}u", *_DN_READ_BACKS) if use_split else ()
+            if prefetch:
+                split_defs += ("STRATA_DN_PREFETCH 1",)
 
             prog = ttnn.ProgramDescriptor(
                 kernels=[
@@ -1930,11 +1955,19 @@ def down(
                     cp[c.x][c.y] = [coff]
         return prog
 
+    tensors = [h_rot, P["dn"], P["dn_meta"], ids, y]
     try:
-        mckp_dispatch.launch(P, key, it, [h_rot, P["dn"], P["dn_meta"], ids, y], build_program)
+        if fast_unpack:
+            # Keep the original worker count and 16-tile unpack chunks.
+            ttnn.generic_op(tensors, build_program(mckp_dispatch.FAST_UNPACK))
+            path_in_use(bh_nemo_down.UNPACK)
+        else:
+            mckp_dispatch.launch(P, key, it, tensors, build_program)
     except Exception:
         ttnn.deallocate(y)
         raise
+    if prefetch:
+        path_in_use(bh_nemo_down.PREFETCH)
     return y
 
 
@@ -1953,6 +1986,7 @@ def moe_layer(
     act_mode: Optional[str] = None,
     x_rot=None,
     memory_config=None,
+    flash_decode: bool = False,
 ):
     dev = (x_rot if x_rot is not None else x).device()
     if h128 is None:
@@ -1978,7 +2012,8 @@ def moe_layer(
     finally:
         ttnn.deallocate(h)
     try:
-        return down(h_rot, P, ids, k, ids32=ids32, memory_config=memory_config or ttnn.L1_MEMORY_CONFIG)
+        return down(h_rot, P, ids, k, ids32=ids32, memory_config=memory_config or ttnn.L1_MEMORY_CONFIG,
+                    flash_decode=flash_decode)
     finally:
         ttnn.deallocate(h_rot)
 
@@ -2592,6 +2627,7 @@ def moe_layer_ep(
     x_rot=None,
     reduce: bool = True,
     memory_config=None,
+    flash_decode: bool = False,
 ):
     """100% on-NPU EP1/EP2/EP4 or TP4_I Strata MoE: takes replicated ids/w directly from on-NPU router!
     Set reduce=False to return local chip partial sum (so caller can add local shared MLP before 1 single CCL).
@@ -2602,7 +2638,7 @@ def moe_layer_ep(
         x, P, ids_u16, w_bf16, k, h128,
         gu_exp_cpb=gu_exp_cpb, ids32=False, swiglu_limit=swiglu_limit, act_mode=act_mode, x_rot=x_rot,
         clamp_after_silu=clamp_after_silu,
-        memory_config=out_mc,
+        memory_config=out_mc, flash_decode=flash_decode,
     )
     if not reduce or chips == 1:
         return y_part
