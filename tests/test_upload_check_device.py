@@ -4,12 +4,54 @@
 
 import hashlib
 import os
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
 from tt_strata.kernels import upload_check as uc
+
+
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("bad_disk", [False, True])
+def test_a_changed_host_copy_is_read_again(tmp_path, monkeypatch, copy, bad_disk):
+    from tt_strata.kernels import weight_sums as ws
+
+    original = np.arange(96, dtype=np.uint8)
+    path = tmp_path / "expert.bin"
+    path.write_bytes(original.tobytes())
+    ws.save(tmp_path, {path.name: {"gu": ws.array_sums(original)}})
+    data = ws.part(path, {"off": 0, "nbytes": len(original), "shape": [len(original)]}, "gu", copy=copy)
+    data[31] ^= 8
+    if bad_disk:
+        path.write_bytes(data.tobytes())
+
+    discarded, sent = [], []
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(deallocate=discarded.append))
+    dev = SimpleNamespace(get_num_devices=lambda: 1, compute_with_storage_grid_size=lambda: SimpleNamespace(x=1, y=1))
+    check = uc.UploadCheck(dev)
+    monkeypatch.setattr(check, "raw_parts", lambda source, tensor: [source.numpy()])
+    monkeypatch.setattr(check, "_equal", lambda tensor, parts, seen: uc.UploadCheck._hashes(parts))
+
+    def send(source):
+        sent.append(source.numpy().copy())
+        return SimpleNamespace(buffer_page_size=lambda: len(original), buffer_num_pages=lambda: 1)
+
+    try:
+        if bad_disk:
+            with pytest.raises(ws.WrongWeights, match="re-read from disk still differs"):
+                check.upload(send, torch.from_numpy(data))
+            assert len(sent) == int(not copy)
+        else:
+            check.upload(send, torch.from_numpy(data))
+            assert np.array_equal(sent[-1], original)
+            assert len(sent) == 1 + int(not copy)
+            assert check.repaired == 1
+        assert len(discarded) == int(not copy)
+    finally:
+        check.pool.shutdown()
 
 
 def plain_sums(data):

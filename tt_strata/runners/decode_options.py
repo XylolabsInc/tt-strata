@@ -44,3 +44,24 @@ def enable_measured(name: str, *, chips: int = 4) -> None:
             os.environ.setdefault(option, value)
     for option in MEASURED.get(name, ()):
         os.environ.setdefault(option, "1")
+
+
+# New four-chip defaults are read at dispatch so two models in one process
+# can share the kernel builders without changing each other's settings.
+NEMO_FLASH_DEFAULTS = (
+    "STRATA_NEMO_SHORT_DSA", "STRATA_NEMO_QKVG", "STRATA_NEMO_GU_48",
+    "STRATA_NEMO_QK_L2", "STRATA_NEMO_ROUTER_DOWN", "STRATA_NEMO_GDP_PREP",
+    "STRATA_NEMO_ROW_CCL",
+)
+HEAD_RMS_DEFAULTS = {
+    "intellect4": "0",
+    "nemochonk_flash": "1",
+}
+
+
+def flash_option(option: str, *, chips: int) -> bool:
+    return os.environ.get(option, "1" if chips == 4 and option in NEMO_FLASH_DEFAULTS else "0") == "1"
+
+
+def head_rms(model: str) -> bool:
+    return os.environ.get("STRATA_HEAD_RMS", HEAD_RMS_DEFAULTS[model]) == "1"

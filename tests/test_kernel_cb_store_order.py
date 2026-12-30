@@ -13,12 +13,17 @@ from unittest.mock import patch
 from test_kernel_noc_store_order import COMMENTS, CPP, compact, kernel_paths
 
 PACKER_FILES = {
+    "bh_nemo_rows_compute.cpp",
+    "bh_head_rms_compute.cpp",
+    "bh_nemo_proj_compute.cpp",
     "bh_wide_read_norm_compute.cpp",
     "bh_gated_add_pack_compute.cpp",
     "bh_clamped_swiglu_compute.cpp",
     "bh_gdn_gates_sfpu_compute.cpp",
     "bh_gdp_conv_compute.cpp",
     "bh_gdp_l1_compute.cpp",
+    "bh_nemo_qk_l2_compute.cpp",
+    "nemo_qkvg_compute.cpp",
     "bh_gdp_step_compute.cpp",
     "bh_glm53_stream_prepare_compute.cpp",
     "bh_kda_1pass_compute.cpp",
@@ -38,6 +43,7 @@ PACKER_ROLES = {
     "strata_moe_dn_mckp_split_batch.cpp": ("STRATA_BMDNS_COMPUTE",),
     "bh_glm53_mhc_collapse.cpp": ("MHC_COL_COMPUTE",),
     "bh_group_router_logits.cpp": ("STRATA_GRL_COMPUTE",),
+    "bh_router_partial.cpp": ("STRATA_RP_COMPUTE",),
     "bh_mla_prep_pack.cpp": ("STRATA_MLA_QROPE_COMPUTE", "STRATA_MLA_KV_COMPUTE"),
     "bh_moe_scatter_mm.cpp": ("STRATA_SCATTER_MM_COMPUTE",),
     "strata_fwht128.cpp": ("STRATA_FWHT_COMPUTE",),
@@ -61,6 +67,23 @@ POLICY = CPP / "strata_cb_order.h"
 
 # Keep the ordered publication and any producer prerequisite together.
 GUARDED_FRAGMENTS = {
+    "bh_head_rms_reader.cpp": (
+        """
+        strata::store_done(ones + 511);
+        noc_async_read_barrier();
+        cb_push_back(0, 1);
+        if constexpr (gated) {
+            cb_push_back(1, 1);
+            cb_push_back(2, 1);
+        }
+        cb_push_back(3, 1);
+        """,
+    ),
+    "bh_glm53_stream_prepare_data.cpp": (
+        # Only NoC reads populate these split-worker buffers.
+        "noc_async_read_barrier(); cb_push_back(cb_hyper, span);",
+        "noc_async_read_barrier(); cb_push_back(cb_fn, 4 * span);",
+    ),
     "bh_kda_step_reader.cpp": (
         """
         strata::store_done(l_cs + 8u * 256u + 128u + 23u * sizeof(uint32_t));
@@ -323,6 +346,12 @@ GUARDED_FRAGMENTS = {
 NOC = "A completed NoC read supplied the payload."
 PACKER = "The packer wrote the payload."
 EXCEPTIONS = {
+    "bh_nemo_rows_reader.cpp": ((NOC, ("cb_push_back(0,count)",)),),
+    "bh_nemo_row_reader.cpp": ((NOC, ("cb_push_back(3,4)",)),),
+    "bh_nemo_pick_reader.cpp": ((NOC, ("cb_push_back(0,1)", "cb_push_back(1,1)")),),
+    "bh_nemo_router_down_writer.cpp": ((NOC, ("cb_push_back(0,16)",)),),
+    "bh_nemo_proj_reader.cpp": ((NOC, ("cb_push_back(1,n*16)",)),),
+    "bh_nemo_dsa_writer.cpp": ((NOC, ("cb_push_back(0,16)",)),),
     "bh_nemo_rms_reader.cpp": ((NOC, ("cb_push_back(0,6)", "cb_push_back(1,1)")),),
     "bh_dn_reduce_reader.cpp": ((NOC, ("cb_push_back(6,10)", "cb_push_back(7,10)")),),
     "bh_wide_read_norm_data.cpp": (
@@ -399,6 +428,8 @@ EXCEPTIONS = {
     "bh_gdp_conv_reader.cpp": ((NOC, (
         "cb_push_back(0,8)", "cb_push_back(1,8)", "cb_push_back(5,1)", "cb_push_back(6,4)",
     )),),
+    "nemo_qkvg_reader.cpp": ((NOC, ("cb_push_back(1,48)",)),),
+    "nemo_qkvg_writer.cpp": ((NOC, ("cb_push_back(0,16)",)),),
     "bh_gdp_l1_reader.cpp": ((NOC, ("cb_push_back(4,12)", "cb_push_back(6,3)", "cb_push_back(3,4)")),),
     "bh_gdp_l1_writer.cpp": ((NOC, ("cb_push_back(0,4)",)),),
     "bh_gdp_step_reader.cpp": (
@@ -427,8 +458,10 @@ EXCEPTIONS = {
             "cb_push_back(cb_mail,4)",
         )),
     ),
+    "bh_router_partial.cpp": ((NOC, ("cb_push_back(0,depth)", "cb_push_back(1,depth)")),),
     "bh_group_router_logits.cpp": (
         (NOC, (
+            "cb_push_back(cb_logits,4)",
             "cb_push_back(cb_logits,1)",
             "cb_push_back(cb_bias,1)",
         )),
@@ -497,6 +530,7 @@ EXCEPTIONS = {
     ),
     "strata_moe_dn.cpp": (
         (NOC, (
+            "cb_push_back(cb_wu,16)",
             "cb_push_back(cb_x,1)",
             "cb_push_back(cb_x,IT)",
             "cb_push_back(cb_xs,IT)",
@@ -533,6 +567,12 @@ EXCEPTIONS = {
         )),
     ),
     "strata_moe_gu.cpp": (
+        (NOC, (
+            "cb_push_back(cb_wu,16u*batch)",
+            "cb_push_back(cb_code,3)",
+            "cb_push_back(cb_code,6)",
+            "cb_push_back(cb_code,6)",
+        )),
         ("The writing branch ends with its own read-back.", (
             "cb_push_back(cb_meta,1)",
             "cb_push_back(cb_s,NC)",
@@ -650,6 +690,9 @@ def test_cb_publications_are_ordered_when_enabled():
     switches = Counter()
     defaults = Counter(name for name, _ in DEFAULT.findall(POLICY.read_text())) if POLICY.is_file() else Counter()
     for path in kernel_paths():
+        if "release017" in path.relative_to(CPP).parts:
+            # verify_off.py compares the released copies with the base.
+            continue
         if "candidate" in path.relative_to(CPP).parts:
             # Candidate handovers belong to their feature branches.
             continue

@@ -134,6 +134,34 @@ SEND_PRODUCERS = {
 NOC_READ = "A completed NoC read supplies the payload."
 PACKER = "The packer supplies the payload before cb_wait_front returns."
 EXCEPTIONS = {
+    "bh_nemo_rows_writer.cpp": ((PACKER, ("noc_async_write_page(start+i,dst,ptr+i*bytes)",)),),
+    "bh_nemo_row_up.cpp": ((NOC_READ, ("noc_async_write_page(t+i,out,buf+i*2048)",)),),
+    "bh_nemo_row_pack.cpp": ((NOC_READ, (
+        "noc_async_write(buf+i*128,dst+i*32,32)", "noc_async_write(buf+i*128+64,dst+i*32+512,32)",
+    )),),
+    "bh_nemo_qk_l2_writer.cpp": ((PACKER, ("noc_async_write_page(4*head+i,y,src+4096*i)",)),),
+    "nemo_qkvg_writer.cpp": ((PACKER, ("noc_async_write_page(col+8*c,y,get_read_ptr(16)+2048*c)",)),),
+    "bh_router_partial.cpp": ((PACKER, (
+        "noc_async_write(src,dst,64u)", "noc_async_write(src+1024u,dst+1024u,64u)",
+    )),),
+    "bh_nemo_shortcut.cpp": (
+        (NOC_READ, ("noc_async_write(buf,get_noc_addr(xy>>16,xy&65535,buf),2048)",)),
+        ("Each stripe write completes before the semaphore increment.",
+         ("noc_semaphore_inc(get_noc_addr(xy>>16,xy&65535,get_semaphore(0)),1)",)),
+    ),
+    "bh_nemo_router_down_writer.cpp": (
+        ("Reset a consumed semaphore.", ("noc_semaphore_set(ready,0)",)),
+        (PACKER, ("noc_async_write(src,addr,64)", "noc_async_write(src+1024,addr+1024,64)",
+                  "noc_async_write_page(col,z,src)", "noc_async_write_page(col+8,z,src+2048)")),
+        ("Each logit write completes before the semaphore increment.",
+         ("noc_semaphore_inc(get_noc_addr(dest>>16,dest&65535,get_semaphore(1)),1)",)),
+    ),
+    "bh_nemo_pick_reader.cpp": (("Reset a consumed semaphore.", ("noc_semaphore_set(ready,0)",)),),
+    "bh_head_rms_writer.cpp": ((NOC_READ, ("noc_async_write(dst+t*2048,y.get_noc_addr(h*n+t),2048)",)),),
+    "bh_nemo_dsa_writer.cpp": ((NOC_READ, (
+        "noc_async_write(stage+256,tile+256,256)",
+        "noc_async_write(stage+768,tile+768,1280)",
+    )),),
     "bh_nemo_wide_writer.cpp": ((PACKER, ("noc_async_write(src,dst,32)", "noc_async_write(src+512,dst+512,32)")),),
     "bh_dn_reduce_writer.cpp": ((PACKER, ("noc_async_write_page(col,y,get_read_ptr(16))",)),),
     "bh_dn_stage_writer.cpp": (

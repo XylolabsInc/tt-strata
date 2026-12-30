@@ -133,7 +133,7 @@ _GRL_PROGS: dict = {}
 
 
 def _grl_src(role: str, extra_defines: str = "") -> str:
-    return extra_defines + load_cpp("bh_group_router_logits.cpp", role)
+    return extra_defines + load_cpp("bh_group_router_logits.cpp", role, experimental="STRATA_GRL_SPLIT4" in extra_defines)
 
 
 def pack_dense_bias_f32(dev, bias, chips: int = 1):
@@ -161,6 +161,7 @@ def sigmoid_group_router_from_logits(
     extra_cnt: int = 0,
     extra_id0: int = 0,
     score_mode: str = "sigmoid",
+    split_gate: bool = False,
 ):
     """Fused SFPU score, bias and group-limited top-k from FP32 TILE logits.
 
@@ -174,7 +175,11 @@ def sigmoid_group_router_from_logits(
     assert E <= 512 and E % 32 == 0 and top_k <= 32
     # Without this the sigmoid path copies logits and bias through SrcA, which keeps 10 of the 23 mantissa bits.
     full_bits = score_mode != "sigmoid" or os.environ.get("STRATA_ROUTER_FULL_BITS", "1") == "1"
-    if full_bits and score_mode == "sigmoid":
+    if split_gate:
+        if score_mode != "sigmoid" or tuple(logits_f32_tile.shape) != (1, 1, 128, 32):
+            raise ValueError("expected four packed sigmoid gate partials")
+        full_bits = True
+    elif full_bits and score_mode == "sigmoid":
         path_in_use("STRATA_ROUTER_FULL_BITS")
     dev = logits_f32_tile.device()
     ids_l1 = ttnn.allocate_tensor_on_device(
@@ -188,6 +193,8 @@ def sigmoid_group_router_from_logits(
         "bh_grl", id(dev), E, top_k, n_group, topk_group, scale_bits, int(extra_cnt), int(extra_id0),
         score_mode, full_bits, str(logits_f32_tile.memory_config()), str(bias_dense_f32.memory_config()),
     )
+    if split_gate:
+        key += ("split4",)
     prog = _GRL_PROGS.get(key)
     core = ttnn.CoreCoord(0, 0)
     if prog is None:
@@ -198,7 +205,7 @@ def sigmoid_group_router_from_logits(
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=ps)],
             )
         cbs = [
-            _cb(0, ttnn.float32, 4096, 1),
+            _cb(0, ttnn.float32, 4096, 4 if split_gate else 1),
             _cb(1, ttnn.float32, 4096, 1),
             _cb(2, ttnn.float32, 4096, 1),
             _cb(3, ttnn.float32, 4096, 1),
@@ -217,7 +224,7 @@ def sigmoid_group_router_from_logits(
             math_fidelity=ttnn.MathFidelity.HiFi4,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
-            dst_full_sync_en=False,
+            dst_full_sync_en=split_gate,  # five FP32 Dst tiles for four partials and bias
         )
         defines = ""
         if full_bits:
@@ -230,6 +237,8 @@ def sigmoid_group_router_from_logits(
         if score_mode == "sqrt_softplus":
             defines += "#define STRATA_GRL_SQRT_SOFTPLUS 1\n"
         row_bias = "#define STRATA_GRL_LOGIT_BIAS 1\n" if score_mode == "logit_bias" else ""
+        if split_gate:
+            row_bias += "#define STRATA_GRL_SPLIT4 1\n"
         defines += row_bias
         comp_src = _grl_src("STRATA_GRL_COMPUTE", defines)
         prog = ttnn.ProgramDescriptor(
@@ -261,3 +270,62 @@ def sigmoid_group_router_from_logits(
         prog.kernels[1].runtime_args[0][0] = [ids_l1.buffer_address(), w_l1.buffer_address()]
     ttnn.generic_op([logits_f32_tile, bias_dense_f32, ids_l1, w_l1], prog)
     return ids_l1, w_l1
+
+
+def split_gate_logits(x, weight, experts):
+    """Use the existing tiled prefill gate. Decline packed or sharded layouts."""
+    import ttnn
+
+    hidden = int(x.shape[-1])
+    if ((hidden, experts) not in ((4096, 288), (6144, 256))
+            or tuple(x.shape) != (1, 1, 1, hidden)
+            or tuple(getattr(weight, "shape", ())) != (hidden, experts)):
+        return None
+    for tensor in (x, weight):
+        if (tensor.dtype != ttnn.bfloat16 or tensor.layout != ttnn.TILE_LAYOUT
+                or tensor.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
+            return None
+
+    dev = x.device()
+    grid = dev.compute_with_storage_grid_size()
+    depth, cols = hidden // (32 * 4), experts // 32
+    if grid.x * grid.y < 4 * cols:
+        return None
+    partials = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 4 * 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG
+    )
+    coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(4 * cols)]
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+    rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for i, c in enumerate(coords):
+        part, col = divmod(i, cols)
+        rd[c.x][c.y] = [x.buffer_address(), weight.buffer_address(), part * depth, col]
+        wr[c.x][c.y] = [partials.buffer_address(), part, col]
+
+    def buffer(index, dtype, size, count):
+        fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=size)
+        return ttnn.CBDescriptor(total_size=size * count, core_ranges=cores, format_descriptors=[fmt])
+
+    def kernel(role, args, runtime, config):
+        return ttnn.KernelDescriptor(
+            kernel_source=load_cpp("bh_router_partial.cpp", "STRATA_RP_" + role),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=cores,
+            compile_time_args=args, runtime_args=runtime, config=config,
+        )
+
+    read = [depth, cols]
+    for tensor in (x, weight):
+        read.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+    write = ttnn.TensorAccessorArgs(partials).get_compile_time_args()
+    math = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                        fp32_dest_acc_en=True, dst_full_sync_en=False)
+    prog = ttnn.ProgramDescriptor(
+        kernels=[kernel("READER", read, rd, ttnn.ReaderConfigDescriptor()),
+                 kernel("WRITER", write, wr, ttnn.WriterConfigDescriptor()),
+                 kernel("COMPUTE", [depth], ttnn.RuntimeArgs(), math)],
+        semaphores=[], cbs=[buffer(0, ttnn.bfloat16, 2048, depth), buffer(1, ttnn.bfloat16, 2048, depth),
+                            buffer(2, ttnn.float32, 4096, 1)],
+    )
+    ttnn.generic_op([x, weight, partials], prog)
+    path_in_use("STRATA_CARRY_ROUTER")
+    return partials

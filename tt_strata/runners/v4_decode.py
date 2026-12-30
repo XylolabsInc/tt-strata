@@ -131,7 +131,7 @@ def project_output(w, chips, oa_outs, fid, t_pad, *, reduce, packed, retile=True
     return ops.rows(y, t_pad)
 
 
-def fused_attention(attn, w, qb_flat, kv, decode, fid, comp_pages, comp_mask, c_pad, *, reduce, packed):
+def fused_attention(attn, w, qb_flat, kv, decode, fid, comp_pages, comp_mask, c_pad, *, reduce, packed, live_rate=0, single_head_io=False):
     """Consume Q and KV after the model-specific norms. The reader substitutes this token before the cache write."""
     import ttnn
     from tt_strata.kernels.bh_ds_fused_attn import ds_fused_decode_attn
@@ -155,6 +155,8 @@ def fused_attention(attn, w, qb_flat, kv, decode, fid, comp_pages, comp_mask, c_
         window_span=decode.span,
         c_pad=c_pad,
         scale=attn.scale,
+        live_rate=live_rate,
+        **({"single_head_io": True} if single_head_io else {}),
     )
     ttnn.deallocate(qb_flat)
     ttnn.deallocate(kv)
@@ -211,13 +213,16 @@ def shared_expert(dev, store, lid, chips, limit, *, fast_dense):
     )
 
 
-def experts(moe, x_row, ids_d, w_d, shared_mlp, *, reduce, packed, spread=False, gu_exp_cpb=10, retile=True):
+def experts(moe, x_row, ids_d, w_d, shared_mlp, *, reduce, packed, spread=False, gu_exp_cpb=10, retile=True, expert_pair=False):
     import ttnn
     from tt_strata.kernels import strata_moe as sm
 
+    pack = dict(moe.P, gu_spread=True) if spread else moe.P
+    if expert_pair:
+        pack = dict(pack, i4_expert_pair=True)
     try:
         yr_loc = sm.moe_layer_ep(
-            x_row, dict(moe.P, gu_spread=True) if spread else moe.P, ids_d, w_d, moe.k, moe.h128,
+            x_row, pack, ids_d, w_d, moe.k, moe.h128,
             gu_exp_cpb=gu_exp_cpb, swiglu_limit=moe.limit, act_mode="swiglu", reduce=False, memory_config=ttnn.L1_MEMORY_CONFIG,
         )
     finally:

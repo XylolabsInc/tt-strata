@@ -105,6 +105,7 @@ def _fwht128_batched_tile(
         and not x_tile.memory_config().is_sharded()
     )
     if tile_view:
+        path_in_use("STRATA_TILE_FWHT")
         # Four consecutive tiles cover 32 independent 128-element vectors.
         # The view permutes whole vectors. The inverse view undoes this
         # permutation because the same matrix acts on every vector.
@@ -299,7 +300,16 @@ def _down_bfp4_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
     dev = h_rot_bkt.device()
     H, I, banks, cpb = int(P["H"]), int(P["I"]), int(P["banks"]), int(P["dn_cpb"])
     it, ht = I // TILE, H // TILE
-    kw = 4
+    # With a single output column there is no interleaving across cores.
+    # Deliver the same twenty K tiles in order in one 11,520-byte request.
+    whole = (
+        os.environ.get("STRATA_Q38_PP_COLUMN") == "1"
+        and (H, I, banks, P.get("chips")) == (2560, 640, 8, 4)
+        and max(nc for _, _, nc, _ in P["core_slices"]) == 1
+    )
+    if whole:
+        path_in_use("STRATA_Q38_PP_COLUMN")
+    kw = it if whole else 4
     assert it % kw == 0
     core_slices = P["core_slices"]
     max_nc = max(s[2] for s in core_slices)
@@ -309,7 +319,7 @@ def _down_bfp4_batch(h_rot_bkt, P: dict, hdr, desc, *, max_buckets: int):
         ttnn.Shape([1, 1, max_buckets * TILE, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     work = sm._place_cores(dev, banks, cpb)
-    key = ("strata_bdn_bfp4", id(dev), H, I, banks, cpb, max_buckets)
+    key = ("strata_bdn_bfp4", id(dev), H, I, banks, cpb, max_buckets, kw, str(h_rot_bkt.memory_config()))
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -546,6 +556,7 @@ def moe_prefill_bfp4_ep(
     swiglu_limit: float | None = None,
     clamp_after_silu: bool = False,
     reduce: bool = True,
+    qwen38_defaults: bool = False,
 ):
     """100% on-NPU batched expert-grouped BFP4_R Strata MoE prefill for T <= 2048 tokens.
 
@@ -565,7 +576,7 @@ def moe_prefill_bfp4_ep(
     max_buckets = mckp_bucket_capacity(E_loc, k, t_pad)
 
     hdr, desc, bw = bucket_local_experts(ids_rm, w_rm, P, T=T, k=k, max_buckets=max_buckets, padded_rows=t_pad)
-    x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H)
+    x_rot_rm = _fwht128_batched_tile(x_tile, h128, rows_pad=t_pad, dim=H, tile_view=qwen38_defaults)
     h_bkt = _gate_up_bfp4_batch(
         x_rot_rm, P, hdr, desc, max_buckets=max_buckets, exp_cpb=gu_exp_cpb,
         swiglu_limit=swiglu_limit, clamp_after_silu=clamp_after_silu,
@@ -573,9 +584,16 @@ def moe_prefill_bfp4_ep(
     ttnn.deallocate(x_rot_rm)
 
     h_rot_bkt = _fwht128_batched_tile(
-        h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True, deallocate_input=True,
+        h_bkt, h128, rows_pad=max_buckets * TILE, dim=I, tiled_output=True, deallocate_input=True, tile_view=qwen38_defaults,
     )
 
+    if (os.environ.get("STRATA_Q38_PP_L1", "1" if qwen38_defaults else "0") == "1" and (H, I, chips, k) == (2560, 640, 4, 10)
+            and t_pad == 512 and max_buckets <= 304):
+        # One copy per layer replaces the same DRAM read on every output worker.
+        local = ttnn.to_memory_config(h_rot_bkt, ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(h_rot_bkt)
+        h_rot_bkt = local
+        path_in_use("STRATA_Q38_PP_L1")
     y_bkt = _down_bfp4_batch(h_rot_bkt, P, hdr, desc, max_buckets=max_buckets)
     ttnn.deallocate(h_rot_bkt)
 

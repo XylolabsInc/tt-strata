@@ -303,3 +303,144 @@ def test_l1_state_ownership_and_precision(monkeypatch):
         assert wr.runtime_args[x][y] == [id(inputs[-1]), id(out), i]
         written.extend((i//2)*8 + i%2 + 2*t for t in range(4))
     assert sorted(written) == list(range(80))
+
+
+def test_flash_projection_workers(monkeypatch):
+    from tt_strata.kernels import bh_nemo_dsa, bh_nemo_router_down
+
+    tt, dev, calls, Tensor = fake_runtime(monkeypatch)
+    tt.Tensor, tt.int32, tt.uint16, tt.uint32, tt.bfloat8_b = Tensor, "i", "u16", "u32", "b8"
+    tt.CoreType, tt.SemaphoreDescriptor = SimpleNamespace(WORKER=0), SimpleNamespace
+    tt.Arch = SimpleNamespace(BLACKHOLE=1)
+    tt.UnpackToDestMode = SimpleNamespace(Default=0, UnpackToDestFp32=1)
+    dev.arch, dev.get_num_devices, dev.get_device_ids = lambda: 1, lambda: 4, lambda: range(4)
+    dev.dram_grid_size = lambda: SimpleNamespace(x=8, y=1)
+    dev.worker_core_from_logical_core = lambda c: tt.CoreCoord(c.x+2, c.y+3)
+    Tensor.buffer_page_size = lambda t: {"bf": 2048, "b8": 1088, "fp": 4096}[t.dtype]
+    ops = SimpleNamespace(decode_program=lambda x, w, mc: SimpleNamespace(in0_block_w=4) if mc == "l1" else None,
+        compute_config=lambda fid, **kw: SimpleNamespace(math_fidelity=fid, math_approx_mode=False,
+                                                        fp32_dest_acc_en=True, packer_l1_acc=True))
+    monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=ops))
+    x = Tensor((1,1,1,5632), "bf", "t", dev, "l1")
+    pos = Tensor((1,), "i", "rm", dev, "dram")
+    k, v = (Tensor((1,1,2176,256), "bf", "t", dev, "dram") for _ in range(2))
+    w = Tensor((5632,2560), "b8", "t", dev, "dram")
+    q = bh_nemo_dsa.project(x, w, pos, k, v, "hifi4")
+    (inputs, prog), = calls
+    assert inputs == [x, w, pos, k, v, q] and q.shape == (1,1,8,256)
+    rd, wr, cp = prog.kernels
+    assert cp.compile_time_args == [2,1,1]
+    for i in range(80):
+        a, b = i%10, i//10
+        assert rd.runtime_args[a][b] == [id(w), i]
+        target = q if i < 64 else k if i < 72 else v
+        assert wr.runtime_args[a][b] == [id(x), id(pos), id(target), i]
+
+    calls.clear()
+    router = SimpleNamespace(chips=4, E=512, top_k=10, scale=3.16, bias_space="logit",
+        w_gate=Tensor((5632,512), "bf", "t", dev, "dram"), bias=Tensor((1,1,1,512), "fp", "t", dev, "dram"))
+    down = Tensor((5632,1536), "b8", "t", dev, "dram")
+    ids, weights, z = bh_nemo_router_down.route_down(x, router, down, "hifi3")
+    (inputs, prog), = calls
+    assert inputs == [x, router.w_gate, down, router.bias, ids, weights, z]
+    send, gr, gw, gc, lr, lw, lc, pick, pc, pw = prog.kernels
+    assert gc.compile_time_args == [2,1,1] and lc.compile_time_args == [4,1,2]
+    assert len(prog.semaphores) == 2 and pw.compile_time_args[:4] == [512,10,1,1]
+    assert "STRATA_GRL_LOGIT_BIAS 1" in pc.kernel_source
+
+    def args(kernel, i):
+        return kernel.runtime_args[i%8][i//8]
+
+    xy = [((i%8+2) << 16) | (i//8+3) for i in range(52)]
+    for i in range(11):
+        assert args(send, 40+i) == [id(x), i, *xy[:40]]
+    assert args(pick, 51) == [id(router.bias)] and args(pw, 51) == [id(ids), id(weights)]
+    for i in range(16):
+        assert args(gr, i) == [id(router.w_gate), i] and args(gw, i) == [i, xy[51]]
+    columns = []
+    for i in range(16,40):
+        col, target = args(lw, i)
+        assert target == id(z) and args(lr, i) == [id(down), col]
+        columns.extend((col, col+8))
+    assert sorted(columns) == list(range(48))
+
+
+def test_parallel_row_workers(monkeypatch):
+    from tt_strata.kernels import bh_nemo_rows as rows
+
+    tt, dev, calls, Tensor = fake_runtime(monkeypatch)
+    tt.Tensor = Tensor
+    tt.UnpackToDestMode = SimpleNamespace(Default=0, UnpackToDestFp32=1)
+    Tensor.buffer_page_size = lambda x: 4096 if x.dtype == "fp" else 2048
+    def row(n, dtype="bf"):
+        return Tensor((1, 1, 1, n), dtype, "t", dev, "dram")
+
+    assert rows.prepare(row(7040), *[row(32)]*4, -5.) is None
+    result = rows.prepare(row(7040), *(row(32, "fp") for _ in range(4)), -5.)
+    assert [x.shape for x in result] == [(1,40,1,128), (10,3,1,64), (1,1,1,32), (1,1,1,32)]
+    assert all(x.dtype == "fp" and x.mc == "l1" for x in result)
+    (_, prog), = calls
+    seen, tiles = set(), []
+    for k in prog.kernels[::3]:
+        for c in k.core_ranges:
+            assert (c.x, c.y) not in seen
+            seen.add((c.x, c.y))
+            if k.compile_time_args[0] == 2048:
+                _, start, n, *_ = k.runtime_args[c.x][c.y]
+                tiles.extend(range(start, start+n))
+    assert tiles == list(range(220)) and len(seen) == 57
+    assert prog.kernels[8].config.unpack_to_dest_mode[0] == 1
+
+
+def test_flash_joint_row_gather(monkeypatch):
+    from tt_strata import kernels
+    from tt_strata.kernels import bh_nemo_ccl as ccl
+
+    tt, dev, calls, Tensor = fake_runtime(monkeypatch)
+    tt.Tensor = Tensor
+    Tensor.buffer_page_size = lambda x: 2048
+    def row(n):
+        return Tensor((1, 1, 1, n), "bf", "t", dev, "dram")
+    freed = []
+    tt.deallocate = freed.append
+    def gather(x, chips, memory_config):
+        assert chips == 4 and memory_config == "l1"
+        tt.deallocate(x)
+        return Tensor((*x.shape[:3], x.shape[-1]*4), "bf", "t", dev, memory_config)
+    monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(all_gather_mesh=gather), raising=False)
+    for name, value in (("STRATA_CCL_MODE","ag_r4"), ("STRATA_CCL_L1","1"), ("STRATA_PACK_DECODE_CCL","1")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(ccl.SWITCH, raising=False)
+    assert ccl.enabled(True, 4)
+    monkeypatch.setenv(ccl.SWITCH, "0")
+    assert not ccl.enabled(True, 4)
+    monkeypatch.delenv(ccl.SWITCH)
+    assert not ccl.enabled(False, 4) and not ccl.enabled(True, 2)
+    for width, joint, pages in ((1536,False,2), (5632,False,6), (5632,True,8)):
+        part, up = row(width), row(1408) if joint else None
+        out = ccl.reduce(part, 4, "dram", flash=True, up=up)
+        (src, pack), (dst, finish) = calls[-2:]
+        assert freed == [*src, dst[0]] and dst[0].shape == (1,1,32,pages*128)
+        freed.clear()
+        assert (list(out) if joint else [out]) == dst[1:]
+        assert all(x.shape == part.shape for x in dst[1:])
+        assert finish.kernels[0].compile_time_args[0] == pages
+        assert len(finish.kernels[0].core_ranges) == width//128
+        if joint:
+            assert src[1] is up and len(finish.kernels[3].core_ranges) == 44
+        # Scatter and recover every half-row, including both face transitions,
+        # tails at 48, 176 and 44, and the rank boundary at tile 44.
+        buf = {}
+        for j, k in enumerate(pack.kernels):
+            for c in k.core_ranges:
+                addr, _, t, page = k.runtime_args[c.x][c.y]
+                assert addr == id(src[j])
+                for u, face in product(range(4), range(2)):
+                    off = page*2048+(t & 16)*64+(t & 15)*32+u*32+face*512
+                    assert off not in buf
+                    buf[off] = (j,t+u,face) if t < k.compile_time_args[0] else None
+        assert len(buf) == pages*64
+        for j in range(1+joint):
+            for t, face in product(range(src[j].shape[-1]//32), range(2)):
+                off = (6*j+t//32)*2048+(t & 16)*64+(t & 15)*32+face*512
+                assert buf[off] == (j,t,face)

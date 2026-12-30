@@ -6,10 +6,17 @@
 
 using namespace stream_prepare;
 
-#if defined(STREAM_WORKER_COMPUTE)
+#if defined(STREAM_WORKER_COMPUTE) || defined(STREAM_PROJECT_COMPUTE)
 #define kernel_main project_partial
 #include "bh_mhc_proj_partial_compute.cpp"
 #undef kernel_main
+#endif
+
+#if defined(STREAM_PROJECT_COMPUTE)
+void kernel_main() {
+    project_partial();
+}
+#elif defined(STREAM_WORKER_COMPUTE) || defined(STREAM_COLLAPSE_COMPUTE)
 
 inline void load_tile(uint32_t cb, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -18,12 +25,19 @@ inline void load_tile(uint32_t cb, uint32_t dst) {
 }
 
 void kernel_main() {
+#if defined(STREAM_WORKER_COMPUTE)
     project_partial();
 
     cb_wait_front(cb_pre, 1);
     reconfig_data_format(cb_hyper, cb_pre);
     matmul_init(cb_pre, cb_hyper, 0);
     pack_reconfig_data_format(cb_collapsed);
+#else
+    // Independent worker. Configure the BF16 matmul during projection.
+    compute_kernel_hw_startup(cb_hyper, cb_pre, cb_collapsed);
+    matmul_init(cb_pre, cb_hyper, 0);
+    cb_wait_front(cb_pre, 1);
+#endif
     for (uint32_t j = 0; j < span; ++j) {
         cb_wait_front(cb_hyper, 1);
         cb_reserve_back(cb_collapsed, 1);

@@ -22,6 +22,8 @@ from pathlib import Path
 import threading
 import time
 
+from .decode_options import head_rms
+
 import torch
 
 from tt_strata.kernels.upload_check import checks_uploads
@@ -525,13 +527,15 @@ class BlackholeDeepseekV4Attention:
         key = tp4.local_linear(x_dev, w.comp_wkv, fid)
         gate = tp4.local_linear(x_dev, w.comp_wgate, fid)
         if fast:
-            pooled = self.decode_tail.update_pool(key, gate, group, self.comp_ape_dev)
+            row_io = self.chips == 4 and os.environ.get("STRATA_I4_COMP_ROWS") == "1"
+            pooled = self.decode_tail.update_pool(key, gate, group, self.comp_ape_dev,
+                                                  **({"row_io": True} if row_io else {}))
         else:
             pooled = self._pool_stock(key, gate, group)
         normed = ops.rms_norm(pooled, self.comp_norm_w, self.eps); ttnn.deallocate(pooled)
         if fast:
             from ..kernels.bh_compressed import rotate_write
-            rotate_write(self, group, normed, self.comp_pages)
+            rotate_write(self, group, normed, self.comp_pages, **({"row_io": True} if row_io else {}))
             return
         cos, sin = rope_rows(self.cos_c_rm, self.sin_c_rm, group.rope)
         rot = _apply_trailing_rope_npu(normed, cos, sin, self.j64)
@@ -579,6 +583,24 @@ class BlackholeDeepseekV4Attention:
         ttnn.deallocate(window); ttnn.deallocate(rows)
         return out
 
+    def _query_norm(self, qb_flat, t_pad, fast):
+        import ttnn
+        from tensix_runner import ops
+
+        if (fast and (self.chips, self.H_loc, self.D, t_pad) == (4, 16, 512, 1)
+                and head_rms("intellect4")):
+            from tt_strata.kernels.bh_head_rms import head_rms as fused_norm
+            result = fused_norm(qb_flat, self.eps)
+            if result is not None:
+                ttnn.deallocate(qb_flat)
+                return result
+
+        qb_rm = ttnn.to_layout(qb_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qb_flat)
+        qb_4 = ttnn.permute(ttnn.reshape(qb_rm, (1, t_pad, self.H_loc, self.D)), (0, 2, 1, 3)); ttnn.deallocate(qb_rm)
+        q_t = ttnn.to_layout(qb_4, ttnn.TILE_LAYOUT); ttnn.deallocate(qb_4)
+        q_n = ops.rms_norm(q_t, None, self.eps); ttnn.deallocate(q_t)
+        return q_n
+
     def forward(self, x_dev, real_n: int, start_pos: int, *, decode=None, fast=False, reduce=True):
         import ttnn
         from tensix_runner import ops
@@ -593,11 +615,7 @@ class BlackholeDeepseekV4Attention:
         kv_raw = tp4.local_linear(x_dev, w.w_kv, fid)
         kv = tp4.fast_rms_norm(kv_raw, self.kv_norm_w, self.eps); ttnn.deallocate(kv_raw)
 
-        # Reshape Q [1, 1, t_pad, 16*512] -> [1, 16, t_pad, 512] TILE + unweighted RMSNorm
-        qb_rm = ttnn.to_layout(qb_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qb_flat)
-        qb_4 = ttnn.permute(ttnn.reshape(qb_rm, (1, t_pad, self.H_loc, self.D)), (0, 2, 1, 3)); ttnn.deallocate(qb_rm)
-        q_t = ttnn.to_layout(qb_4, ttnn.TILE_LAYOUT); ttnn.deallocate(qb_4)
-        q_n = ops.rms_norm(q_t, None, self.eps); ttnn.deallocate(q_t)
+        q_n = self._query_norm(qb_flat, t_pad, fast)
 
         if fast:
             group = decode.groups[self.comp_rate] if self.has_comp else None
@@ -606,6 +624,7 @@ class BlackholeDeepseekV4Attention:
             return v4.fused_attention(
                 self, w, q_n, kv, decode, fid, self.comp_pages if group else None,
                 group.mask if group else None, group.capacity if group else 0, reduce=reduce, packed=True,
+                **({"single_head_io": True} if self.chips == 4 and os.environ.get("STRATA_I4_ATTN_IO", "1") == "1" else {}),
             )
 
         # Fetch cos/sin [1, 1, t_pad, 64] on NPU
@@ -793,6 +812,8 @@ class BlackholeDeepseekV4MoE:
         return v4.experts(
             self, x_row, ids, weights, self.fast_shared if fast else self.shared_mlp,
             reduce=reduce, packed=fast, spread=fast, gu_exp_cpb=self.k if self.tp4i else 10, retile=fast,
+            **({"expert_pair": True} if fast and not self.tp4i and self.chips == 4
+               and os.environ.get("STRATA_I4_EXPERT_PAIR") == "1" else {}),
         )
 
     def prefill(self, x_tile, real_n: int, tok_ids_dev):
@@ -1119,7 +1140,10 @@ class Intellect4StrataHost:
         fold = os.environ.get("STRATA_CCL_MODE", "ag_r4").lower() == "ag_r4"
         for name in ("attn", "ffn"):
             hc = lay[name + "_fast_hc"]
-            post, comb, x = hc.prepare_decode(hyper, lay[name + "_norm"], self.eps, fuse=True, bf16_fn=True)
+            post, comb, x = hc.prepare_decode(
+                hyper, lay[name + "_norm"], self.eps, fuse=True, bf16_fn=True,
+                stream_split_default=self.chips == 4,
+            )
             try:
                 if name == "attn":
                     y = lay["attn"].forward(x, 1, 0, decode=decode, fast=True, reduce=not fold)

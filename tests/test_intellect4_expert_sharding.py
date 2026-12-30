@@ -24,6 +24,28 @@ CFG = dict(hidden_size=4096, moe_intermediate_size=2048, n_routed_experts=256,
            num_experts_per_tok=6, routed_scaling_factor=1.5)
 
 
+def test_stream_split_default_falls_back_to_released_prepare(monkeypatch):
+    from tt_strata.kernels import bh_glm53_stream_prepare as fused
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
+    monkeypatch.delenv("STRATA_STREAM_SPLIT", raising=False)
+    monkeypatch.setattr(fused, "configured", lambda *args, **kw: True)
+    released = object()
+    prepare = Mock(side_effect=lambda *args, stream_split, **kw: None if stream_split else released)
+    monkeypatch.setattr(fused, "prepare", prepare)
+    hc = SimpleNamespace(fn_t=None, params_rm=None, rms_eps=1e-6)
+
+    def run():
+        return bh_kda_mla.BlackholeSinkhornMHC.prepare_decode(hc, None, None, 1e-6, fuse=True,
+                                                            stream_split_default=True)
+
+    assert run() is released
+    assert [call.kwargs["stream_split"] for call in prepare.call_args_list] == [True, False]
+    prepare.reset_mock()
+    monkeypatch.setenv("STRATA_STREAM_SPLIT", "0")
+    assert run() is released and not prepare.call_args.kwargs["stream_split"]
+
+
 def test_layout_selection_before_open(monkeypatch, tmp_path, capsys):
     monkeypatch.delenv("STRATA_MOE_SHARDING", raising=False)
     assert runner.resolve_expert_sharding(None) == "ep"
@@ -67,7 +89,7 @@ def test_shared_partial_joins_routed_partial_before_reduction(monkeypatch, layou
     monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=SimpleNamespace(rows=lambda x, _: x)))
     monkeypatch.setattr(kernels, "strata_moe", sm, raising=False)
     monkeypatch.setattr(kernels, "strata_moe_prefill", smp, raising=False)
-    from tt_strata.kernels import strata_moe_tp4i
+    strata_moe_tp4i = importlib.import_module("tt_strata.kernels.strata_moe_tp4i")
 
     packed = Mock(return_value="width_sharded")
     upload = Mock(return_value={"sharding": "tp4_i", "chips": 4, "routed_codecs": {CODEC_S2K}})

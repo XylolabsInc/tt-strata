@@ -29,6 +29,16 @@ void kernel_main() {
     const auto logits_acc = TensorAccessor(logits_args, logits_addr, FP32_TILE);
     const auto bias_acc = TensorAccessor(bias_args, bias_addr, FP32_TILE);
 
+#ifdef STRATA_GRL_SPLIT4
+    cb_reserve_back(cb_logits, 4);
+    cb_reserve_back(cb_bias, 1);
+    for (uint32_t i = 0; i < 4; ++i) {
+        noc_async_read_page(i, logits_acc, get_write_ptr(cb_logits) + i * FP32_TILE);
+    }
+    noc_async_read_page(0, bias_acc, get_write_ptr(cb_bias));
+    noc_async_read_barrier();
+    cb_push_back(cb_logits, 4);
+#else
     cb_reserve_back(cb_logits, 1);
     cb_reserve_back(cb_bias, 1);
     const uint32_t l_dst = get_write_ptr(cb_logits);
@@ -50,6 +60,7 @@ void kernel_main() {
     noc_async_read_barrier();
 
     cb_push_back(cb_logits, 1);
+#endif
     cb_push_back(cb_bias, 1);
 }
 
@@ -97,7 +108,11 @@ inline void bh_grl_prep_sqrt_face() {
 void kernel_main() {
     compute_kernel_hw_startup(cb_logits, cb_bias, cb_scores);
 
+#ifdef STRATA_GRL_SPLIT4
+    cb_wait_front(cb_logits, 4);
+#else
     cb_wait_front(cb_logits, 1);
+#endif
     cb_wait_front(cb_bias, 1);
     cb_reserve_back(cb_scores, 1);
     cb_reserve_back(cb_choice, 1);
@@ -106,6 +121,12 @@ void kernel_main() {
     reconfig_data_format_srca(cb_logits);
     copy_init(cb_logits);
     copy_tile(cb_logits, 0, 0);
+#ifdef STRATA_GRL_SPLIT4
+    // Leave tile 1 for bias. Finish all direct FP32 unpacks before SFPU.
+    copy_tile(cb_logits, 1, 2);
+    copy_tile(cb_logits, 2, 3);
+    copy_tile(cb_logits, 3, 4);
+#endif
 #if defined(STRATA_GRL_SQRT_SOFTPLUS)
     // Unpack bias into Dst 2 before any SFPU op so UnpackToDestFp32 never overlaps SFPU.
     reconfig_data_format_srca(cb_logits, cb_bias);
@@ -136,6 +157,12 @@ void kernel_main() {
     reconfig_data_format_srca(cb_logits, cb_bias);
     copy_init(cb_bias);
     copy_tile(cb_bias, 0, 1);
+#ifdef STRATA_GRL_SPLIT4
+    add_binary_tile_init();
+    add_binary_tile(0, 2, 0);
+    add_binary_tile(3, 4, 3);
+    add_binary_tile(0, 3, 0);
+#endif
 #endif
 #if defined(STRATA_GRL_LOGIT_BIAS)
     add_binary_tile_init();
@@ -162,7 +189,11 @@ void kernel_main() {
     tile_regs_release();
 #endif
 
+#ifdef STRATA_GRL_SPLIT4
+    cb_pop_front(cb_logits, 4);
+#else
     cb_pop_front(cb_logits, 1);
+#endif
     cb_pop_front(cb_bias, 1);
     cb_push_back(cb_scores, 1);
     cb_push_back(cb_choice, 1);

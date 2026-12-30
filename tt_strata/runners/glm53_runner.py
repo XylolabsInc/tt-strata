@@ -221,16 +221,22 @@ class Glm53StrataMoELayer:
         if self.tp4i and self.fuse_shared:
             self.prefill_P["E_loc"] = E_base
 
-    def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None, prefill: bool = False):
+    def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None, prefill: bool = False, decode_only=True):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
 
-        ids_l1, w_l1 = self.router.route_row(x_row, include_extra=not prefill)
+        carry = decode_only and not prefill and self.chips == 4
+        if carry and os.getenv("STRATA_CARRY_ROUTER") == "1":
+            ids_l1, w_l1 = self.router.route_row(x_row, split_gate=True)
+        else:
+            ids_l1, w_l1 = self.router.route_row(x_row, include_extra=not prefill)
         x_l1 = x_row
         try:
             if x_row.memory_config().buffer_type != ttnn.BufferType.L1:
                 x_l1 = ttnn.to_memory_config(x_row, ttnn.L1_MEMORY_CONFIG)
             P, k_use = (self.prefill_P, self.k) if prefill else (self.P, self.k_decode)
+            if carry and os.getenv("STRATA_CARRY_EXPERT") == "1":
+                P = dict(P, pair_gu=True)
             exp_cpb = max(8, k_use) if self.tp4i else 4
             kw = {"gu_exp_cpb": exp_cpb, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG, "swiglu_limit": self.limit}
             if self.chips > 1:
@@ -242,18 +248,18 @@ class Glm53StrataMoELayer:
             ttnn.deallocate(ids_l1)
             ttnn.deallocate(w_l1)
 
-    def decode(self, x_row, *, reduce: bool = True, prefill: bool = False):
+    def decode(self, x_row, *, reduce: bool = True, prefill: bool = False, decode_only=True):
         import ttnn
         from tensix_runner import ops
         from tt_strata.kernels import strata_moe as sm
         x1 = ops.rows(x_row, 1)
         if self.fuse_shared and not prefill:
-            y_loc = self._run_routed_row(x1, reduce=(reduce if self.chips <= 1 else False), out_mc=sm.ccl_mem_cfg())
+            y_loc = self._run_routed_row(x1, reduce=(reduce if self.chips <= 1 else False), out_mc=sm.ccl_mem_cfg(), decode_only=decode_only)
             if self.chips <= 1 or not reduce:
                 return y_loc
             return sm.reduce_sum_mesh(y_loc, self.chips)
         if self.chips > 1 and self.shared_mlp.megatron:
-            yr_loc = self._run_routed_row(x1, reduce=False, out_mc=ttnn.L1_MEMORY_CONFIG, prefill=prefill)
+            yr_loc = self._run_routed_row(x1, reduce=False, out_mc=ttnn.L1_MEMORY_CONFIG, prefill=prefill, decode_only=decode_only)
             if os.environ.get("STRATA_SHARED_FL_DOWN", "0") == "1":
                 y_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=sm.ccl_mem_cfg(), residual=yr_loc)
                 ttnn.deallocate(yr_loc)
@@ -264,7 +270,7 @@ class Glm53StrataMoELayer:
             if not reduce:
                 return y_loc
             return sm.reduce_sum_mesh(y_loc, self.chips)
-        yr = self._run_routed_row(x1, reduce=True, prefill=prefill)
+        yr = self._run_routed_row(x1, reduce=True, prefill=prefill, decode_only=decode_only)
         ys = self.shared_mlp(x1, rows=1)
         out = ttnn.add(yr, ys)
         ttnn.deallocate(yr); ttnn.deallocate(ys)
@@ -303,7 +309,7 @@ class Glm53StrataMoELayer:
         rows = []
         for r in range(real_n):
             xr = ttnn.slice(x, [0, 0, r, 0], [1, 1, r + 1, self.dim])
-            rows.append(self.decode(xr, prefill=self.tp4i))
+            rows.append(self.decode(xr, prefill=self.tp4i, decode_only=False))
             ttnn.deallocate(xr)
         out = _concat_chunked(rows, dim=2, chunk=16)
         if real_n < t:
@@ -681,7 +687,8 @@ class Glm53StageHost:
             from . import bh_tp4_ops as tp4
             normed = tp4.fast_rms_norm(ops.rows(mean_h, 1), self.final_norm, self.eps); ttnn.deallocate(mean_h)
             head_fid = os.environ.get("STRATA_LM_HEAD_FID", "hifi2")
-            if (not ret_logits) and os.environ.get("STRATA_FAST_HEAD", "0") == "1" and self.chips > 1:
+            capture = getattr(self, "_read_decode_logits", None) is not None
+            if not capture and not ret_logits and os.environ.get("STRATA_FAST_HEAD", "0") == "1" and self.chips > 1:
                 top_m16, v_loc = tp4.lm_head_fast_top1(normed, self.lm_head, self.chips, head_fid)
                 if top_m16 is not None:
                     ttnn.deallocate(normed)
@@ -689,6 +696,8 @@ class Glm53StageHost:
                     return top_m16
             self._fast_head_vloc = 0
             logits = tp4.lm_head_linear(normed, self.lm_head, self.chips, head_fid); ttnn.deallocate(normed)
+            if capture:
+                return logits  # Keep the gathered tensor alive across trace replays.
             if ret_logits and dumps_out is not None:
                 dumps_out["logits"] = ttnn.to_torch(logits).reshape(-1)[: self.vocab].float().contiguous()
             rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(logits)
@@ -718,6 +727,8 @@ class Glm53StageHost:
     def _read_out(self, out_dev):
         import ttnn
         if self.has_head:
+            if read_logits := getattr(self, "_read_decode_logits", None):
+                return read_logits(out_dev)
             if getattr(self, "_fast_head_vloc", 0) > 0:
                 from . import bh_tp4_ops as tp4
                 return tp4.read_picked_token(out_dev, self.chips)

@@ -50,6 +50,52 @@ inline void copy_row(uint32_t source, uint32_t dest) {
 
 constexpr uint32_t last_row_word_offset = row_bytes - sizeof(uint32_t);
 
+#if defined(STREAM_PROJECT_READ)
+// Only the activation path runs here. The other data mover streams fn
+// independently, so no weight read barrier separates input batches.
+void kernel_main() {
+    constexpr auto h_args = TensorAccessorArgs<0>();
+    const auto hyper = TensorAccessor(h_args, get_arg_val<uint32_t>(0), bf_tile);
+    const uint32_t start = get_arg_val<uint32_t>(1);
+    constexpr uint32_t face = 4 * row_bytes, cb_packed = 2;
+    cb_reserve_back(cb_hyper_rows, 1);
+    const uint32_t rows = get_write_ptr(cb_hyper_rows);
+    cb_reserve_back(cb_hyper, span);
+    const uint32_t tiles = get_write_ptr(cb_hyper);
+    for (uint32_t j = 0; j < span; ++j) {
+        const uint64_t src = hyper.get_noc_addr(start + j);
+        noc_async_read(src, rows + j * 2 * face, face);
+        noc_async_read(src + 512, rows + j * 2 * face + face, face);
+        zero_tile(tiles + j * bf_tile);
+    }
+    noc_async_read_barrier();
+
+    // Match bh_mhc_proj_partial_reader: stream major, then width, for
+    // both the square reduction and the 32 successive projection terms.
+    cb_reserve_back(cb_packed, 1);
+    const uint32_t packed = get_write_ptr(cb_packed);
+    for (uint32_t t = 0; t < 4 * span; ++t) {
+        const uint32_t src = rows + (t % span) * 2 * face + (t / span) * row_bytes;
+        copy_row(src, packed + left_row(t));
+        copy_row(src + face, packed + right_row(t));
+    }
+    strata::store_done(packed + right_row(4 * span - 1) + last_row_word_offset);
+    cb_push_back(cb_packed, 1);
+    for (uint32_t t = 0; t < 4 * span; t += 4) {
+        if (t != 0) {
+            cb_reserve_back(cb_hyper, 4);
+        }
+        const uint32_t dest = get_write_ptr(cb_hyper);
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t src = rows + ((t + k) % span) * 2 * face + (t / span) * row_bytes;
+            copy_row(src, dest + k * bf_tile);
+            copy_row(src + face, dest + k * bf_tile + 512);
+        }
+        strata::store_done(dest + 3 * bf_tile + right_row(0) + last_row_word_offset);
+        cb_push_back(cb_hyper, 4);
+    }
+}
+#elif defined(STREAM_WORKER_READ) || defined(STREAM_COLLAPSE_READ)
 #if defined(STREAM_WORKER_READ)
 // Interpose only on the included candidate reader. CB 1 is filled by
 // NoC reads and has already passed the read barrier in that reader.
@@ -76,8 +122,10 @@ FORCE_INLINE void push_projection_pages() {
 #include "bh_mhc_proj_partial_reader.cpp"
 #undef cb_push_back
 #undef kernel_main
+#endif
 
 void kernel_main() {
+#if defined(STREAM_WORKER_READ)
     constexpr auto h_args = TensorAccessorArgs<4>();
     constexpr auto w_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto gamma_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
@@ -85,6 +133,18 @@ void kernel_main() {
 
     const uint32_t start = get_arg_val<uint32_t>(2);
     const auto gamma = TensorAccessor(gamma_args, get_arg_val<uint32_t>(3), 64);
+#else
+    constexpr auto h_args = TensorAccessorArgs<0>();
+    constexpr auto gamma_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
+    const auto hyper = TensorAccessor(h_args, get_arg_val<uint32_t>(0), bf_tile);
+    const auto gamma = TensorAccessor(gamma_args, get_arg_val<uint32_t>(1), 64);
+    const uint32_t start = get_arg_val<uint32_t>(2);
+    cb_reserve_back(cb_hyper, span);
+    const uint32_t tiles = get_write_ptr(cb_hyper);
+    for (uint32_t j = 0; j < span; ++j) {
+        zero_tile(tiles + j * bf_tile);
+    }
+#endif
     cb_reserve_back(cb_gamma, 1);
     cb_reserve_back(cb_pre, 1);
     const uint32_t gamma_tile = get_write_ptr(cb_gamma);
@@ -97,6 +157,15 @@ void kernel_main() {
     zero_tile(pre_tile);
     noc_async_read_barrier();
     invalidate_l1_cache();
+#if defined(STREAM_COLLAPSE_READ)
+    // Source padding is unspecified. Overlay just rows 0..3 after the
+    // zero reads finish, while the RISC packs gamma in another CB.
+    for (uint32_t j = 0; j < span; ++j) {
+        const uint64_t src = hyper.get_noc_addr(start + j);
+        noc_async_read(src, tiles + j * bf_tile, 4 * row_bytes);
+        noc_async_read(src + 512, tiles + j * bf_tile + 512, 4 * row_bytes);
+    }
+#endif
     for (uint32_t j = 0; j < span; ++j) {
         const uint32_t scale = gamma_staging + j * 64;
         copy_row(scale, gamma_tile + left_row(j));
@@ -104,9 +173,11 @@ void kernel_main() {
     }
     strata::store_done(gamma_tile + right_row(span - 1) + last_row_word_offset);
     cb_push_back(cb_gamma, 1);
+#if defined(STREAM_COLLAPSE_READ)
+    noc_async_read_barrier();
+    cb_push_back(cb_hyper, span);
+#endif
 
-    // The pre gate needs every projection, so all projection CB 0 pages
-    // have been consumed. Their rows 4..31 are still zero.
     wait_ready(pre_ready, 1);
     const uint32_t gates = get_write_ptr(cb_control) + pre_offset;
     auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pre_tile);
@@ -116,8 +187,9 @@ void kernel_main() {
     strata::store_done(pre_tile + sizeof(uint32_t));
     cb_push_back(cb_pre, 1);
 
-    // CB 4 retains the four live rows from the original hyper read for
-    // each tile. Rebuild one tile at a time in the freed projection CB.
+#if defined(STREAM_WORKER_READ)
+    // The pre gate needs every projection, so CB 0 is free. Its rows
+    // 4..31 are still zero. Rebuild one tile at a time from CB 4.
     constexpr uint32_t hyper_streams = 4;
     constexpr uint32_t hyper_face_bytes = hyper_streams * row_bytes;
     const uint32_t rows = get_write_ptr(cb_hyper_rows);
@@ -132,6 +204,7 @@ void kernel_main() {
         strata::store_done(tile + right_row(hyper_streams - 1) + last_row_word_offset);
         cb_push_back(cb_hyper, 1);
     }
+#endif
 
     wait_ready(norm_ready, 1);
     cb_reserve_back(cb_inv, 1);
@@ -149,15 +222,42 @@ void kernel_main() {
     strata::store_done(inv_addr + (face_words + filled_words - 1) * sizeof(uint32_t));
     cb_push_back(cb_inv, 1);
 }
-#elif defined(STREAM_WORKER_WRITE)
+#elif defined(STREAM_WORKER_WRITE) || defined(STREAM_PROJECT_WRITE) || defined(STREAM_COLLAPSE_WRITE)
 void kernel_main() {
+#if defined(STREAM_PROJECT_WRITE)
+    const uint32_t part = get_arg_val<uint32_t>(1);
+    constexpr uint32_t fn_bytes = get_compile_time_arg_val(0);
+    constexpr auto fn_args = TensorAccessorArgs<1>();
+    const auto fn = TensorAccessor(fn_args, get_arg_val<uint32_t>(0), fn_bytes);
+    constexpr uint32_t cb_fn = 1, group_args = 2;
+    cb_reserve_back(cb_fn, 4 * span);
+    const uint32_t weights = get_write_ptr(cb_fn);
+    for (uint32_t s = 0; s < 4; ++s) {
+        for (uint32_t j = 0; j < span; ++j) {
+            noc_async_read_tile(s * width_tiles + part * span + j, fn, weights + (s * span + j) * fn_bytes);
+        }
+    }
+    cb_reserve_back(cb_one, 1);
+    auto* one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
+    for (uint32_t j = 0; j < bf_tile / 4; ++j) {
+        one[j] = 0x3f803f80u;
+    }
+    strata::store_done(one + bf_tile / 4 - 1);
+    cb_push_back(cb_one, 1);
+    noc_async_read_barrier();
+    cb_push_back(cb_fn, 4 * span);
+#else
     constexpr auto out_args = TensorAccessorArgs<0>();
     const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(0), bf_tile);
     const uint32_t part = get_arg_val<uint32_t>(1);
     const uint32_t rms_core = get_arg_val<uint32_t>(2);
+#if defined(STREAM_WORKER_WRITE)
     constexpr uint32_t group_args = 3;
+#endif
+#endif
 
     const uint32_t mail = get_write_ptr(cb_control);
+#if !defined(STREAM_COLLAPSE_WRITE)
     cb_wait_front(cb_projection, 1);
     cb_wait_front(cb_square, 1);
     invalidate_l1_cache();
@@ -182,12 +282,27 @@ void kernel_main() {
     signal_workers(get_semaphore(projection_ready), 1, group_args, groups);
     cb_pop_front(cb_projection, 1);
     cb_pop_front(cb_square, 1);
+#endif
 
+#if !defined(STREAM_PROJECT_WRITE)
+    // The split writer owns all eight pages until the final write
+    // barrier. Start sending pairs as they arrive without recycling them.
+#if defined(STREAM_COLLAPSE_WRITE)
+#define STREAM_COLLAPSE_SLOTS span
+#else
+#define STREAM_COLLAPSE_SLOTS collapse_pages
+#endif
     cb_reserve_back(cb_local, 1);
     const uint32_t local = get_write_ptr(cb_local);
     for (uint32_t j = 0; j < span; j += collapse_pages) {
+#if defined(STREAM_COLLAPSE_WRITE)
+        const uint32_t offset = j;
+        cb_wait_front(cb_collapsed, offset + collapse_pages);
+        const uint32_t collapsed = get_read_ptr(cb_collapsed) + offset * bf_tile;
+#else
         cb_wait_front(cb_collapsed, collapse_pages);
         const uint32_t collapsed = get_read_ptr(cb_collapsed);
+#endif
         invalidate_l1_cache();
         for (uint32_t page = 0; page < collapse_pages; ++page) {
             const uint32_t tile = collapsed + page * bf_tile;
@@ -198,25 +313,32 @@ void kernel_main() {
             noc_async_write(tile, worker_address(rms_core, mail + control_bytes + left_row(global)), row_bytes);
             noc_async_write(tile + 512, worker_address(rms_core, mail + control_bytes + right_row(global)), row_bytes);
         }
+#if defined(STREAM_COLLAPSE_WRITE)
+        if (offset + collapse_pages == span) {
+            noc_async_write_barrier();
+            cb_pop_front(cb_collapsed, span);
+        }
+#else
         noc_async_write_barrier();
         cb_pop_front(cb_collapsed, collapse_pages);
+#endif
     }
     strata::store_done(local + right_row(span - 1) + last_row_word_offset);
     cb_push_back(cb_local, 1);
     noc_semaphore_inc(worker_address(rms_core, get_semaphore(norm_ready)), 1);
     noc_async_atomic_barrier();
 
-    // Collapse is finished and its two slots can stage the output pages.
+    // The collapsed pages can now stage the padded output.
     const uint32_t staging = get_read_ptr(cb_collapsed);
-    for (uint32_t page = 0; page < collapse_pages; ++page) {
+    for (uint32_t page = 0; page < STREAM_COLLAPSE_SLOTS; ++page) {
         zero_tile(staging + page * bf_tile);
     }
     noc_async_read_barrier();
     cb_wait_front(cb_normalized, 1);
     invalidate_l1_cache();
     const uint32_t normalized = get_read_ptr(cb_normalized);
-    for (uint32_t j = 0; j < span; j += collapse_pages) {
-        for (uint32_t page = 0; page < collapse_pages; ++page) {
+    for (uint32_t j = 0; j < span; j += STREAM_COLLAPSE_SLOTS) {
+        for (uint32_t page = 0; page < STREAM_COLLAPSE_SLOTS; ++page) {
             const uint32_t row = j + page;
             const uint32_t tile = staging + page * bf_tile;
             copy_row(normalized + left_row(row), tile);
@@ -227,6 +349,8 @@ void kernel_main() {
         noc_async_write_barrier();
     }
     cb_pop_front(cb_normalized, 1);
+#undef STREAM_COLLAPSE_SLOTS
+#endif
 }
 #elif defined(STREAM_GATE)
 using namespace mhc_fixed;

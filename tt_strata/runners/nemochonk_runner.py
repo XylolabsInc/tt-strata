@@ -704,14 +704,16 @@ class NemoChonkDecoderBlock:
         if self.mixer_type == "gdp":
             y_attn = self.mixer.decode(x_attn, flash_decode=self.flash_decode)
         else:
-            y_attn = self.mixer.decode(x_attn, cur_pos, use_sparse=use_sparse_dsa)
+            y_attn = self.mixer.decode(
+                x_attn, cur_pos, use_sparse=use_sparse_dsa, flash_decode=self.flash_decode,
+            )
         ttnn.deallocate(x_attn)
         streams = self.attn_wr.write(streams, y_attn, dealloc_old=True)
         ttnn.deallocate(y_attn)
 
         if self.ffn_type == "dense":
             x_ffn = self.ffn_wr.read_normed(streams, self.ffn_norm, self.eps, flash_decode=self.flash_decode)
-            y_ffn = self.ffn(x_ffn, rows=1)
+            y_ffn = self.ffn(x_ffn, rows=1, flash_decode=self.flash_decode)
             ttnn.deallocate(x_ffn)
             streams = self.ffn_wr.write(streams, y_ffn, dealloc_old=True)
             ttnn.deallocate(y_ffn)
@@ -1085,6 +1087,8 @@ class NemoChonkHost:
 
         import ttnn
 
+        # The current row counts. At pos == topk (2048 on Flash) discard the
+        # dense trace, keeping all three caches, and record the sparse body.
         use_sparse = self.force_sparse_dsa or (pos >= self.dsa_topk)
         if dump_blocks or ret_logits:
             dumps: dict[str, torch.Tensor] = {}

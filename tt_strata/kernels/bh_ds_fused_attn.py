@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import struct
 
-from ._source import load_cpp
+from ._source import load_cpp, path_in_use
 
 TILE = 32
 BF_TILE = 2048
@@ -24,7 +24,7 @@ HEAD_DIM = 512
 ROPE_DIM = 64
 RSCR_BYTES = 8192
 WSCR_BYTES = 4096
-# Exact per-worker CB total: 99 * 2048 + 43 * 4096 + 8192 + 4096 = 391,168 bytes (382.0 KiB).
+# Base per-worker CB total (live_rate adds 20 KiB): 99 * 2048 + 43 * 4096 + 8192 + 4096 = 391,168 bytes (382.0 KiB).
 CB_BYTES_PER_CORE = 99 * BF_TILE + 43 * FP32_TILE + RSCR_BYTES + WSCR_BYTES
 
 _PROGRAMS: dict = {}
@@ -79,6 +79,8 @@ def ds_fused_decode_attn(
     o_groups_loc: int = 2,
     window_span: int = 160,
     c_pad: int = 0,
+    live_rate: int = 0,
+    single_head_io: bool = False,
     scale: float = HEAD_DIM ** -0.5,
     memory_config=None,
 ):
@@ -119,7 +121,9 @@ def ds_fused_decode_attn(
 
     grid = dev.compute_with_storage_grid_size()
     gx, gy = int(grid.x), int(grid.y)
-    h_per = _choose_heads_per_core(h_loc, o_groups_loc, gx * gy)
+    if single_head_io and (not per_head or h_loc > gx * gy):
+        raise ValueError("I4 attention I/O requires one worker per normalized head")
+    h_per = 1 if single_head_io else _choose_heads_per_core(h_loc, o_groups_loc, gx * gy)
     n_cores = h_loc // h_per
     coords = [ttnn.CoreCoord(i % gx, i // gx) for i in range(n_cores)]
 
@@ -158,6 +162,20 @@ def ds_fused_decode_attn(
         str(sinks_dev.memory_config()),
         str(mc),
     )
+
+    # Only for a chronological cache masked after floor((position+1)/rate).
+    prefix = ""
+    if live_rate:
+        if live_rate not in (1, 2) or not c_tiles:
+            raise ValueError("expected compressed DeepSeek pages at rate 1 or 2")
+        key += ("live", live_rate)
+        prefix = f"#define STRATA_LIVE_RATE {int(live_rate)}u\n"
+        path_in_use("STRATA_CARRY_SINK")
+
+    if single_head_io:
+        key += ("single_head_io",)
+        prefix += "#define STRATA_SINGLE_HEAD_IO 1\n"
+        path_in_use("STRATA_I4_ATTN_IO")
 
     qb_a = qb_flat.buffer_address()
     kv_a = kv.buffer_address()
@@ -209,6 +227,12 @@ def ds_fused_decode_attn(
             _cb(crs, 27, fp, FP32_TILE, 1),        # cb_z_out (Default)
         ]
 
+        if live_rate:
+            # One count per consumer and eight reusable, zero-padded output pages.
+            cbs.extend(_cb(crs, i, ttnn.uint32, FP32_TILE, 1) for i in (28, 29))
+        if live_rate or single_head_io:
+            cbs[21] = _cb(crs, 21, ttnn.uint8, 8 * BF_TILE, 1)
+
         ct_r = [h_per, w_tiles, c_tiles]
         for t in (
             qb_flat, kv, cos_rm, sin_rm, pos_u32, first_u32, kv_row_i32,
@@ -250,7 +274,7 @@ def ds_fused_decode_attn(
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 ttnn.KernelDescriptor(
-                    kernel_source=load_cpp("bh_ds_fused_attn.cpp", "STRATA_DS_ATTN_READER"),
+                    kernel_source=prefix + load_cpp("bh_ds_fused_attn.cpp", "STRATA_DS_ATTN_READER", experimental=bool(prefix)),
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=crs,
                     compile_time_args=ct_r,
@@ -258,7 +282,7 @@ def ds_fused_decode_attn(
                     config=ttnn.ReaderConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
-                    kernel_source=load_cpp("bh_ds_fused_attn.cpp", "STRATA_DS_ATTN_WRITER"),
+                    kernel_source=prefix + load_cpp("bh_ds_fused_attn.cpp", "STRATA_DS_ATTN_WRITER", experimental=bool(prefix)),
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=crs,
                     compile_time_args=ct_w,
@@ -266,7 +290,7 @@ def ds_fused_decode_attn(
                     config=ttnn.WriterConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
-                    kernel_source=load_cpp("bh_ds_fused_attn.cpp", "STRATA_DS_ATTN_COMPUTE"),
+                    kernel_source=prefix + load_cpp("bh_ds_fused_attn.cpp", "STRATA_DS_ATTN_COMPUTE", experimental=bool(prefix)),
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=crs,
                     compile_time_args=ct_c,

@@ -890,7 +890,12 @@ def small_page_sharded_layout(
             .transpose(0, 1, 3, 2, 4)
             .reshape(chips, r2, banks * w2)
         )
-        return weight_sums.carry(re[0] if squeeze else re, source), r2, w2
+        return weight_sums.carry(
+            re[0] if squeeze else re, source,
+            transform=lambda fresh: small_page_sharded_layout(
+                fresh, r0, w0, banks, max_page_bytes=max_page_bytes,
+            )[0],
+        ), r2, w2
 
     if w0 <= max_page_bytes:
         return source, r0, w0
@@ -912,7 +917,12 @@ def small_page_sharded_layout(
                 pages[chip, full, bank, tail:] = 0
             del linear
     re = pages.reshape(chips, r2, banks * w2)
-    return weight_sums.carry(re[0] if squeeze else re, source), r2, w2
+    return weight_sums.carry(
+        re[0] if squeeze else re, source,
+        transform=lambda fresh: small_page_sharded_layout(
+            fresh, r0, w0, banks, max_page_bytes=max_page_bytes,
+        )[0],
+    ), r2, w2
 
 
 def _encode_gu_slice_banks(

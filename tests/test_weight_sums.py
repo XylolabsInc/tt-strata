@@ -4,7 +4,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
-import sys
 
 import numpy as np
 import pytest
@@ -15,9 +14,6 @@ from tt_strata.kernels import weight_sums as ws
 from tt_strata.kernels.host_memory import WeightsFile
 from tt_strata.kernels.strata_moe_tp4i import small_page_sharded_layout
 from tt_strata.packers import weight_sums as tool
-
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="reads with preadv")
-
 
 @pytest.fixture
 def store(tmp_path):

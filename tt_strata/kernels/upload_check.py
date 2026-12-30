@@ -163,16 +163,6 @@ class UploadCheck:
 
     # Upload ------------------------------------------------------------------------------------------------------
 
-    def _right(self, tensor, parts, seen, wanted=None):
-        """The sums of the tensor if it equals the host's bytes, or else an earlier upload of the same tensor."""
-        found = self._equal(tensor, parts, seen)
-        if found and wanted:  # the pack's own sums: the host's copy may have changed since it was read
-            have = [sum(a for a, _ in chip) % 2**32 if isinstance(chip, tuple) else weight_sums.array_sums(p)[0]
-                    for chip, p in zip(found, parts, strict=True)]
-            if have != list(wanted):
-                return None
-        return found
-
     def _equal(self, tensor, parts, seen):
         found = self.chip_sums(tensor)
         if parts is not None:
@@ -200,17 +190,38 @@ class UploadCheck:
         """Call `send` until its tensor is right."""
         import ttnn
 
+        def as_bytes(t):
+            return t.detach().reshape(-1).view(torch.uint8).numpy()
+
+        def fresh(record):
+            data = weight_sums.recover(record)
+            self.repaired += 1
+            return torch.from_numpy(data.reshape(-1).view(np.uint8)).view(source.dtype).reshape(source.shape)
+
+        record = weight_sums.source_record(as_bytes(source)) if source.is_contiguous() else None
+        needs_check = record is not None
+        if needs_check and not record[2]:
+            sums, _, _, _ = record
+            if weight_sums.array_sums(as_bytes(source), len(sums)) != list(sums):
+                source = fresh(record)
+            needs_check = False
+
         seen = []
         for attempt in range(1, ATTEMPTS + 1):
-            tensor = send()
+            tensor = send(source)
             start = time.monotonic()
             parts = self.raw_parts(source, tensor)
-            wanted = weight_sums.expected(source.numpy()) if parts is not None else None
-            if wanted is not None and len(wanted) == 1 and all(p is parts[0] for p in parts):
-                wanted *= self.chips
-            if wanted is not None and len(wanted) != self.chips:
-                wanted = None
-            right = self._right(tensor, parts, seen, wanted)
+            if needs_check:
+                # Preserve the first pin of untouched file-backed mappings.
+                # Check the host bytes before accepting or retrying the upload.
+                sums, _, _, _ = record
+                needs_check = False
+                if weight_sums.array_sums(as_bytes(source), len(sums)) != list(sums):
+                    ttnn.deallocate(tensor)
+                    source = fresh(record)
+                    tensor = send(source)
+                    parts = self.raw_parts(source, tensor)
+            right = self._equal(tensor, parts, seen)
             self.seconds += time.monotonic() - start
             if right:
                 self.digest.update(repr(right).encode())
@@ -273,7 +284,7 @@ def checked_uploads(device):
                 return make(tensor, *args, **kwargs)
             busy.append(True)  # as_tensor calls from_torch
             try:
-                return check.upload(lambda: make(tensor, *args, **kwargs), tensor)
+                return check.upload(lambda source: make(source, *args, **kwargs), tensor)
             finally:
                 busy.pop()
         run.checks_uploads = True

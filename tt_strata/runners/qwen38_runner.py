@@ -808,31 +808,46 @@ class BlackholeQwen38GDN:
             [ttnn.reshape(gdec_all, (1, 1, t_pad, self.pad_v)), ttnn.reshape(beta_all, (1, 1, t_pad, self.pad_v))],
             real_n, 0.0, self.model.device, self.chips,
         )
-        qkvz_rm = ttnn.to_layout(qkvz_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qkvz_all)
+        direct_rows = (
+            os.environ.get("STRATA_Q38_PP_GDN", "1" if self.chips == 4 else "0") == "1" and t_pad == real_n == 512
+            and (w_tot, self.pad_v) == (4096, 32)
+            and (qkvz_all.dtype, gdec_4d.dtype, beta_4d.dtype) == (ttnn.bfloat16, ttnn.float32, ttnn.float32)
+            and all(t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
+                    for t in (qkvz_all, gdec_4d, beta_4d))
+        )
         conv_after = None
-        if real_n < t_pad:
-            # The convolution's memory: the last three real rows, which may reach back into the piece before.
-            before = ttnn.to_layout(ttnn.reshape(self.conv_state_3d, (1, 1, 3, self.conv_loc)), ttnn.ROW_MAJOR_LAYOUT)
-            conv_rows = ttnn.slice(qkvz_rm, [0, 0, 0, 0], [1, 1, t_pad, self.conv_loc])
-            rows_rm = ttnn.concat([before, conv_rows], dim=2); ttnn.deallocate(before); ttnn.deallocate(conv_rows)
-            last_rm = ttnn.slice(rows_rm, [0, 0, real_n, 0], [1, 1, real_n + 3, self.conv_loc]); ttnn.deallocate(rows_rm)
-            conv_after = ttnn.reshape(ttnn.to_layout(last_rm, ttnn.TILE_LAYOUT), (1, 3, self.conv_loc)); ttnn.deallocate(last_rm)
-        gdec_rm = ttnn.to_layout(gdec_4d, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(gdec_4d)
-        beta_rm = ttnn.to_layout(beta_4d, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(beta_4d)
+        if direct_rows:
+            from tt_strata.kernels.bh_fast_aux import q38_gdn_rows
+            path_in_use("STRATA_Q38_PP_GDN")
+        else:
+            qkvz_rm = ttnn.to_layout(qkvz_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qkvz_all)
+            if real_n < t_pad:
+                # The convolution's memory: the last three real rows, which may reach back into the piece before.
+                before = ttnn.to_layout(ttnn.reshape(self.conv_state_3d, (1, 1, 3, self.conv_loc)), ttnn.ROW_MAJOR_LAYOUT)
+                conv_rows = ttnn.slice(qkvz_rm, [0, 0, 0, 0], [1, 1, t_pad, self.conv_loc])
+                rows_rm = ttnn.concat([before, conv_rows], dim=2); ttnn.deallocate(before); ttnn.deallocate(conv_rows)
+                last_rm = ttnn.slice(rows_rm, [0, 0, real_n, 0], [1, 1, real_n + 3, self.conv_loc]); ttnn.deallocate(rows_rm)
+                conv_after = ttnn.reshape(ttnn.to_layout(last_rm, ttnn.TILE_LAYOUT), (1, 3, self.conv_loc)); ttnn.deallocate(last_rm)
+            gdec_rm = ttnn.to_layout(gdec_4d, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(gdec_4d)
+            beta_rm = ttnn.to_layout(beta_4d, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(beta_4d)
 
         o_rm_chunks = []
         CHUNK = 28
         for s0 in range(0, t_pad, CHUNK):
             s1 = min(t_pad, s0 + CHUNK)
             R = s1 - s0
-            qc = ttnn.to_layout(ttnn.slice(qkvz_rm, [0, 0, s0, 0], [1, 1, s1, w_tot]), ttnn.TILE_LAYOUT)
-            gc = ttnn.reshape(ttnn.to_layout(ttnn.slice(gdec_rm, [0, 0, s0, 0], [1, 1, s1, self.pad_v]), ttnn.TILE_LAYOUT), (1, R, self.pad_v))
-            bc = ttnn.reshape(ttnn.to_layout(ttnn.slice(beta_rm, [0, 0, s0, 0], [1, 1, s1, self.pad_v]), ttnn.TILE_LAYOUT), (1, R, self.pad_v))
+            if direct_rows:
+                qc, gc, bc = q38_gdn_rows(qkvz_all, gdec_4d, beta_4d, s0, R)
+            else:
+                qc = ttnn.to_layout(ttnn.slice(qkvz_rm, [0, 0, s0, 0], [1, 1, s1, w_tot]), ttnn.TILE_LAYOUT)
+                gc = ttnn.reshape(ttnn.to_layout(ttnn.slice(gdec_rm, [0, 0, s0, 0], [1, 1, s1, self.pad_v]), ttnn.TILE_LAYOUT), (1, R, self.pad_v))
+                bc = ttnn.reshape(ttnn.to_layout(ttnn.slice(beta_rm, [0, 0, s0, 0], [1, 1, s1, self.pad_v]), ttnn.TILE_LAYOUT), (1, R, self.pad_v))
             o_3d = self._run_verify_chunk(qc, gc, bc, R, is_prefill=True)
             ttnn.deallocate(qc); ttnn.deallocate(gc); ttnn.deallocate(bc)
             o_rm_chunks.append(ttnn.to_layout(ttnn.reshape(o_3d, (1, 1, R, self.vd_loc)), ttnn.ROW_MAJOR_LAYOUT))
             ttnn.deallocate(o_3d)
-        ttnn.deallocate(qkvz_rm); ttnn.deallocate(gdec_rm); ttnn.deallocate(beta_rm)
+        for t in ((qkvz_all, gdec_4d, beta_4d) if direct_rows else (qkvz_rm, gdec_rm, beta_rm)):
+            ttnn.deallocate(t)
 
         if conv_after is not None:
             ttnn.copy(conv_after, self.conv_state_3d); ttnn.deallocate(conv_after)
@@ -857,11 +872,12 @@ def _maybe_override_mega_cpb():
     _qm._pick_mega_grid = _patched_pick
 
 
-def _fused_ccl_mhc_enabled(chips: int) -> bool:
-    """Off-by-default switch fusing packed all-gather directly into mhc_mega_op(branch_ranks=chips)."""
+def _fused_ccl_mhc_enabled(chips: int, *, fast_kernels: bool = False) -> bool:
+    """Fuse packed all-gather directly into mhc_mega_op(branch_ranks=chips)."""
+    default = chips == 4 and fast_kernels and os.environ.get("STRATA_PACK_DECODE_CCL") != "0"
     return (
         chips in (1, 2, 4)
-        and os.environ.get("STRATA_QWEN38_FUSED_CCL_MHC", "0") == "1"
+        and os.environ.get("STRATA_QWEN38_FUSED_CCL_MHC", "1" if default else "0") == "1"
         and os.environ.get("STRATA_MHC_L1", "1") == "1"
     )
 
@@ -1243,7 +1259,8 @@ class StrataBFP4MoELayer:
             E_base = self.model.cfg.moe.experts
             logits_sg = tp4.local_linear(x1, self.router_sg_fl, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
             ids_l1, w_l1 = bh_fast_aux.softmax_topk_router(
-                logits_sg, E=E_base, top_k=self.k, sg_slot_id=E_base, real_n=1
+                logits_sg, E=E_base, top_k=self.k, sg_slot_id=E_base, real_n=1,
+                split_search=os.environ.get("STRATA_Q38_ROUTER_SPLIT") == "1",
             )
             ttnn.deallocate(logits_sg)
             if defer_reduce:
@@ -1265,7 +1282,10 @@ class StrataBFP4MoELayer:
             if self.router_sg_fl is not None:
                 from tt_strata.kernels import bh_fast_aux
                 logits_sg = tp4.local_linear(x1, self.router_sg_fl, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
-                ids_l1, w_l1 = bh_fast_aux.softmax_topk_router(logits_sg, E=self.model.cfg.moe.experts, top_k=self.k, real_n=1)
+                ids_l1, w_l1 = bh_fast_aux.softmax_topk_router(
+                    logits_sg, E=self.model.cfg.moe.experts, top_k=self.k, real_n=1,
+                    split_search=os.environ.get("STRATA_Q38_ROUTER_SPLIT") == "1",
+                )
                 yr_loc = self._run_routed_row(x1, reduce=False, out_mc=l1, ids_w=(ids_l1, w_l1))
                 sh_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=l1)
                 if defer_reduce:
@@ -1376,7 +1396,7 @@ class StrataBFP4MoELayer:
             if self.chips > 1 and self.megatron_shared:
                 yr_loc = smp.moe_prefill_bfp4_ep(
                     x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.model.h128,
-                    gu_exp_cpb=10, reduce=False,
+                    gu_exp_cpb=10, reduce=False, qwen38_defaults=self.chips == 4,
                 )
                 ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
                 sh_loc = self.shared_mlp.forward_partial(x, rows=t)
@@ -1387,7 +1407,7 @@ class StrataBFP4MoELayer:
                 return ops.rows(sm.reduce_sum_mesh(y_loc, self.chips), t)
             routed = smp.moe_prefill_bfp4_ep(
                 x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.model.h128,
-                gu_exp_cpb=10, reduce=True,
+                gu_exp_cpb=10, reduce=True, qwen38_defaults=self.chips == 4,
             )
             ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
             sh = self.shared_mlp(x)
@@ -1473,7 +1493,10 @@ class Qwen38DecoderLayer:
                 pending_inject = None
             hyper = self.ple.decode(hyper, tok_u32_dev)
 
-        fuse_ccl = _fused_ccl_mhc_enabled(self.attn_hc.model.chips)
+        model = self.attn_hc.model
+        fuse_ccl = model.ccl_mhc_compatible and _fused_ccl_mhc_enabled(
+            model.chips, fast_kernels=model.fast_kernels,
+        )
         if fuse_ccl:
             path_in_use("STRATA_QWEN38_FUSED_CCL_MHC")
         if self.attn_hc.mega_k is not None:
@@ -1622,13 +1645,14 @@ class Qwen38StageHost:
             self.lm_head = tp4.sharded_col_lm_head(dev, store.get(store.head_name), store.head_format, chips)
             print(f"  [STAGE head loaded] dram={dram_usage_summary(dev)}", flush=True)
 
-        if os.environ.get("STRATA_QWEN38_FUSED_CCL_MHC", "0") == "1":
-            ours = (BlackholeQwen38GDN, BlackholeQwen38GatedAttnTP4)
-            old = [lid for lid, layer in self.layers.items()
-                   if layer.attn_hc.mega_k is None or layer.mlp_hc.mega_k is None
-                   or (chips > 1 and not isinstance(layer.mixer, ours))]
-            if old or not _fused_ccl_mhc_enabled(chips) or (has_head and self.hc_mixer.mega_k is None):
-                raise RuntimeError(f"STRATA_QWEN38_FUSED_CCL_MHC=1 can't take effect here (layers {old})")
+        requested = os.environ.get("STRATA_QWEN38_FUSED_CCL_MHC") == "1"
+        ours = (BlackholeQwen38GDN, BlackholeQwen38GatedAttnTP4)
+        old = [lid for lid, layer in self.layers.items()
+               if layer.attn_hc.mega_k is None or layer.mlp_hc.mega_k is None
+               or (chips > 1 and not isinstance(layer.mixer, ours))]
+        self.ccl_mhc_compatible = not old and (not has_head or self.hc_mixer.mega_k is not None)
+        if requested and not (self.ccl_mhc_compatible and _fused_ccl_mhc_enabled(chips)):
+            raise RuntimeError(f"STRATA_QWEN38_FUSED_CCL_MHC=1 can't take effect here (layers {old})")
 
     def offset_norm(self, w):
         import ttnn

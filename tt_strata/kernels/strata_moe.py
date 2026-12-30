@@ -65,14 +65,14 @@ _ROW_SPLIT_XY: Dict[tuple, object] = {}
 SPREAD_SHAPES = {(4096, 1280), (5120, 2304)}
 
 
-def _kernel_text(filename: str) -> str:
-    return load_cpp(filename)
+def _kernel_text(filename: str, *, experimental=False) -> str:
+    return load_cpp(filename, experimental=experimental)
 
 
-def _source(filename: str, role_define: str) -> str:
-    key = (filename, role_define)
+def _source(filename: str, role_define: str, *, experimental=False) -> str:
+    key = (filename, role_define, experimental)
     if key not in _SOURCES:
-        txt = _kernel_text(filename)
+        txt = _kernel_text(filename, experimental=experimental)
         _SOURCES[key] = f"#define {role_define} 1\n{txt}"
     return _SOURCES[key]
 
@@ -352,7 +352,7 @@ def fwht128(x, h128=None, *, memory_config=None):
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     work = _fwht_work_x(dev, n_blocks)
-    key = ("fwht128_bh", id(dev), H, len(work), str(x.memory_config()), str(mc))
+    key = ("fwht128_bh", id(dev), H, len(work), str(x.memory_config()), str(h128.memory_config()), str(mc))
     prog = _PROGRAMS.get(key)
     if prog is None:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
@@ -927,6 +927,12 @@ def _uses_trits(pack, part):
     return part in pack.get("trit_parts", ())
 
 
+def paired_gate_codes_eligible(pack):
+    return (not _uses_trits(pack, "gu") and pack["H"] % (64 * TILE) == 0
+            and int(pack.get("gt", 2)) in (2, 4)
+            and bool({CODEC_S2K, CODEC_S3K}.intersection(pack.get("routed_codecs", ()))))
+
+
 def gate_up(
     x_rot,
     P: dict,
@@ -940,6 +946,7 @@ def gate_up(
     clamp_after_silu: bool = False,
     act_mode: Optional[str] = None,
     memory_config=None,
+    flash_decode: bool = False,
 ):
     if _uses_trits(P, "gu"):
         from tt_strata.kernels.v2 import trit
@@ -968,8 +975,9 @@ def gate_up(
         gu_row_split_eligible,
         gu_row_split_enabled,
     )
+    native = P.get("glimmer_gu_native", False)
     row_split = (
-        gu_row_split_enabled()
+        not native and gu_row_split_enabled()
         and "gu" not in P.get("trit_parts", ())
         and gu_row_split_eligible(
             H, I, k, banks, gu_ps, mode, grid_cores=workers, group_size=gt * TILE
@@ -1011,6 +1019,20 @@ def gate_up(
         and not row_split and not no_gain
         and workers > banks * total_cpb and pairs * k <= 16 * workers and kt != 24
     )
+    # The ordinary paired reader needs an even number of S3K packets
+    # per pass. GU_48 uses a separate one-pass, S2K-only reader.
+    pair = (P.get("pair_gu", False) or P.get("i4_expert_pair", False)) and paired_gate_codes_eligible(P)
+    from tt_strata.runners.decode_options import flash_option
+
+    gu48 = (flash_decode and flash_option("STRATA_NEMO_GU_48", chips=P.get("chips", 1)) and not ids32
+            and act_mode_id == 1 and nemo_gu48_eligible(P, k, workers))
+    if row_split and (gu48 or pair):
+        switch = ("STRATA_NEMO_GU_48" if gu48 else
+                  "STRATA_I4_EXPERT_PAIR" if P.get("i4_expert_pair") else "STRATA_CARRY_EXPERT")
+        raise ValueError(f"{switch} requires STRATA_GU_ROW_SPLIT=0 for this expert layout")
+    if gu48:
+        spread = True
+        path_in_use("STRATA_NEMO_GU_48")
     if spread:
         path_in_use("STRATA_GU_SPREAD")
     schedule = 2 if spread else int(balance)
@@ -1217,6 +1239,18 @@ def gate_up(
         str(mc),
     )
 
+    if gu48:
+        key += ("gu48",)
+    if pair:
+        key += ("pair_gu",)
+        path_in_use("STRATA_I4_EXPERT_PAIR" if P.get("i4_expert_pair") else "STRATA_CARRY_EXPERT")
+
+    defs = ()
+    if native:
+        reads = 2 if P.get("glimmer_gu_pair") else 1
+        defs = ("STRATA_GLIM_NATIVE 1", f"STRATA_GLIM_GU_READS {reads}")
+        key = (*key, "glimmer_native", reads)
+
     def set_runtime_args(rd, wr):
         gu_addr = P["gu"].buffer_address()
         meta_addr = P["gu_meta"].buffer_address()
@@ -1226,6 +1260,10 @@ def gate_up(
             rd[c.x][c.y] = [x_addr, gu_addr, meta_addr, ids_addr, w_addr, b, split, j_exp, b & 3]
             wr[c.x][c.y] = [h_addr, gu_addr, meta_addr, ids_addr, b, split, j_exp, b & 3]
 
+    def gu_source(role):
+        source = _source("strata_moe_gu.cpp", role, experimental=bool(native or gu48 or pair))
+        return _prepend_defines(source, defs + (("STRATA_NEMO_GU_48 1",) if gu48 else ()))
+
     def build_program(fast_mode):
         cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
         prog = _PROGRAMS.get(cache_key)
@@ -1233,13 +1271,14 @@ def gate_up(
             cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _, _ in work])
             w4_pages = 2 * kw * nc  # 96
             w2_pages = 2 * kw * nc  # 96
-            wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
+            wu_pages = 48 if gu48 else (32 if fast_mode & mckp_dispatch.COALESCE else 16)
             cbs = [
-                _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
+                _cb(cores, 0, ttnn.bfloat16, BF_TILE, 1 if native else kt),
                 _cb(cores, 1, ttnn.bfloat16, BF_TILE, kt),
                 _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w4_pages),
                 _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w2_pages),
-                _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
+                _cb(cores, 4, ttnn.uint32, U32_TILE, 12 if pair else 6),
+                _cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, 64) if native else
                 _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
                 _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
                 _cb(cores, 7, ttnn.float32, FP32_TILE, 2 * nc),
@@ -1266,7 +1305,8 @@ def gate_up(
             prog = ttnn.ProgramDescriptor(
                 kernels=[
                     ttnn.KernelDescriptor(
-                        kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_READER"),
+                        kernel_source=("#define STRATA_PAIR_GU 1\n" if pair else "")
+                                      + gu_source("STRATA_GU_READER"),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=ct_r,
@@ -1274,7 +1314,7 @@ def gate_up(
                         config=ttnn.ReaderConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
-                        kernel_source=_source("strata_moe_gu.cpp", "STRATA_GU_WRITER"),
+                        kernel_source=gu_source("STRATA_GU_WRITER"),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=ct_w,
@@ -1282,7 +1322,7 @@ def gate_up(
                         config=ttnn.WriterConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
-                        kernel_source=mckp_dispatch.compute_source(_source("strata_moe_gu.cpp", "STRATA_GU_COMPUTE"), fast_mode),
+                        kernel_source=mckp_dispatch.compute_source(gu_source("STRATA_GU_COMPUTE"), fast_mode),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=mckp_dispatch.compute_args(ct_c, fast_mode),
@@ -1304,7 +1344,11 @@ def gate_up(
         return prog
 
     try:
-        mckp_dispatch.launch(P, key, kt, [x_rot, P["gu"], P["gu_meta"], ids, w, h], build_program)
+        tensors = [x_rot, P["gu"], P["gu_meta"], ids, w, h]
+        if gu48:
+            ttnn.generic_op(tensors, build_program(mckp_dispatch.FAST_UNPACK))
+        else:
+            mckp_dispatch.launch(P, key, kt, tensors, build_program)
     except Exception:
         ttnn.deallocate(h)
         raise
@@ -1641,6 +1685,11 @@ def _place_dn_split_workers(device, banks: int, plan: dict):
     return workers
 
 
+def paired_down_codes_eligible(pack):
+    return (not _uses_trits(pack, "dn") and pack["I"] % (64 * TILE) == 0
+            and bool({CODEC_S2K, CODEC_S3K}.intersection(pack.get("routed_codecs", ()))))
+
+
 def down(
     h_rot,
     P: dict,
@@ -1684,9 +1733,11 @@ def down(
         else:
             fast_unpack = prefetch = False
 
+    native = P.get("glimmer_dn_native", False)
+    prefetch = prefetch or P.get("glimmer_prefetch", False)
     split_plan = None
     split_workers = None
-    if _dn_expert_split_enabled() and "dn" not in P.get("trit_parts", ()):
+    if not native and _dn_expert_split_enabled() and "dn" not in P.get("trit_parts", ()):
         g = dev.compute_with_storage_grid_size()
         cand_plan = _plan_dn_expert_split(
             H, I, banks, cpb, k, int(g.x * g.y), gt=gt, routed_codecs=P.get("routed_codecs")
@@ -1699,6 +1750,11 @@ def down(
     use_split = split_plan is not None
     if use_split:
         path_in_use("STRATA_DN_EXPERT_SPLIT")
+
+    pair_codes = (P.get("i4_expert_pair", False) and not use_split and not prefetch
+                  and paired_down_codes_eligible(P))
+    if pair_codes:
+        path_in_use("STRATA_I4_EXPERT_PAIR")
 
     work = None if use_split else _place_cores(dev, banks, cpb)
     fidelity = _moe_fidelity()
@@ -1721,6 +1777,10 @@ def down(
     if use_split:
         codec_mask = sum(1 << c for c in P.get("routed_codecs", range(5)) if c < 5)  # 255 marks an expert of another chip
         key = (*key, ("dn_split", split_plan["sig"], codec_mask))
+    if pair_codes:
+        key = (*key, "pair_dn_codes")
+    if native:
+        key = (*key, "glimmer_native")
     if prefetch:
         key = (*key, "nemo_prefetch")
     if fast_unpack:
@@ -1750,7 +1810,8 @@ def down(
                 _cb(cores, 1, ttnn.bfloat16, BF_TILE, it * depth),
                 _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_pages),
                 _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w_pages),
-                _cb(cores, 4, ttnn.uint32, U32_TILE, 6 * depth),
+                _cb(cores, 4, ttnn.uint32, U32_TILE, 12 if pair_codes else 6 * depth),
+                _cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, 64) if native else
                 _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
                 _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm * depth),
                 _cb(cores, 7, ttnn.float32, FP32_TILE, nc_lcm),
@@ -1856,13 +1917,20 @@ def down(
             )
             # The split kernels always read their circular-buffer writes back before the push.
             split_defs = (f"STRATA_DN_SPLIT {codec_mask}u", *_DN_READ_BACKS) if use_split else ()
+            if native:
+                split_defs += ("STRATA_GLIM_NATIVE 1",)
             if prefetch:
                 split_defs += ("STRATA_DN_PREFETCH 1",)
+
+            reader_defs = (*split_defs, "STRATA_PAIR_DN_CODES 1") if pair_codes else split_defs
+            def dn_source(role, defines):
+                source = _source("strata_moe_dn.cpp", role, experimental=bool(native or pair_codes))
+                return _prepend_defines(source, defines)
 
             prog = ttnn.ProgramDescriptor(
                 kernels=[
                     ttnn.KernelDescriptor(
-                        kernel_source=_prepend_defines(_source("strata_moe_dn.cpp", "STRATA_DN_READER"), split_defs),
+                        kernel_source=dn_source("STRATA_DN_READER", reader_defs),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=ct_r,
@@ -1870,7 +1938,7 @@ def down(
                         config=ttnn.ReaderConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
-                        kernel_source=_prepend_defines(_source("strata_moe_dn.cpp", "STRATA_DN_WRITER"), split_defs),
+                        kernel_source=dn_source("STRATA_DN_WRITER", split_defs),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=ct_w,
@@ -1879,7 +1947,7 @@ def down(
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=mckp_dispatch.compute_source(
-                            _prepend_defines(_source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"), split_defs),
+                            dn_source("STRATA_DN_COMPUTE", split_defs),
                             fast_mode,
                         ),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
@@ -1967,7 +2035,7 @@ def down(
         ttnn.deallocate(y)
         raise
     if prefetch:
-        path_in_use(bh_nemo_down.PREFETCH)
+        path_in_use("STRATA_GLIM_PREFETCH" if P.get("glimmer_prefetch") else bh_nemo_down.PREFETCH)
     return y
 
 
@@ -2000,6 +2068,7 @@ def moe_layer(
             exp_cpb=gu_exp_cpb, ids32=ids32, swiglu_limit=swiglu_limit, act_mode=act_mode,
             clamp_after_silu=clamp_after_silu,
             memory_config=ttnn.L1_MEMORY_CONFIG,
+            flash_decode=flash_decode,
         )
     finally:
         if own_xrot:
@@ -2230,7 +2299,8 @@ def pack_layer_from_bfp4_store(
         ):
             gu_r, dn_r = int(epm["gu_r"]), int(epm["dn_r"])
             gu_wrow, dn_wrow = int(epm["gu_wrow"]), int(epm["dn_wrow"])
-            # The host never reads these mappings, so their pages stay small and can be pinned. The metadata is read, so it is copied.
+            # Stock uploads can pin the untouched mappings. Optional native images
+            # read the code planes here. Copy the metadata in either case.
             gu_arr, gum_arr, dn_arr, dnm_arr = (
                 weight_sums.part(bfp4_ep_bin, epm["tensors"][name], name, copy=name.endswith("_meta")) for name in weight_sums.PARTS)
             from tt_strata.format.mckp_metadata import validate_banked_codecs
@@ -2665,6 +2735,7 @@ def pack_layer_from_mixed_store(
     act_mode: Optional[str] = None,
     alloc_inv_sxd: bool = True,
     use_ep_sidecar: bool = True,
+    glimmer_native: tuple[str, ...] = (),
     prefill: tuple[int, tuple[int, ...]] | None = None,
 ) -> dict:
     """Zero-FWHT loader from pre-quantized .mckp.bin/.json (mixed S2_K + S3_K) into 1 chip (EP1) or 2/4-chip Mesh.
@@ -2694,6 +2765,12 @@ def pack_layer_from_mixed_store(
     bh_ep_bin = Path(str(meta_path)[:-5] + f".bh_ep{chips}.bin")
     banks = _dram_banks(device, max_banks)
     bank_cols = _dn_bank_cols(H, banks)
+    native = {}
+    if glimmer_native:
+        from . import glimmer_codes
+        if (chips not in (1, 4) or (banks, H, I, E, mode) != (8, 6656, 1280, 16, "swiglu")
+                or extra_bfp4_experts):
+            raise ValueError("native Glimmer images require the EP1 or EP4 SwiGLU layout")
     trit_stock = {}
     from tt_strata.kernels.v2 import trit
 
@@ -2795,6 +2872,10 @@ def pack_layer_from_mixed_store(
                     layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config, **shard,
                 )
 
+            if glimmer_native:
+                if int(epm.get("group_size", 64)) != 64:
+                    raise ValueError("native Glimmer images require G64")
+                native = glimmer_codes.upload(device, glimmer_native, gu_arr, gum_arr, dn_arr, dnm_arr)
             gu_t, gu_mc = _bank_pages(gu_arr, gu_r, gu_wrow, banks)
             gu_dev = _upload(gu_t, gu_mc)
             ttnn.synchronize_device(device)
@@ -2811,7 +2892,7 @@ def pack_layer_from_mixed_store(
             )
             ttnn.synchronize_device(device)
             del gum_arr, dnm_arr
-            per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + (E_tot * I * 2 if alloc_inv_sxd else 0)
+            per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + (E_tot * I * 2 if alloc_inv_sxd else 0) + native.get("native_bytes", 0)
             return {
                 "E": E_tot, "E_loc": local_experts, "chips": chips, "H": H, "I": I, "banks": banks,
                 "gu_ps": gu_ps, "dn_cpb": dn_cpb, "bank_cols": bank_cols, "core_slices": core_slices,
@@ -2820,7 +2901,7 @@ def pack_layer_from_mixed_store(
                 "is_bfp4_only": routed_codecs == {CODEC_BFP4_R}, "routed_codecs": routed_codecs,
                 "mckp_decode_only": E_tot - E,
                 "gu_pair_tail": bool(pair_tail),
-                **trit_stock,
+                **trit_stock, **native,
                 "group_size": int(epm.get("group_size", 64)), "gt": int(epm.get("group_size", 64)) // TILE,
                 "per_chip_bytes": per_chip_bytes, "total_bytes": per_chip_bytes * chips,
             }
@@ -3032,6 +3113,8 @@ def pack_layer_from_mixed_store(
     E_tot = E
     if chips == 1:
         gu_h, gum_h, dn_h, dnm_h, gu_wrow, dn_wrow = _build_one_rank(0)
+        if glimmer_native:
+            native = glimmer_codes.upload(device, glimmer_native, gu_h[None], gum_h[None], dn_h[None], dnm_h[None])
         if extra_bfp4_experts:
             gu_h, gum_h, dn_h, dnm_h, gu_r, dn_r, E_tot = _append_extra_bfp4_experts(
                 gu_h, gum_h, dn_h, dnm_h, gu_r, gu_wrow, dn_r, dn_wrow,
@@ -3075,6 +3158,8 @@ def pack_layer_from_mixed_store(
                 gu_stack, gum_stack, dn_stack, dnm_stack, gu_r, gu_wrow, dn_r, dn_wrow,
                 extra_bfp4_experts, H=H, I=I, E=E, chips=chips, banks=banks, gu_ps=gu_ps, core_slices=core_slices,
             )
+        if glimmer_native:
+            native = glimmer_codes.upload(device, glimmer_native, gu_stack, gum_stack, dn_stack, dnm_stack)
         gu_t, gu_mc = _bank_pages(gu_stack, gu_r, gu_wrow, banks)
         del gu_stack
         dn_t, dn_mc = _bank_pages(dn_stack, dn_r, dn_wrow, banks)
@@ -3090,7 +3175,7 @@ def pack_layer_from_mixed_store(
             if alloc_inv_sxd else None
         )
 
-    per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + (E_tot * I * 2 if alloc_inv_sxd else 0)
+    per_chip_bytes = banks * (gu_r * gu_wrow + dn_r * dn_wrow) + (E_tot * I * 2 if alloc_inv_sxd else 0) + native.get("native_bytes", 0)
     return {
         "E": E_tot,
         "E_loc": E_loc,
@@ -3117,7 +3202,7 @@ def pack_layer_from_mixed_store(
         "act_mode": mode,
         "per_chip_bytes": per_chip_bytes,
         "total_bytes": per_chip_bytes * chips,
-        **trit_stock,
+        **trit_stock, **native,
     }
 
 
@@ -3155,3 +3240,11 @@ def pack_layer_tp4i_from_mixed_store(
         act_mode=act_mode,
         alloc_inv_sxd=alloc_inv_sxd,
     )
+
+
+def nemo_gu48_eligible(pack, k, workers):
+    """Match every layer against the TP4_I one-pass code-page geometry."""
+    return (k == 10 and workers == 110 and pack.get("gt", 2) == 2
+            and (pack.get("H"), pack.get("I"), pack.get("banks"), pack.get("gu_ps")) == (1536, 1792, 8, 2)
+            and (pack.get("chips"), pack.get("sharding"), pack.get("E")) == (4, "tp4_i", 512)
+            and not _uses_trits(pack, "gu") and set(pack.get("routed_codecs", ())) == {CODEC_S2K})

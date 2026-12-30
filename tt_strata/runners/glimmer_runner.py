@@ -175,6 +175,13 @@ def _concat_chunked(tensors: list, *, dim: int = 2, chunk: int = 16):
     return cur[0]
 
 
+GLIMMER_DECODE_DEFAULT = "1"  # on four chips
+
+
+def _glim(option: str, chips: int) -> bool:
+    return os.environ.get("STRATA_GLIM_" + option, GLIMMER_DECODE_DEFAULT if chips == 4 else "0") == "1"
+
+
 class BlackholeGlimmerAttention:
     def __init__(
         self,
@@ -234,7 +241,6 @@ class BlackholeGlimmerAttention:
             self.w_k = tp4.replicated_matrix(dev, wk, attn_fmt, 1)
             self.w_v = tp4.replicated_matrix(dev, wv, attn_fmt, 1)
         self.w_o = tp4.sharded_row_matrix(dev, wo, attn_fmt, chips)
-
         self.kv = PagedKV(dev, self.local_kv_heads, self.D, max_seq)
 
     def reset(self) -> None:
@@ -376,7 +382,9 @@ class BlackholeGlimmerAttention:
 
         y_part = tp4.local_linear(gated, self.w_o, fid, mc=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(gated)
-        y = tp4.reduce_sum_mesh(y_part, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG) if self.chips > 1 else y_part
+        y = tp4.reduce_sum_mesh(
+            y_part, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG, pack_row=_glim("PACK", self.chips)
+        ) if self.chips > 1 else y_part
         return ops.rows(y, 1)
 
 
@@ -404,23 +412,47 @@ class BlackholeGlimmerStrataMLP:
             chips=chips,
             act_mode="swiglu",
             alloc_inv_sxd=False,
+            glimmer_native=tuple(part for part in ("gu", "dn") if _glim(part.upper() + "_NATIVE", chips)),
         )
 
     def forward_row(self, x_row):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
 
-        return sm.moe_layer_ep(
+        # One layer can serve prefill, the stock trace and an experimental trace.
+        pack = self.P.copy()
+        for part in ("gu", "dn"):
+            if _glim(part.upper() + "_NATIVE", self.chips):
+                for key in (part, part + "_meta"):
+                    pack[key] = self.P["native_" + key]
+                pack[f"glimmer_{part}_native"] = True
+        if _glim("GU_PAIR", self.chips) and pack.get("glimmer_gu_native"):
+            pack["glimmer_gu_pair"] = True
+        if _glim("SPREAD", self.chips):
+            pack["gu_spread"] = True
+        if _glim("DOWN13", self.chips):
+            grid = self.dev.compute_with_storage_grid_size()
+            if (self.H != 6656 or pack["banks"] != 8 or grid.x * grid.y < 104
+                    or not set(pack["routed_codecs"]) <= {sm.CODEC_S2K, sm.CODEC_S3K}):
+                raise ValueError("DOWN13 needs 104 workers and 8 banks of Glimmer S2/S3")
+            pack.update(dn_cpb=13, core_slices=sm._dn_core_slices(pack["bank_cols"], 13))
+        if _glim("PREFETCH", self.chips):
+            pack["glimmer_prefetch"] = True
+        packed = self.chips == 4 and _glim("PACK", self.chips)
+        out = sm.moe_layer_ep(
             x_row,
-            self.P,
+            pack,
             self.ids_const,
             self.w_const,
             self.E,
             self.h128,
             act_mode="swiglu",
-            reduce=True,
+            reduce=not packed,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        if packed:
+            return sm.reduce_sum_mesh(out, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG, pack_row=True)
+        return out
 
     def forward_seq(self, x, real_n: int, ids_rm=None, w_rm=None):
         import ttnn
@@ -853,26 +885,32 @@ class GlimmerStrataHost:
         if consume_pos:
             ttnn.deallocate(pos_u32)
 
+        def post(branch, weight, residual):
+            if _glim("POST", self.chips):
+                # The fused kernel rounds the normalized branch before adding.
+                result = tp4.fast_rms_norm(
+                    branch, weight, self.post_eps, residual=residual, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(branch)
+                ttnn.deallocate(residual)
+                return result
+            norm = tp4.fast_rms_norm(branch, weight, self.post_eps)
+            ttnn.deallocate(branch)
+            result = ttnn.add(residual, norm)
+            ttnn.deallocate(residual)
+            ttnn.deallocate(norm)
+            return result
+
         for lay in self.layers:
             xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
             ao = lay["attn"].decode(xn, cur_pos_i32, cos_dec, sin_dec, self.mcs)
             ttnn.deallocate(xn)
-            an = tp4.fast_rms_norm(ao, lay["post_attn_norm"], self.post_eps)
-            ttnn.deallocate(ao)
-            h2 = ttnn.add(h, an)
-            ttnn.deallocate(h)
-            ttnn.deallocate(an)
-            h = h2
+            h = post(ao, lay["post_attn_norm"], h)
 
             xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
             mo = lay["mlp"].forward_row(xm)
             ttnn.deallocate(xm)
-            mn = tp4.fast_rms_norm(mo, lay["post_ffn_norm"], self.post_eps)
-            ttnn.deallocate(mo)
-            h2 = ttnn.add(h, mn)
-            ttnn.deallocate(h)
-            ttnn.deallocate(mn)
-            h = h2
+            h = post(mo, lay["post_ffn_norm"], h)
 
         if consume_pos:
             ttnn.deallocate(cur_pos_i32)

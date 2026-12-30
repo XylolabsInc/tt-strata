@@ -3,11 +3,11 @@
 from ._source import load_cpp, path_in_use
 
 
-def _launch(name, workers, read, write, pages, *, fp32=(), constants=()):
+def _launch(name, workers, read, write, pages, *, fp32=(), constants=(), width=None):
     import ttnn
     from .bh_fast_aux import _cb
 
-    width = 10 if workers == 20 else 11
+    width = width or (10 if workers == 20 else 11)
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0),
                              ttnn.CoreCoord(width - 1, workers // width - 1))])
     dtype, size = (ttnn.float32, 4096) if fp32 else (ttnn.bfloat16, 2048)
@@ -73,3 +73,23 @@ def convolution(projected, db, ring, taps):
             {0: 8, 1: 8, 2: 8, 3: 2, 4: 2, 5: 1, 6: 4, 16: 2})
     path_in_use("STRATA_NEMO_GDP_CONV")
     return outputs
+
+
+def normalize_qk(x, sums):
+    """Finish stock FP32 width reduction for the 40 live GDP Q/K rows."""
+    import ttnn
+    from .bh_fast_aux import _bits
+
+    if any(t.is_sharded() or t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT
+           or t.buffer_page_size() != 4096 or tuple(t.shape) != shape
+           for t, shape in ((x, (1, 40, 1, 128)), (sums, (1, 40, 1, 1)))):
+        return None
+    grid = x.device().compute_with_storage_grid_size()
+    if grid.x < 10 or grid.y < 4:
+        return None
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 40, 1, 128]), ttnn.float32,
+        ttnn.TILE_LAYOUT, x.device(), ttnn.L1_MEMORY_CONFIG)
+    _launch("bh_nemo_qk_l2", 40, (x, sums), (out,), {0: 4, 1: 1, 16: 4},
+            fp32=(0, 1), constants=(_bits(1e-6),), width=10)
+    path_in_use("STRATA_NEMO_QK_L2")
+    return out

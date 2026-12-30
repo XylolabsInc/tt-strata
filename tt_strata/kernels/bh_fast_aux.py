@@ -22,7 +22,7 @@ import math
 import struct
 import sys
 
-from ._source import load_cpp
+from ._source import load_cpp, path_in_use
 
 TILE = 32
 BF_TILE = 2048
@@ -73,7 +73,7 @@ def _cb(cores, index: int, dtype, page_size: int, pages: int):
     )
 
 
-def softmax_topk_router(logits_f32_tile, *, E: int, top_k: int, real_n: int = 1, sg_slot_id: int = 0, memory_config=None):
+def softmax_topk_router(logits_f32_tile, *, E: int, top_k: int, real_n: int = 1, sg_slot_id: int = 0, memory_config=None, split_search=False):
     """Fused 0-semaphore BRISC Softmax-TopK router: logits [1,1,R,E] FP32 TILE -> (ids_u16, w_bf16) [1,1,real_n,32] RM."""
     import ttnn
 
@@ -82,6 +82,26 @@ def softmax_topk_router(logits_f32_tile, *, E: int, top_k: int, real_n: int = 1,
     ids_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, real_n, 32]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, dev, mc)
     w_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, real_n, 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, mc)
 
+    if split_search and (real_n, E, top_k) == (1, 512, 10) and sg_slot_id in (0, E):
+        # Each page carries ten original FP32 bit patterns and ten global IDs.
+        pages = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 8, 32]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG
+        )
+        try:
+            _router_pass(logits_f32_tile, pages, w_out, E, top_k, 8, sg_slot_id, "Q38_LOCAL")
+            _router_pass(pages, ids_out, w_out, E, top_k, 1, sg_slot_id, "Q38_MERGE")
+            path_in_use("STRATA_Q38_ROUTER_SPLIT")
+        finally:
+            ttnn.deallocate(pages)
+    else:
+        _router_pass(logits_f32_tile, ids_out, w_out, E, top_k, real_n, sg_slot_id)
+    return ids_out, w_out
+
+
+def _router_pass(logits_f32_tile, ids_out, w_out, E, top_k, real_n, sg_slot_id, phase=""):
+    import ttnn
+
+    dev = logits_f32_tile.device()
     g = dev.compute_with_storage_grid_size()
     ncores = 1 if real_n == 1 else min(real_n, g.x * g.y, 64)
     coords = [ttnn.CoreCoord(i % g.x, i // g.x) for i in range(ncores)]
@@ -89,7 +109,7 @@ def softmax_topk_router(logits_f32_tile, *, E: int, top_k: int, real_n: int = 1,
     splits = [(i * base_r + min(i, rem_r), base_r + (1 if i < rem_r else 0)) for i in range(ncores)]
 
     key = (
-        "bh_softmax_topk",
+        "bh_softmax_topk", phase,
         _dev_key(dev),
         int(E),
         int(top_k),
@@ -97,7 +117,7 @@ def softmax_topk_router(logits_f32_tile, *, E: int, top_k: int, real_n: int = 1,
         int(real_n),
         int(ncores),
         str(logits_f32_tile.memory_config()),
-        str(mc),
+        str(ids_out.memory_config()), str(w_out.memory_config()),
     )
     prog = _PROGRAMS.get(key)
     la, ia, wa = logits_f32_tile.buffer_address(), ids_out.buffer_address(), w_out.buffer_address()
@@ -113,7 +133,7 @@ def softmax_topk_router(logits_f32_tile, *, E: int, top_k: int, real_n: int = 1,
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 ttnn.KernelDescriptor(
-                    kernel_source=_src("bh_softmax_topk.cpp"),
+                    kernel_source=(f"#define {phase} 1\n" if phase else "") + load_cpp("bh_softmax_topk.cpp", experimental=bool(phase)),
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                     core_ranges=crs,
                     compile_time_args=ct,
@@ -132,7 +152,6 @@ def softmax_topk_router(logits_f32_tile, *, E: int, top_k: int, real_n: int = 1,
             r[0], r[1], r[2], r[3], r[4] = la, ia, wa, r0, rc
 
     ttnn.generic_op([logits_f32_tile, ids_out, w_out], prog)
-    return ids_out, w_out
 
 
 def gdn_gates_fused(ab_bf16_tile, dt_bias_f32_rm, a_neg_f32_rm, *, nv: int):
@@ -1920,3 +1939,42 @@ def reduce_add_rmsnorm_v2(
             prog.kernels[2].runtime_args[c.x][c.y] = [t0 >> 5, eps_b, inv_k_b]
     ttnn.generic_op([y_all, x_res, w_norm, x_new, h_norm], prog)
     return x_new, h_norm
+
+
+def q38_gdn_rows(qkvz, decay, beta, start, rows):
+    """Produce the same padded tiles as three row-major slice + tilize pairs."""
+    import ttnn
+
+    dev = qkvz.device()
+    grid = dev.compute_with_storage_grid_size()
+    n = min(130, grid.x * grid.y)
+    inputs = [qkvz, decay, beta]
+    outputs = [
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape(shape), x.dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+        )
+        for x, shape in zip(inputs, ([1, 1, rows, 4096], [1, rows, 32], [1, rows, 32]))
+    ]
+    tensors = inputs + outputs
+    key = ("q38_gdn_rows", _dev_key(dev), n, *(str(t.memory_config()) for t in inputs))
+    prog = _PROGRAMS.get(key)
+    coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
+    if prog is None:
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        ct = [a for t in tensors for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=_src("q38_gdn_rows.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=crs, compile_time_args=ct, runtime_args=ttnn.RuntimeArgs(),
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        prog = ttnn.ProgramDescriptor(
+            kernels=[kernel], semaphores=[], cbs=[_cb(crs, 0, ttnn.uint32, 4096, 1)]
+        )
+        _PROGRAMS[key] = prog
+    rt = prog.kernels[0].runtime_args
+    args = [t.buffer_address() for t in tensors] + [start, rows]
+    for i, c in enumerate(coords):
+        rt[c.x][c.y] = [*args, i, n]
+    ttnn.generic_op(tensors, prog)
+    return outputs

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import os
 from typing import Any
+from .decode_options import flash_option, head_rms
+
 import torch
 
 from ..kernels._source import path_in_use
@@ -253,12 +255,15 @@ class BlackholeClampedReLU2MLP:
         ttnn.deallocate(h)
         return ops.rows(y_loc, rows) if rows is not None else y_loc
 
-    def __call__(self, x, rows: int | None = None, *, reduce: bool = True, out_mc=None):
+    def __call__(self, x, rows: int | None = None, *, reduce: bool = True, out_mc=None, flash_decode=False):
         from . import bh_tp4_ops as tp4
 
         y_loc = self.forward_partial(x, rows=rows, out_mc=out_mc)
         if (not reduce) or (not self.megatron) or self.chips <= 1:
             return y_loc
+        if flash_decode and rows == 1 and flash_option("STRATA_NEMO_ROW_CCL", chips=self.chips):
+            from tt_strata.kernels import bh_nemo_ccl
+            return bh_nemo_ccl.reduce(y_loc, self.chips, out_mc, flash=True)
         return tp4.reduce_sum_mesh(y_loc, self.chips, memory_config=out_mc)
 
 
@@ -565,11 +570,17 @@ class BlackholeGDP:
             ttnn.copy(z_c, self.conv_ring[j])
             ttnn.deallocate(z_c)
 
-    def _l2_f32(self, x_1_h_1_d):
+    def _l2_f32(self, x_1_h_1_d, *, decode_qk=False):
         import ttnn
         sq = ttnn.multiply(x_1_h_1_d, x_1_h_1_d)
         ss = ttnn.sum(sq, dim=-1, keepdim=True, compute_kernel_config=self._ck_f32, fast_and_approximate_mode=False)
         ttnn.deallocate(sq)
+        if decode_qk:
+            from tt_strata.kernels.bh_gdp_l1 import normalize_qk
+            out = normalize_qk(x_1_h_1_d, ss)
+            if out is not None:
+                ttnn.deallocate(ss)
+                return out
         ss_e = ttnn.add(ss, 1e-6)
         ttnn.deallocate(ss)
         inv = ttnn.rsqrt(ss_e, fast_and_approximate_mode=False)
@@ -589,7 +600,10 @@ class BlackholeGDP:
         qk = ttnn.slice(qkv, [0, 0, 0, 0], [1, 1, 1, split])
         qk_f = ttnn.typecast(ttnn.experimental.view(qk, (1, hl * (u + 1), 1, dk)), ttnn.float32)
         ttnn.deallocate(qk)
-        normalized = self._l2_f32(qk_f)
+        if packed and self._qk_l2_enabled():
+            normalized = self._l2_f32(qk_f, decode_qk=True)
+        else:
+            normalized = self._l2_f32(qk_f)
         ttnn.deallocate(qk_f)
         if not packed:
             q = ttnn.slice(normalized, [0, 0, 0, 0], [1, hl, 1, dk])
@@ -652,7 +666,16 @@ class BlackholeGDP:
         packed = (tiled and use_rows
                   and (self.chips, hl, self.U, self.Dk, self.Dv, self.conv_k) == (4, 10, 3, 128, 64, 4)
                   and not dec_f32_row.is_sharded() and not bet_f32_row.is_sharded())
-        if packed:
+        prepared = None
+        if (packed and os.environ.get("STRATA_NEMO_GDP_L1") == "1"
+                and flash_option("STRATA_NEMO_GDP_PREP", chips=self.chips)):
+            from tt_strata.kernels.bh_nemo_rows import prepare
+            prepared = prepare(qkv_c_row, dec_f32_row, bet_f32_row, self.dt_bias, self.neg_exp_a, self.decay_lb)
+        if prepared is not None:
+            qk_f, values, exp_g_pad, bet_sig = prepared
+            normalized = self._l2_f32(qk_f, decode_qk=self._qk_l2_enabled())
+            ttnn.deallocate(qk_f)
+        elif packed:
             normalized, values = self._tiled_qkv(qkv_c_row, packed=True)
         elif tiled:
             q_n, k_r4, v_r4 = self._tiled_qkv(qkv_c_row)
@@ -674,21 +697,23 @@ class BlackholeGDP:
             v_r4 = ttnn.reshape(v_rm, (1, hl, self.U, self.Dv))
 
         # 2) Bounded log-decay in FP32: g = clamp(-exp(A_log) * softplus(dec + dt_bias), min=decay_lb)
-        exp_g_pad = self._bounded_decay(dec_f32_row)
+        if prepared is None:
+            exp_g_pad = self._bounded_decay(dec_f32_row)
         if not packed:
             exp_g_rm = ttnn.to_layout(exp_g_pad, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(exp_g_pad)
             exp_g_sl = ttnn.slice(exp_g_rm, [0, 0, 0, 0], [1, 1, 1, hl]); ttnn.deallocate(exp_g_rm)
             exp_g = ttnn.to_layout(ttnn.reshape(exp_g_sl, (1, hl, 1, 1)), ttnn.TILE_LAYOUT); ttnn.deallocate(exp_g_sl)
 
         # 3) FP32 sigmoid beta: [1, 1, 1, bet_pad] -> [1, H_loc, U, 1] RM
-        bet_sig = ttnn.sigmoid(bet_f32_row)
+        if prepared is None:
+            bet_sig = ttnn.sigmoid(bet_f32_row)
         if packed and os.environ.get("STRATA_NEMO_GDP_L1") == "1":
             from tt_strata.kernels.bh_gdp_l1 import recurrence
 
             out = recurrence(normalized, values, exp_g_pad, bet_sig, self.state, self.q_scale)
             for src in (normalized, values, exp_g_pad, bet_sig):
                 ttnn.deallocate(src)
-            return self._gate_output(out, gate_row, tiled=True)
+            return self._gate_output(out, gate_row, tiled=True, flash_decode=flash_decode)
 
         if packed:
             from tt_strata.kernels.bh_gdp_rows import split
@@ -747,11 +772,19 @@ class BlackholeGDP:
         out = ttnn.matmul(q_n, st, compute_kernel_config=self._ck_f32)  # [1, hl, 1, Dv] FP32
         ttnn.deallocate(q_n); ttnn.deallocate(st)
 
-        return self._gate_output(out, gate_row, tiled)
+        return self._gate_output(out, gate_row, tiled, flash_decode=flash_decode)
 
-    def _gate_output(self, out, gate_row, tiled):
+    def _gate_output(self, out, gate_row, tiled, *, flash_decode=False):
         import ttnn
         hl = self.H_loc
+        if (flash_decode and tiled and (self.chips, hl, self.Dv) == (4, 10, 64)
+                and head_rms("nemochonk_flash")):
+            from tt_strata.kernels.bh_head_rms import head_rms as fused_norm
+            result = fused_norm(out, self.eps, gate=gate_row, weight=self.o_norm_w)
+            if result is not None:
+                ttnn.deallocate(out)
+                return result
+
         # 5) RMSNormGated(norm_before_gate=False, group_size=Dv, activation="silu")
         if tiled:
             g_f = ttnn.typecast(ttnn.experimental.view(gate_row, (1, hl, 1, self.Dv)), ttnn.float32)
@@ -780,14 +813,39 @@ class BlackholeGDP:
         flat = ttnn.to_layout(ttnn.reshape(norm_rm, (1, 1, 1, self.g_loc)), ttnn.TILE_LAYOUT); ttnn.deallocate(norm_rm)
         return flat
 
+    def _qk_l2_enabled(self) -> bool:
+        eligible = (os.environ.get("STRATA_NEMO_GDP_ROWS") == "1"
+                    and os.environ.get("STRATA_TILE_GDP", "1") == "1"
+                    and os.environ.get("STRATA_FUSED_GDP") != "1")
+        return flash_option("STRATA_NEMO_QK_L2", chips=self.chips if eligible else 0)
+
     def decode(self, x_row, *, reduce: bool = True, out_mc=None, flash_decode=False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
+        if flash_decode:
+            qk_l2 = self._qk_l2_enabled()
+            if os.environ.get("STRATA_FUSED_GDP") == "1" and (qk_l2 or head_rms("nemochonk_flash")):
+                raise ValueError("STRATA_NEMO_QK_L2 and STRATA_HEAD_RMS require STRATA_FUSED_GDP=0")
+            if qk_l2 and (os.environ.get("STRATA_NEMO_GDP_ROWS") != "1"
+                          or os.environ.get("STRATA_TILE_GDP", "1") != "1"):
+                raise ValueError("STRATA_NEMO_QK_L2 requires STRATA_NEMO_GDP_ROWS=1 and tiled GDP")
+
         fid = ops.fidelity_for(self.fmt)
         x1 = ops.rows(x_row, 1)
-        qkvg = tp4.local_linear(x1, self.w_qkvg, fid)
+        qkvg = None
+        if (flash_decode and flash_option("STRATA_NEMO_QKVG", chips=self.chips) and self.chips == 4 and self.fmt == "bfp4"
+                and self.c_conv == 7040 and self.g_loc == 640 and isinstance(self.w_qkvg, ttnn.Tensor)):
+            from tt_strata.kernels import bh_nemo_qkvg
+            mc = ttnn.DRAM_MEMORY_CONFIG
+            if bh_nemo_qkvg.eligible(x1, self.w_qkvg):
+                width = bh_nemo_qkvg.k_block(ops.decode_program(x1, self.w_qkvg, mc))
+                ck = ops.compute_config(fid, matmul=True, device=x1.device())
+                if width is not None and hasattr(ck, "packer_l1_acc"):
+                    qkvg = bh_nemo_qkvg.project(x1, self.w_qkvg, mc, ck, width)
+        if qkvg is None:
+            qkvg = tp4.local_linear(x1, self.w_qkvg, fid)
         use_conv = (flash_decode and os.environ.get("STRATA_NEMO_GDP_CONV") == "1"
                     and os.environ.get("STRATA_FUSED_GDP") != "1"
                     and (self.chips, self.c_conv, self.conv_k, self.g_loc, self.dec_pad, self.bet_pad)
@@ -836,6 +894,9 @@ class BlackholeGDP:
         ttnn.deallocate(o_flat)
         if (not reduce) or (not self.head_parallel) or self.chips <= 1:
             return ops.rows(y_part, 1)
+        if flash_decode and flash_option("STRATA_NEMO_ROW_CCL", chips=self.chips):
+            from tt_strata.kernels import bh_nemo_ccl
+            return ops.rows(bh_nemo_ccl.reduce(y_part, self.chips, out_mc, flash=True), 1)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips, memory_config=out_mc), 1)
 
     def prefill(self, x, real_n: int):
@@ -1220,7 +1281,7 @@ class BlackholeDSAMQA:
             ttnn.copy(z, self.idx_k_cache)
             ttnn.deallocate(z)
 
-    def _update_indexer_decode(self, x1, cur_pos):
+    def _update_indexer_decode(self, x1, cur_pos, *, keys_only=False):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -1232,6 +1293,8 @@ class BlackholeDSAMQA:
         ik_sh = ttnn.interleaved_to_sharded(ik_n, self.idx_shard); ttnn.deallocate(ik_n)
         ttnn.experimental.paged_update_cache(self.idx_k_cache, ik_sh, update_idxs_tensor=cur_pos)
         ttnn.deallocate(ik_sh)
+        if keys_only:
+            return None, None
 
         q_in = ttnn.layer_norm(x1, weight=self.idx_q_norm_w, bias=self.idx_q_norm_b, epsilon=self.idx_eps, compute_kernel_config=self._ck_f32)
         iq_flat = tp4.local_linear(q_in, self.idx_wq_b, fid); ttnn.deallocate(q_in)
@@ -1244,29 +1307,20 @@ class BlackholeDSAMQA:
         iw = ttnn.to_layout(ttnn.reshape(iw_sl, (1, 1, self.idx_heads, 1)), ttnn.TILE_LAYOUT); ttnn.deallocate(iw_sl)
         return iq, iw
 
-    def decode(
-        self,
-        x_row,
-        cur_pos,
-        *,
-        pos_int: int | None = None,
-        mask_row_tile=None,
-        use_sparse: bool = False,
-        reduce: bool = True,
-        out_mc=None,
-    ):
-        """1-token trace-safe DSA MQA decode.
-
-        When `use_sparse=False` (exact for `pos_int < topk`), runs Flash SDPA decode (updating `idx_k_cache`
-        so long contexts past `topk` stay exact). When `use_sparse=True` (`pos_int >= topk`), runs exact
-        on-NPU Lightning Indexer top-k masked attention using `idx_k_cache` + `mask_row_tile`!
-        """
+    def _prepare_decode(self, x1, cur_pos, fid, *, short):
         import ttnn
-        from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
-        fid = ops.fidelity_for(self.fmt)
-        x1 = ops.rows(x_row, 1)
+        if (short and flash_option("STRATA_NEMO_SHORT_DSA", chips=self.chips)
+                and (self.chips, self.H_loc, self.D, self.fmt) == (4, 8, 256, "bfp8")):
+            from tt_strata.kernels.bh_nemo_dsa import project
+
+            q = project(x1, self.w_qkv, cur_pos, self.k_cache, self.v_cache, fid)
+            if q is not None:
+                if self.has_indexer:
+                    self._update_indexer_decode(x1, cur_pos, keys_only=True)
+                return q, None, None
+
         qkv = tp4.local_linear(x1, self.w_qkv, fid)
         q_flat = ttnn.slice(qkv, [0, 0, 0, 0], [1, 1, 1, self.q_loc])
         k_new = ttnn.slice(qkv, [0, 0, 0, self.q_loc], [1, 1, 1, self.q_loc + self.D])
@@ -1285,8 +1339,35 @@ class BlackholeDSAMQA:
 
         q_rm = ttnn.to_layout(q_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(q_flat)
         q_11hd = ttnn.to_layout(ttnn.reshape(q_rm, (1, 1, self.H_loc, self.D)), ttnn.TILE_LAYOUT); ttnn.deallocate(q_rm)
+        return q_11hd, iq, iw
 
-        run_sparse = self.has_indexer and (use_sparse or (pos_int is not None and pos_int >= self.topk))
+    def decode(
+        self,
+        x_row,
+        cur_pos,
+        *,
+        pos_int: int | None = None,
+        mask_row_tile=None,
+        use_sparse: bool = False,
+        flash_decode: bool = False,
+        reduce: bool = True,
+        out_mc=None,
+    ):
+        """1-token trace-safe DSA MQA decode.
+
+        When `use_sparse=False` (exact for `pos_int < topk`), runs Flash SDPA decode (updating `idx_k_cache`
+        so long contexts past `topk` stay exact). When `use_sparse=True` (`pos_int >= topk`), runs exact
+        on-NPU Lightning Indexer top-k masked attention using `idx_k_cache` + `mask_row_tile`!
+        """
+        import ttnn
+        from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
+
+        fid = ops.fidelity_for(self.fmt)
+        x1 = ops.rows(x_row, 1)
+        sparse_window = use_sparse or (pos_int is not None and pos_int >= self.topk)
+        run_sparse = self.has_indexer and sparse_window
+        q_11hd, iq, iw = self._prepare_decode(x1, cur_pos, fid, short=flash_decode and not sparse_window)
         if not run_sparse:
             if iq is not None:
                 ttnn.deallocate(iq); ttnn.deallocate(iw)
@@ -1332,6 +1413,9 @@ class BlackholeDSAMQA:
         ttnn.deallocate(ctx_flat)
         if (not reduce) or (not self.head_parallel) or self.chips <= 1:
             return ops.rows(y_part, 1)
+        if flash_decode and flash_option("STRATA_NEMO_ROW_CCL", chips=self.chips):
+            from tt_strata.kernels import bh_nemo_ccl
+            return ops.rows(bh_nemo_ccl.reduce(y_part, self.chips, out_mc, flash=True), 1)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips, memory_config=out_mc), 1)
 
     def prefill(self, x, real_n: int, *, pos_start: int = 0, mask=None):
@@ -1562,6 +1646,20 @@ class BlackholeFlashStrataMoE:
             chips=self.chips,
         )
 
+    def _route_down(self, x_sc, fid, *, flash_decode):
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        if flash_decode and flash_option("STRATA_NEMO_ROUTER_DOWN", chips=self.chips):
+            from tt_strata.kernels.bh_nemo_router_down import route_down
+
+            result = route_down(x_sc, self.router, self.w_down, fid)
+            if result is not None:
+                return result
+        ids_l1, w_l1 = self.router.route_row(x_sc, flash_decode=flash_decode)
+        z = tp4.local_linear(x_sc, self.w_down, fid, mc=ttnn.L1_MEMORY_CONFIG)
+        return ids_l1, w_l1, z
+
     def decode(self, ffn_in_row, shortcut_row, *, flash_decode=False):
         import ttnn
         from tensix_runner import ops
@@ -1572,8 +1670,11 @@ class BlackholeFlashStrataMoE:
         x_sc = ops.rows(shortcut_row, 1)
         x_ffn = ops.rows(ffn_in_row, 1)
 
-        ids_l1, w_l1 = self.router.route_row(x_sc, flash_decode=flash_decode)
-        z = tp4.local_linear(x_sc, self.w_down, fid, mc=ttnn.L1_MEMORY_CONFIG)
+        from tt_strata.kernels import bh_nemo_ccl
+
+        rows_ccl = bh_nemo_ccl.enabled(flash_decode, self.chips)
+        joint = rows_ccl and self.sharded_up and self.shared_mlp.megatron
+        ids_l1, w_l1, z = self._route_down(x_sc, fid, flash_decode=flash_decode)
         z_rot = sm.fwht128(z, self.h128, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(z)
 
@@ -1602,19 +1703,26 @@ class BlackholeFlashStrataMoE:
                 yr_loc = nxt
         ttnn.deallocate(z_rot); ttnn.deallocate(ids_l1); ttnn.deallocate(w_l1)
 
-        yr = sm.reduce_sum_mesh(yr_loc, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG) if self.chips > 1 else yr_loc
+        if rows_ccl:
+            yr = bh_nemo_ccl.reduce(yr_loc, self.chips, ttnn.L1_MEMORY_CONFIG, flash=True)
+        else:
+            yr = sm.reduce_sum_mesh(yr_loc, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG) if self.chips > 1 else yr_loc
         yr_norm = tp4.fast_rms_norm(yr, self.routed_norm_w, self.eps, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(yr)
 
         if self.sharded_up:
             up_loc = tp4.local_linear(yr_norm, self.w_up, fid, mc=sm.ccl_mem_cfg())
             ttnn.deallocate(yr_norm)
-            routed_out = sm.all_gather_mesh(up_loc, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            if not joint:
+                routed_out = sm.all_gather_mesh(up_loc, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         else:
             routed_out = tp4.local_linear(yr_norm, self.w_up, fid, mc=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(yr_norm)
 
-        shared_out = self.shared_mlp(x_ffn, rows=1, reduce=True, out_mc=ttnn.DRAM_MEMORY_CONFIG)
+        mc = ttnn.DRAM_MEMORY_CONFIG
+        shared_out = self.shared_mlp(x_ffn, rows=1, reduce=not joint, out_mc=mc)
+        if joint:
+            shared_out, routed_out = bh_nemo_ccl.reduce(shared_out, self.chips, mc, flash=True, up=up_loc)
         out = ttnn.add(routed_out, shared_out)
         ttnn.deallocate(routed_out); ttnn.deallocate(shared_out)
         return ops.rows(out, 1)

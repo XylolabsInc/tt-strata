@@ -1089,6 +1089,7 @@ class BlackholeDeepSeekV41Attention:
             path_in_use("STRATA_DS_PACKED_CCL")
         return v4.fused_attention(
             self, self, qb_flat, kv, decode, fid, comp_pages, comp_mask, c_pad, reduce=reduce, packed=packed,
+            live_rate=shared.comp_ratio if group is not None and os.getenv("STRATA_CARRY_SINK") == "1" else 0,
         )
 
     def forward(self, x_dev, real_n: int, start_pos: int, shared: SharedKVState, *, decode=None, reduce: bool = True):
@@ -1096,22 +1097,25 @@ class BlackholeDeepSeekV41Attention:
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
-        fid = ops.fidelity_for(self.fmt)
         t_pad = int(x_dev.shape[-2])
-        qa_raw = tp4.local_linear(x_dev, self.w_qa, fid)
-        qa = tp4.fast_rms_norm(qa_raw, self.q_norm_w, self.eps); ttnn.deallocate(qa_raw)
-        qb_flat = tp4.local_linear(qa, self.w_qb, fid)
-        kv_raw = tp4.local_linear(x_dev, self.w_kv, fid)
-        kv = tp4.fast_rms_norm(kv_raw, self.kv_norm_w, self.eps); ttnn.deallocate(kv_raw)
-
-        if (
+        fused = (
             decode is not None
             and t_pad == 1
             and os.environ.get("STRATA_DS_FUSED_ATTN", "0") == "1"
             and self.D == 512
             and self.R == 64
             and self.H_loc % self.o_groups_loc == 0
-        ):
+        )
+        if decode is not None and os.environ.get("STRATA_CARRY_SINK") == "1" and not fused:
+            raise ValueError("STRATA_CARRY_SINK requires STRATA_DS_FUSED_ATTN=1 and a supported fused decode layout")
+        fid = ops.fidelity_for(self.fmt)
+        qa_raw = tp4.local_linear(x_dev, self.w_qa, fid)
+        qa = tp4.fast_rms_norm(qa_raw, self.q_norm_w, self.eps); ttnn.deallocate(qa_raw)
+        qb_flat = tp4.local_linear(qa, self.w_qb, fid)
+        kv_raw = tp4.local_linear(x_dev, self.w_kv, fid)
+        kv = tp4.fast_rms_norm(kv_raw, self.kv_norm_w, self.eps); ttnn.deallocate(kv_raw)
+
+        if fused:
             path_in_use("STRATA_DS_FUSED_ATTN")
             return self._forward_decode_fused(x_dev, qa, qb_flat, kv, real_n, start_pos, shared, decode, fid, reduce=reduce)
 

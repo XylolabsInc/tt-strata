@@ -514,20 +514,30 @@ class BlackholeSigmoidGroupRouter:
         ttnn.deallocate(scores); ttnn.deallocate(choice)
         return ids_rm, w_rm
 
-    def route_row(self, x_row, *, include_extra: bool = True):
+    def route_row(self, x_row, *, include_extra: bool = True, split_gate: bool = False):
         """Route one [1, 1, 1, H] token completely on Blackhole NPU."""
         import ttnn
         from tensix_runner import ops
 
         from . import bh_tp4_ops as tp4
+        if split_gate and (self.w_gate_fl is None or self.bias_dense is None):
+            raise ValueError("STRATA_CARRY_ROUTER requires STRATA_FAST_ROUTER=1 and a supported sigmoid router")
+        if split_gate and os.environ.get("STRATA_ROUTER_FULL_BITS", "1") != "1":
+            raise ValueError("STRATA_CARRY_ROUTER requires STRATA_ROUTER_FULL_BITS=1")
         if self.w_gate_fl is not None and self.bias_dense is not None:
             from tt_strata.kernels.bh_group_router import sigmoid_group_router_from_logits
-            logits = tp4.local_linear(x_row, self.w_gate_fl, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
+            logits = None
+            if split_gate and self.chips == 4:
+                from tt_strata.kernels.bh_group_router import split_gate_logits
+                logits = split_gate_logits(x_row, self.w_gate, self.E)
+            partials = logits is not None
+            if not partials:
+                logits = tp4.local_linear(x_row, self.w_gate_fl, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
             ids_l1, w_l1 = sigmoid_group_router_from_logits(
                 logits, self.bias_dense, E=self.E, top_k=self.top_k,
                 n_group=self.n_group, topk_group=self.topk_group, routed_scaling_factor=self.scale,
                 extra_cnt=self.extra_cnt if include_extra else 0,
-                extra_id0=self.extra_id0 if include_extra else 0,
+                extra_id0=self.extra_id0 if include_extra else 0, split_gate=partials,
             )
             ttnn.deallocate(logits)
             return ids_l1, w_l1
@@ -1913,21 +1923,26 @@ class BlackholeSinkhornMHC:
         post_bf = ttnn.typecast(post, ttnn.bfloat16); ttnn.deallocate(post)
         return post_bf, comb_t, ops.rows(collapsed, 1)
 
-    def prepare_decode(self, hyper_4xh, weight, norm_eps, *, fuse=False, bf16_fn=False):
+    def prepare_decode(self, hyper_4xh, weight, norm_eps, *, fuse=False, bf16_fn=False, stream_split_default=False):
         import ttnn
         from .bh_tp4_ops import fast_rms_norm
 
+        requested = os.environ.get("STRATA_STREAM_SPLIT")
         if fuse:
             from tt_strata.kernels import bh_glm53_stream_prepare as fused
 
             if fused.configured(self, bf16_fn=bf16_fn):
-                prepared = fused.prepare(
-                    hyper_4xh, self.fn_t, self.params_rm, weight,
-                    stream_eps=self.rms_eps, norm_eps=norm_eps, bf16_fn=bf16_fn,
-                )
-                if prepared is not None:
-                    path_in_use("STRATA_FUSED_MHC_PREPARE")
-                    return prepared
+                modes = (True, False) if requested is None and stream_split_default else (requested == "1",)
+                for split in modes:
+                    prepared = fused.prepare(
+                        hyper_4xh, self.fn_t, self.params_rm, weight,
+                        stream_eps=self.rms_eps, norm_eps=norm_eps, bf16_fn=bf16_fn, stream_split=split,
+                    )
+                    if prepared is not None:
+                        path_in_use("STRATA_FUSED_MHC_PREPARE")
+                        return prepared
+        if requested == "1":
+            raise ValueError("STRATA_STREAM_SPLIT requires the fused 16-way mHC prepare path and 39 eligible workers")
         post, comb, collapsed = self.collapse(hyper_4xh)
         normalized = fast_rms_norm(collapsed, weight, norm_eps)
         ttnn.deallocate(collapsed)

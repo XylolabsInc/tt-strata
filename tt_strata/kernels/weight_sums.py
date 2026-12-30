@@ -69,6 +69,14 @@ def array_sums(array, parts: int = 1) -> list[int]:
     return [sum(j.result() for j in row) & 0xFFFFFFFF for row in jobs]
 
 
+def _read_into(fd, buffer, offset):
+    if hasattr(os, "preadv"):
+        return os.preadv(fd, [buffer], offset)
+    data = os.pread(fd, len(buffer), offset)
+    buffer[:len(data)] = data
+    return len(data)
+
+
 def file_sums(path, offset: int, size: int, parts: int = 1) -> list[int]:
     """The same for a range of a file. It never touches a mapping that TT-NN pins later."""
     fd = os.open(path, os.O_RDONLY)
@@ -76,7 +84,7 @@ def file_sums(path, offset: int, size: int, parts: int = 1) -> list[int]:
     def span(a, b):
         buffer, total = memoryview(bytearray(_BLOCK)), 0
         while a < b:
-            got = os.preadv(fd, [buffer[:min(_BLOCK, b - a)]], a)
+            got = _read_into(fd, buffer[:min(_BLOCK, b - a)], a)
             if got <= 0 or got % 4 and a + got < b:
                 raise OSError(f"{path}: short read at byte {a}")
             total += _words(buffer[:got])
@@ -104,7 +112,7 @@ def read_direct(path, offset: int, size: int) -> np.ndarray:
         try:
             at = 0
             while at < stop - start:
-                got = os.preadv(fd, [view[at:at + (16 << 20)]], start + at)
+                got = _read_into(fd, view[at:at + (16 << 20)], start + at)
                 if got <= 0:
                     raise OSError(f"{path}: short read at byte {start + at}")
                 at += got
@@ -193,23 +201,56 @@ def _checked(what, want, tries):
     raise WrongWeights(f"{what} differs from {NAME} after {len(tries)} attempts. The file, the list or the memory is wrong.")
 
 
-def expect(array: np.ndarray, sums, owner=None) -> np.ndarray:
-    """Remember the right sums of an array, so that the check after its upload can compare the chips with them. They count as
-    long as the array lives, or the tensor `owner` whose memory it shows."""
-    _expected[array.ctypes.data] = (weakref.ref(array if owner is None else owner), array.nbytes, tuple(sums))
+def expect(array: np.ndarray, sums, owner=None, *, reload=None, mapped=False, label=None) -> np.ndarray:
+    """Keep the pack sums and a way to recreate these bytes for as long as their owner lives."""
+    address = array.ctypes.data
+
+    def forget_ref(ref):
+        entry = _expected.get(address)
+        if entry is not None and entry[0] is ref:
+            _expected.pop(address, None)
+
+    ref = weakref.ref(array if owner is None else owner, forget_ref)
+    _expected[address] = (ref, array.nbytes, tuple(sums), reload, mapped, label)
     return array
+
+
+def source_record(array: np.ndarray):
+    entry = _expected.get(array.ctypes.data)
+    if entry is not None and entry[0]() is not None and entry[1] == array.nbytes:
+        return entry[2:]
+    return None
 
 
 def expected(array: np.ndarray):
     """The right sums of this array, if they are known."""
-    ref, nbytes, sums = _expected.get(array.ctypes.data, (None, 0, None))
-    return sums if ref is not None and ref() is not None and nbytes == array.nbytes else None
+    record = source_record(array)
+    return record[0] if record is not None else None
 
 
-def carry(new: np.ndarray, old: np.ndarray) -> np.ndarray:
+def recover(record):
+    sums, reload, _, label = record
+    if reload is None:
+        raise WrongWeights(f"{label or 'host tensor'} differs from its recorded checksum and has no saved source")
+    print(f"[host check] {label} changed in host memory, reading its source again", flush=True)
+    want = list(sums)
+
+    def again():
+        data = reload()
+        return array_sums(data, len(want)), lambda: data
+
+    try:
+        return _checked(label, want, [again] * ATTEMPTS)
+    except WrongWeights as exc:
+        raise WrongWeights(f"{label}: re-read from disk still differs from {NAME}") from exc
+
+
+def carry(new: np.ndarray, old: np.ndarray, *, transform=None) -> np.ndarray:
     """`new` has the same words as `old` for every chip, in another order."""
-    if new is not old and (sums := expected(old)) is not None:
-        expect(new, sums)
+    if new is not old and (record := source_record(old)) is not None:
+        sums, reload, _, label = record
+        rebuilt = (lambda: transform(reload())) if reload is not None and transform is not None else None
+        expect(new, sums, reload=rebuilt, label=label)
     return new
 
 
@@ -235,14 +276,18 @@ def part(path, spec: dict, name: str, *, copy: bool = False) -> np.ndarray:
             return array_sums(data, len(want)), lambda: data
         return file_sums(path, offset, size, len(want)), mapping
 
+    def reload():
+        return read_direct(path, offset, size).reshape(shape)
+
     def again():
-        data = read_direct(path, offset, size).reshape(shape)
+        data = reload()
         return array_sums(data, len(want)), lambda: data
 
-    data = _checked(f"{Path(path).name} {name}", want, [usual, usual] + [again] * ATTEMPTS)
+    label = f"{Path(path).name} {name}"
+    data = _checked(label, want, [usual, usual] + [again] * ATTEMPTS)
     stats["bytes"] += size
     stats["seconds"] += time.monotonic() - start
-    return expect(data, want)
+    return expect(data, want, reload=reload, mapped=isinstance(data, np.memmap), label=label)
 
 
 PARTS = ("gu", "gu_meta", "dn", "dn_meta")
@@ -263,8 +308,14 @@ def whole(path, meta: dict) -> np.ndarray:
 def joined(old: np.ndarray, more: np.ndarray, chips: int) -> np.ndarray:
     """Two parts along the rows of every chip. The sums of the first one still count for the result."""
     both = np.concatenate((old, more), axis=1)
-    if (sums := expected(old)) is not None:
-        expect(both, [(a + b) % 2**32 for a, b in zip(sums, array_sums(more, chips), strict=True)])
+    if (record := source_record(old)) is not None:
+        sums, reload, _, label = record
+        # The appended shared expert is built in memory. Retain its bytes
+        # separately from the combined tensor so a re-read can rebuild it.
+        extra = more.copy() if reload is not None else None
+        rebuilt = (lambda: np.concatenate((reload(), extra), axis=1)) if extra is not None else None
+        expect(both, [(a + b) % 2**32 for a, b in zip(sums, array_sums(more, chips), strict=True)],
+               reload=rebuilt, label=label)
     return both
 
 
@@ -287,8 +338,10 @@ def derived(path, layout: str, make):
         return sums, lambda: result[0]
 
     arrays, *more = _checked(f"{Path(path).name} {layout}", want, [attempt] * ATTEMPTS)
-    for a, w in zip(arrays, want, strict=True):
-        expect(a, w)
+    for i, (a, w) in enumerate(zip(arrays, want, strict=True)):
+        record = source_record(a)
+        reload = record[1] if record is not None else lambda i=i: make()[0][i]
+        expect(a, w, reload=reload, mapped=isinstance(a, np.memmap), label=f"{Path(path).name} {PARTS[i]}@{layout}")
         stats["bytes"] += a.nbytes
     return arrays, *more
 
@@ -306,7 +359,7 @@ def agreed(make):
             sums = array_sums(result.numpy())
             if sums in seen:
                 stats["seconds"] += time.monotonic() - start
-                expect(result.numpy(), sums, result)
+                expect(result.numpy(), sums, result, label=f"converted {tuple(args[0].shape)} tensor")
                 return result
             seen.append(sums)
             stats["again"] += 1
@@ -319,10 +372,13 @@ def stacked(parts):
     """One tensor with the part of every chip, and the sums of the parts if they are known."""
     import torch
 
-    sums = [expected(p.numpy()) for p in parts]
+    records = [source_record(p.numpy()) for p in parts]
     both = torch.cat(parts, dim=0)
-    if None not in sums:
-        expect(both.numpy(), [s for one in sums for s in one], both)
+    if None not in records:
+        reloaders = [record[1] for record in records]
+        rebuild = (lambda: np.concatenate([reload() for reload in reloaders], axis=0)) if all(reloaders) else None
+        expect(both.numpy(), [s for record in records for s in record[0]], both,
+               reload=rebuild, label="stacked weight shards")
     return both
 
 
@@ -343,17 +399,21 @@ def tensor(path, name: str, read):
         t = read()
         return array_sums(data(t)), lambda: t
 
-    def again():
+    def reload():
         with open(path, "rb") as f:
             header = int.from_bytes(f.read(8), "little")
             low, high = json.loads(f.read(header))[name]["data_offsets"]
+        return read_direct(path, 8 + header + low, high - low)
+
+    def again():
         t = read()
-        data(t)[:] = read_direct(path, 8 + header + low, high - low)
+        data(t)[:] = reload()
         return array_sums(data(t)), lambda: t
 
     t = _checked(f"{Path(path).name} {name}", want, [usual, usual] + [again] * ATTEMPTS)
     stats["bytes"] += t.numel() * t.element_size()
     stats["seconds"] += time.monotonic() - start
+    expect(data(t), want, t, reload=reload, label=f"{Path(path).name} {name}")
     return t
 
 

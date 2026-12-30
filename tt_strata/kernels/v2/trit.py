@@ -31,7 +31,7 @@ from tt_strata.format.tensix_format import (
     CODEC_S15_5TRIT,
 )
 from tt_strata.kernels import weight_sums
-from tt_strata.kernels._source import _cb_overrides
+from tt_strata.kernels._source import _cb_overrides, cpp_path
 from tt_strata.kernels.strata_moe_tp4i import align64, bank_blob_lengths
 from tt_strata.runners import paths
 
@@ -435,8 +435,8 @@ _FRAGMENT = re.compile(r"^// @trit (\{[^\n]+\})\n(.*?)^// @end-trit\n", re.M | r
 
 @cache
 def _overlay(family):
-    """Add the codec to the stock sources while retaining their other paths."""
-    source = (_CPP / f"strata_moe_{family}.cpp").read_text()
+    """Apply the five-trit fragments to the released kernel sources."""
+    source = cpp_path(f"strata_moe_{family}.cpp").read_text()
     fragments = (_CPP / "v2" / _OVERLAYS[family]).read_text()
     shared = (_CPP / "v2/trit_gu.cpp").read_text().split("// @begin-support\n", 1)[1].split("// @end-support\n", 1)[0]
     edits = []
@@ -474,7 +474,9 @@ def _overlay(family):
 
 
 @cache
-def kernel_source(filename, role):
+def kernel_source(filename, role, *, experimental=False):
+    if experimental:
+        raise ValueError("five-trit overlays require the released kernel source")
     family = filename.removeprefix("strata_moe_").removesuffix(".cpp")
     return f"#define {role} 1\n" + _overlay(family)
 

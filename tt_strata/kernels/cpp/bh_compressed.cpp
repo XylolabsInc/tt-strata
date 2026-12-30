@@ -132,6 +132,18 @@ inline void replace_row(const Acc& cache, uint32_t index, uint32_t dst, uint32_t
     strata::store_done(dst + 4 * (start + 128 + 7));
     noc_async_write_page(index, cache, dst);
 }
+#ifdef STRATA_COMP_ROW_IO
+// One worker owns this column tile. Each face row is 32 B, with
+// source and destination congruent modulo 16 on Blackhole.
+template <typename Acc>
+inline void write_face_rows(const Acc& cache, uint32_t index, uint32_t src, uint32_t row) {
+    const uint32_t at = 2u * offset(row, 0);
+    const uint64_t addr = cache.get_noc_addr(index);
+    strata::store_done(src + 540u);
+    noc_async_write(src, addr + at, 32u);
+    noc_async_write(src + 512u, addr + at + 512u, 32u);
+}
+#endif
 }  // namespace v4
 #endif
 
@@ -175,6 +187,20 @@ void kernel_main() {
         noc_async_read_page(h * 16 + id, key, k + h * bf_tile_bytes);
         noc_async_read_page(h * 16 + id, gate, g + h * bf_tile_bytes);
     }
+#ifdef STRATA_COMP_ROW_IO
+    if (!complete) {
+        noc_async_read_barrier();
+        for (uint32_t h = 0; h < halves; ++h) {
+            const uint32_t index = (t / 32 * halves + h) * 16 + id;
+            write_face_rows(keys, index, k + h * bf_tile_bytes, t);
+            write_face_rows(gates, index, g + h * bf_tile_bytes, t);
+        }
+        strata::store_done(result + 540u);
+        noc_async_write_page(id, output, result);
+        noc_async_write_barrier();
+        return;
+    }
+#endif
     for (uint32_t i = 0; i < stripes; ++i) {
         if (complete || i / halves == t / 32) {
             noc_async_read_page(i * 16 + id, keys, kt + i * bf_tile_bytes);
@@ -264,7 +290,9 @@ void kernel_main() {
     if (row >= spare) return;  // The unfinished group's slot is never read.
     const uint32_t at = row / 32 * width_tiles + id;
     const uint32_t src = tmp + bf_tile_bytes;
+#ifndef STRATA_COMP_ROW_IO
     const uint32_t dst = src + bf_tile_bytes;
+#endif
     const bool rotate = id + 2 >= width_tiles;
     if (rotate) {
         const uint32_t p = read_word(pos, tmp);
@@ -272,7 +300,9 @@ void kernel_main() {
         noc_async_read_page(p, sin_table, tmp + 128);
     }
     noc_async_read_page(id, x, src);
+#ifndef STRATA_COMP_ROW_IO
     noc_async_read_page(at, cache, dst);
+#endif
     noc_async_read_barrier();
     invalidate_l1_cache();
     if (rotate) {
@@ -292,7 +322,11 @@ void kernel_main() {
             }
         }
     }
+#ifdef STRATA_COMP_ROW_IO
+    write_face_rows(cache, at, src, row);
+#else
     replace_row(cache, at, dst, src, row);
+#endif
     noc_async_write_barrier();
 }
 #endif

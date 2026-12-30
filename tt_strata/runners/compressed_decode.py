@@ -111,11 +111,11 @@ class CompressedTail:
                 ttnn.deallocate(tile)
             ttnn.deallocate(index)
 
-    def update_pool(self, key, gate, group, ape=None):
+    def update_pool(self, key, gate, group, ape=None, *, row_io=False):
         import ttnn
         from ..kernels.bh_compressed import update_pool
 
-        pooled = update_pool(self, key, gate, group, ape)
+        pooled = update_pool(self, key, gate, group, ape, **({"row_io": True} if row_io else {}))
         ttnn.deallocate(key)
         ttnn.deallocate(gate)
         return pooled
@@ -207,6 +207,10 @@ def head_output(host, hidden):
     import ttnn
     from . import bh_tp4_ops as tp4
 
+    if getattr(host, "_read_decode_logits", None) is not None:
+        logits = tp4.lm_head_linear(hidden, host.lm_head, host.chips, fidelity="hifi4")
+        ttnn.deallocate(hidden)
+        return None, logits
     if os.environ.get("STRATA_FAST_HEAD", "1") == "1":
         picked, _ = tp4.lm_head_fast_top1(hidden, host.lm_head, host.chips, fidelity="hifi4")
         if picked is not None:
@@ -236,6 +240,8 @@ def read_head(host, hidden, out):
     import ttnn
     from . import bh_tp4_ops as tp4
 
+    if read_logits := getattr(host, "_read_decode_logits", None):
+        return read_logits(out)
     if hidden is not None:
         token = tp4.read_picked_token(out, host.chips)
         if 0 <= token < host.vocab:

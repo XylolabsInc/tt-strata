@@ -213,7 +213,12 @@ inline uint16_t q30_to_bf16(uint64_t w) {
     if (w == 0) {
         return 0;
     }
+#if defined(Q38_MERGE)
+    // Each normalized weight is <= 1. Keep the same rounding below.
+    int32_t p = 30;
+#else
     int32_t p = 63;
+#endif
     while (!((w >> p) & 1u)) {
         --p;
     }
@@ -245,38 +250,59 @@ void kernel_main() {
     constexpr uint32_t SG_SLOT_ID = get_compile_time_arg_val(2);
     constexpr auto logits_args = TensorAccessorArgs<3>();
     constexpr auto ids_args = TensorAccessorArgs<logits_args.next_compile_time_args_offset()>();
-    constexpr auto w_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
 
     uint32_t a = 0;
     const uint32_t logits_addr = get_arg_val<uint32_t>(a++);
     const uint32_t ids_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t w_addr = get_arg_val<uint32_t>(a++);
+    [[maybe_unused]] const uint32_t w_addr = get_arg_val<uint32_t>(a++);
     const uint32_t row_start = get_arg_val<uint32_t>(a++);
     const uint32_t row_count = get_arg_val<uint32_t>(a++);
 
+#if defined(Q38_MERGE)
+    const auto logits_acc = TensorAccessor(logits_args, logits_addr, 128u);
+#else
     constexpr uint32_t FP32_TILE = 4096;
-    constexpr uint32_t NT = E / 32u;
-    constexpr uint32_t OUT_PAGE = 64;
-
     const auto logits_acc = TensorAccessor(logits_args, logits_addr, FP32_TILE);
+#endif
+#if defined(Q38_LOCAL)
+    const auto ids_acc = TensorAccessor(ids_args, ids_addr, 128u);
+#else
+    constexpr uint32_t OUT_PAGE = 64;
+    constexpr auto w_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
     const auto ids_acc = TensorAccessor(ids_args, ids_addr, OUT_PAGE);
     const auto w_acc = TensorAccessor(w_args, w_addr, OUT_PAGE);
-
+#endif
     constexpr uint32_t cb_scr = 0;
     cb_reserve_back(cb_scr, 2);
     const uint32_t base = get_write_ptr(cb_scr);
     const uint32_t logits_l1 = base;
     const uint32_t ids_l1 = base + 4096u;
-    const uint32_t w_l1 = base + 4160u;
+    [[maybe_unused]] const uint32_t w_l1 = base + 4160u;
 
     const volatile tt_l1_ptr uint32_t* log_u = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(logits_l1);
 
     for (uint32_t ri = 0; ri < row_count; ++ri) {
         const uint32_t r = row_start + ri;
+#if defined(Q38_LOCAL)
+        for (uint32_t t = 0; t < 2; ++t) {
+            const uint64_t src = logits_acc.get_noc_addr(r * 2 + t);
+            noc_async_read(src, logits_l1 + t * 128, 64);
+            noc_async_read(src + 1024, logits_l1 + t * 128 + 64, 64);
+        }
+        if constexpr (SG_SLOT_ID > 0u) {
+            if (r == 7u) {
+                noc_async_read(logits_acc.get_noc_addr(E / 32u), logits_l1 + 256u, 64u);
+            }
+        }
+#elif defined(Q38_MERGE)
+        for (uint32_t t = 0; t < 8; ++t)
+            noc_async_read_page(t, logits_acc, logits_l1 + t * 128);
+#else
         const uint32_t rt = r >> 5;
         const uint32_t rr = r & 31u;
         const uint32_t fo = (rr >> 4) * 2048u + (rr & 15u) * 64u;
 
+        constexpr uint32_t NT = E / 32u;
         constexpr uint32_t NT_STRIDE = NT + (SG_SLOT_ID > 0u ? 1u : 0u);
         for (uint32_t t = 0; t < NT; ++t) {
             const uint64_t la = logits_acc.get_noc_addr(rt * NT_STRIDE + t);
@@ -288,6 +314,7 @@ void kernel_main() {
             const uint64_t la_sg = logits_acc.get_noc_addr(rt * NT_STRIDE + NT);
             noc_async_read(la_sg + fo, logits_l1 + E * 4u, 64u);
         }
+#endif
         noc_async_read_barrier();
         invalidate_l1_cache();
 
@@ -297,7 +324,16 @@ void kernel_main() {
             win_ord[j] = 0u;
             win_id[j] = static_cast<uint16_t>(E);
         }
+        // A global winner must be a local winner. Within each shard ties
+        // keep increasing IDs, and the merge visits shards in ID order.
+#if defined(Q38_MERGE)
+        for (uint32_t shard = 0; shard < 8; ++shard) {
+            for (uint32_t e = shard * 32; e < shard * 32 + TOP_K; ++e) {
+#elif defined(Q38_LOCAL)
+        for (uint32_t e = 0; e < 64; ++e) {
+#else
         for (uint32_t e = 0; e < E; ++e) {
+#endif
             const uint32_t v = moe_rf::order_key(log_u[e]);
             if (win_id[TOP_K - 1u] != E && v <= win_ord[TOP_K - 1u]) continue;
             uint32_t pos = TOP_K - 1u;
@@ -310,6 +346,20 @@ void kernel_main() {
             win_id[pos] = static_cast<uint16_t>(e);
         }
 
+#if defined(Q38_MERGE)
+        }
+#endif
+#if defined(Q38_LOCAL)
+        volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1);
+        for (uint32_t j = 0; j < TOP_K; ++j) {
+            page[j] = log_u[win_id[j]];
+            page[16 + j] = r * 64 + win_id[j];
+        }
+        // The eighth shard also carries the shared expert's raw sigmoid input.
+        page[26] = (SG_SLOT_ID > 0u && r == 7u) ? log_u[64] : 0u;
+        strata::store_done(page + 26);
+        noc_async_write_page(r, ids_acc, ids_l1);
+#else
         const int64_t lmax = moe_rf::to_q32(log_u[win_id[0]]);
         uint64_t sc[TOP_K];
         uint64_t sum = 0;
@@ -323,12 +373,21 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* out_ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ids_l1);
         volatile tt_l1_ptr uint16_t* out_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(w_l1);
         for (uint32_t j = 0; j < TOP_K; ++j) {
+#if defined(Q38_MERGE)
+            out_ids[j] = static_cast<uint16_t>(log_u[win_id[j] + 16]);
+#else
             out_ids[j] = win_id[j];
+#endif
             out_w[j] = moe_rf::q30_to_bf16((sc[j] * inv) >> 30);
         }
         constexpr uint32_t OUT_N = TOP_K + (SG_SLOT_ID > 0u ? 1u : 0u);
         if constexpr (SG_SLOT_ID > 0u) {
-            const uint64_t sg_q30 = moe_rf::sigmoid_q30(moe_rf::to_q32(log_u[E]));
+#if defined(Q38_MERGE)
+            constexpr uint32_t SG_WORD = 7 * 32 + 26;
+#else
+            constexpr uint32_t SG_WORD = E;
+#endif
+            const uint64_t sg_q30 = moe_rf::sigmoid_q30(moe_rf::to_q32(log_u[SG_WORD]));
             out_ids[TOP_K] = static_cast<uint16_t>(SG_SLOT_ID);
             out_w[TOP_K] = moe_rf::q30_to_bf16(sg_q30);
         }
@@ -339,6 +398,7 @@ void kernel_main() {
         strata::store_done(out_w + 30u);
         noc_async_write_page(r, ids_acc, ids_l1);
         noc_async_write_page(r, w_acc, w_l1);
+#endif
         noc_async_write_barrier();
     }
 }

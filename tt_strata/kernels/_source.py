@@ -8,7 +8,7 @@ import re
 from threading import Lock
 
 CPP_DIR = Path(__file__).parent / "cpp"
-_CACHE: dict[tuple[str, str], str] = {}
+_CACHE: dict[tuple[str, str, bool], str] = {}
 _CB_FLAG = re.compile(r"^#if (STRATA_CB_[A-Z0-9_]+)$", re.MULTILINE)
 _CB_DEFAULT = re.compile(r"^#ifndef (STRATA_CB_[A-Z0-9_]+)\n#define \1 ([01])\n#endif$", re.MULTILINE)
 _CB_LOCK = Lock()
@@ -60,11 +60,17 @@ def _cb_overrides(source: str) -> str:
     )
 
 
-def load_cpp(name: str, role_define: str | None = None) -> str:
+def cpp_path(name: str, *, experimental: bool = False) -> Path:
+    """Select the released translation unit when an optional schedule is off."""
+    released = CPP_DIR / "release017" / name
+    return released if not experimental and released.is_file() else CPP_DIR / name
+
+
+def load_cpp(name: str, role_define: str | None = None, *, experimental: bool = False) -> str:
     """Read a kernel source from `cpp/` and inline its local headers."""
-    key = (name, role_define or "")
+    key = (name, role_define or "", experimental)
     if key not in _CACHE:
-        txt = (CPP_DIR / name).read_text()
+        txt = cpp_path(name, experimental=experimental).read_text()
         overrides = _cb_overrides(txt)
         for header in (
             "strata_compat.h", "dense_ops.h", "q8_embedding.h", "strata_gu_tail.h",

@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 import hashlib
+import importlib
 import json
 import sys
 from types import SimpleNamespace
@@ -218,7 +219,7 @@ def test_routed_and_shared_program_order(monkeypatch, sharding, fused, fast_rout
     )
     monkeypatch.setattr(kernels, "strata_moe", sm, raising=False)
     monkeypatch.setattr(kernels, "strata_moe_prefill", smp, raising=False)
-    from tt_strata.kernels import strata_moe_tp4i
+    strata_moe_tp4i = importlib.import_module("tt_strata.kernels.strata_moe_tp4i")
 
     append = Mock(return_value="width_sharded_merged")
     monkeypatch.setattr(strata_moe_tp4i, "append_shared_bfp4_expert", append)

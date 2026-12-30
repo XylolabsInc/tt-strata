@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Traceable position metadata and compressed KV pooling for Blackhole V4."""
-from ._source import load_cpp
+from ._source import load_cpp, path_in_use
 from .bh_fast_aux import _cb
 
 
-def _launch(role, tensors, constants, workers, scratch_tiles):
+def _launch(role, tensors, constants, workers, scratch_tiles, *, row_io=False):
     import ttnn
 
     grid = tensors[0].device().compute_with_storage_grid_size()
@@ -18,7 +18,8 @@ def _launch(role, tensors, constants, workers, scratch_tiles):
         args[c.x][c.y] = [i, *addresses]
     ct = constants + [x for t in tensors for x in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
     kernel = ttnn.KernelDescriptor(
-        kernel_source=load_cpp("bh_compressed.cpp", role),
+        kernel_source=("#define STRATA_COMP_ROW_IO 1\n" if row_io else "")
+                      + load_cpp("bh_compressed.cpp", role, experimental=row_io),
         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
         core_ranges=cores, compile_time_args=ct, runtime_args=args, config=ttnn.ReaderConfigDescriptor(),
     )
@@ -37,7 +38,7 @@ def position_inputs(inputs):
                 [rate, capacity, most, int(rate == inputs.overlap), workers], workers, 3)
 
 
-def update_pool(tail, key, gate, group, ape):
+def update_pool(tail, key, gate, group, ape, *, row_io=False):
     """One core owns each 32-column stripe across the full tail and both halves."""
     import ttnn
 
@@ -57,12 +58,14 @@ def update_pool(tail, key, gate, group, ape):
     pages = 2 + 2 * halves + 2 * (tail.rows // 32) * halves
     if ape is not None:
         pages += ((tail.rate + 31) // 32) * halves
+    if row_io:
+        path_in_use("STRATA_I4_COMP_ROWS")
     _launch("V4_POOL", [group.tail_row, group.rope, out, *tiles],
-            [tail.rate, halves, int(ape is not None)], 16, pages)
+            [tail.rate, halves, int(ape is not None)], 16, pages, row_io=row_io)
     return out
 
 
-def rotate_write(attn, group, src, cache):
+def rotate_write(attn, group, src, cache, *, row_io=False):
     """Apply trailing-64 RoPE and replace a row in the identity-mapped paged cache."""
     import ttnn
 
@@ -71,5 +74,5 @@ def rotate_write(attn, group, src, cache):
             or src.layout != ttnn.TILE_LAYOUT or src.is_sharded() or attn.R != 64):
         raise ValueError("compressed RoPE requires interleaved 128- or 512-wide BF16 rows")
     _launch("V4_ROPE_WRITE", [group.row, group.rope, src, attn.cos_c_rm, attn.sin_c_rm, cache],
-            [width // 32, attn.max_comp], width // 32, 3)
+            [width // 32, attn.max_comp], width // 32, 3, row_io=row_io)
     ttnn.deallocate(src)

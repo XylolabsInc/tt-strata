@@ -1298,7 +1298,11 @@ void kernel_main() {
             bank = u_bank[u];
             vc = bank & 3u;
         }
+#ifdef STRATA_NEMO_GU_48
+        constexpr uint32_t codec = CODEC_S2K;
+#else
         const uint32_t codec = u_codec[u];
+#endif
         const uint32_t cols = u_pc[u] * 2u;
         const uint32_t bcols = u_bcols[u];
         const uint32_t col_off = u_coloff[u];
@@ -1375,6 +1379,32 @@ void kernel_main() {
                 cb_push_back(cb_w2, CB_STEP);
             }
             noc_async_read_set_trid(0);
+#if defined(STRATA_GLIM_NATIVE)
+        } else if (codec == CODEC_S2K || codec == CODEC_S3K) {
+            static_assert(KT == 208 && GT == 2 && Q_PER_PASS == 4 && NP == 4);
+            load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
+            // Four slots in cb_wu. Pair consecutive chunks in K, then pair
+            // adjacent columns on the last pass. cols is always twice pc.
+            constexpr uint32_t batch = STRATA_GLIM_GU_READS;
+            for (uint32_t pass = 0; pass < NP; ++pass) {
+                const uint32_t q0 = pass * Q_PER_PASS;
+                const bool tail = pass == NP - 1;
+                const uint32_t chunks = tail ? cols : cols * Q_PER_PASS;
+                for (uint32_t i = 0; i < chunks; i += batch) {
+                    cb_reserve_back(cb_wu, 16u * batch);
+                    const uint32_t dst = get_write_ptr(cb_wu);
+                    for (uint32_t j = 0; j < batch; ++j) {
+                        const uint32_t c = tail ? i + j : (i + j) / Q_PER_PASS;
+                        const uint32_t q = tail ? q0 : q0 + (i + j) % Q_PER_PASS;
+                        const uint32_t tile = (col_off + c) * KT + q * 16u;
+                        smoe::read_dram_chunked(bank, wbase + tile * BFP4_TB,
+                                                dst + j * 16u * BFP4_TB, 16u * BFP4_TB, vc);
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(cb_wu, 16u * batch);
+                }
+            }
+#endif
         } else if (codec == CODEC_S2K) {
             load_scales_all_passes(gu_addr + u_soff[u], bcols, col_off, cols);
 
@@ -1383,6 +1413,34 @@ void kernel_main() {
                 const uint32_t q1 = (q0 + Q_PER_PASS < N_FULL16) ? (q0 + Q_PER_PASS) : N_FULL16;
                 for (uint32_t c = 0; c < cols; ++c) {
                     const uint32_t gc = col_off + c;
+#ifdef STRATA_NEMO_GU_48
+                    static_assert(KT == 48 && GT == 2 && NP == 1);
+                    // Two CB slots of three pages each. Read the next column
+                    // while the SFPU expands this one.
+                    cb_reserve_back(cb_code, 3);
+                    for (uint32_t q = q0; q < q1; ++q) {
+                        const uint32_t src = wbase + (q * bcols + gc) * U32_TILE;
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, src),
+                                       get_write_ptr(cb_code) + q * U32_TILE, U32_TILE, noc_index, vc);
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(cb_code, 3);
+#elif defined(STRATA_PAIR_GU)
+                    static_assert(KT % 64u == 0u && GT % 2u == 0u);
+                    for (uint32_t first = q0; first < q1; first += 2u) {
+                        cb_reserve_back(cb_code, 6);
+                        const uint32_t base = get_write_ptr(cb_code);
+#pragma GCC unroll 2
+                        for (uint32_t i = 0; i < 2u; ++i) {
+                            const uint32_t q = first + i;
+                            const uint32_t dst = base + i * 3u * U32_TILE;
+                            const uint32_t src = wbase + (q * bcols + gc) * U32_TILE;
+                            noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, U32_TILE, noc_index, vc);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(cb_code, 6);
+                    }
+#else
                     for (uint32_t q = q0; q < q1; ++q) {
                         cb_reserve_back(cb_code, 3);
                         const uint32_t src = wbase + (q * bcols + gc) * U32_TILE;
@@ -1390,6 +1448,7 @@ void kernel_main() {
                         noc_async_read_barrier();
                         cb_push_back(cb_code, 3);
                     }
+#endif
                 }
             }
         } else if (codec == CODEC_S3K) {
@@ -1405,6 +1464,23 @@ void kernel_main() {
                 const bool pass_has_half = (q1 & 1u) != 0u;
                 for (uint32_t c = 0; c < cols; ++c) {
                     const uint32_t gc = col_off + c;
+#ifdef STRATA_PAIR_GU
+                    static_assert(KT % 64u == 0u && GT % 2u == 0u);
+                    for (uint32_t first = h0; first < h1; first += 2u) {
+                        cb_reserve_back(cb_code, 6);
+                        const uint32_t base = get_write_ptr(cb_code);
+#pragma GCC unroll 2
+                        for (uint32_t i = 0; i < 2u; ++i) {
+                            const uint32_t h = first + i;
+                            const uint32_t dst = base + i * 3u * U32_TILE;
+                            noc_async_read(get_noc_addr_from_bank_id<true>(bank, hbase + (h * bcols + gc) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                            noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h) * bcols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+                            noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h + 1u) * bcols + gc) * U32_TILE), dst + 2u * U32_TILE, U32_TILE, noc_index, vc);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(cb_code, 6);
+                    }
+#else
                     for (uint32_t h = h0; h < h1; ++h) {
                         cb_reserve_back(cb_code, 3);
                         const uint32_t dst = get_write_ptr(cb_code);
@@ -1414,6 +1490,7 @@ void kernel_main() {
                         noc_async_read_barrier();
                         cb_push_back(cb_code, 3);
                     }
+#endif
                     if (pass_has_half) {
                         const uint32_t q_odd = q1 - 1u;
                         cb_reserve_back(cb_code, 3);
@@ -1801,7 +1878,11 @@ void kernel_main() {
             bank = u_bank[u];
             vc = bank & 3u;
         }
+#ifdef STRATA_NEMO_GU_48
+        constexpr uint32_t codec = CODEC_S2K;
+#else
         const uint32_t codec = u_codec[u];
+#endif
         const uint32_t pc = u_pc[u];
         const uint32_t cols = pc * 2u;
         const uint32_t wbase = gu_addr + u_woff[u];
@@ -2446,9 +2527,17 @@ ALWI void unpack_s3k_to_wu(uint32_t lo_idx) {
     cb_push_back(cb_wu, 4);
 }
 
+#ifdef STRATA_NEMO_GU_48
+static __attribute__((noinline)) void unpack_s2k_body_fast(uint32_t page = 0) {
+#else
 static __attribute__((noinline)) void unpack_s2k_body_fast() {
+#endif
     tile_regs_acquire();
+#ifdef STRATA_NEMO_GU_48
+    copy_tile(cb_code, page, 0);
+#else
     copy_tile(cb_code, 0, 0);
+#endif
     run_s2k_fast8<0>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 8);
@@ -2458,7 +2547,11 @@ static __attribute__((noinline)) void unpack_s2k_body_fast() {
     cb_push_back(cb_wu, 8);
 
     tile_regs_acquire();
+#ifdef STRATA_NEMO_GU_48
+    copy_tile(cb_code, page, 0);
+#else
     copy_tile(cb_code, 0, 0);
+#endif
     run_s2k_fast8<8>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 8);
@@ -3049,7 +3142,11 @@ void kernel_main() {
     constexpr uint32_t CB_STEP = KW * NC_FIXED;
 
     for (uint32_t u = 0; u < n_units; ++u) {
+#ifdef STRATA_NEMO_GU_48
+        constexpr uint32_t codec = CODEC_S2K;
+#else
         const uint32_t codec = u_codec[u];
+#endif
         const uint32_t pc = u_pc[u];
         const uint32_t cols = pc * 2u;
         const uint32_t w_bits = u_wbits[u];
@@ -3131,6 +3228,25 @@ void kernel_main() {
                 smoe_c::accum_pass_ds(cols, pass > 0u);
             }
             smoe_c::finalize_ds_act<SWIGLU_LIMIT_BITS, TWO_INV_LIM_BITS, ACT_MODE, CLAMP_AFTER_SILU>(pc, w_bits);
+#if defined(STRATA_GLIM_NATIVE)
+        } else if (codec == CODEC_S2K || codec == CODEC_S3K) {
+            cb_reserve_back(cb_ds, NC_FIXED);
+            for (uint32_t pass = 0; pass < NP; ++pass) {
+                const uint32_t q0 = pass * Q_PER_PASS;
+                cb_reserve_back(cb_d, NC_FIXED);
+                reconfig_data_format(cb_wu, cb_xs);
+                pack_reconfig_data_format(cb_d);
+                sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, KT);
+                for (uint32_t c = 0; c < cols; ++c) {
+                    for (uint32_t q = q0; q < q0 + Q_PER_PASS && q < N_FULL16; ++q) {
+                        smoe_c::matmul_wu16<KT>(q * 16u, c, q > q0);
+                    }
+                }
+                cb_push_back(cb_d, NC_FIXED);
+                smoe_c::accum_pass_ds(cols, pass > 0u);
+            }
+            smoe_c::finalize_ds_act<SWIGLU_LIMIT_BITS, TWO_INV_LIM_BITS, ACT_MODE, CLAMP_AFTER_SILU>(pc, w_bits);
+#endif
         } else if (codec == CODEC_S2K) {
             cb_reserve_back(cb_ds, NC_FIXED);
             for (uint32_t pass = 0; pass < NP; ++pass) {
@@ -3138,6 +3254,23 @@ void kernel_main() {
                 const uint32_t q1 = (q0 + Q_PER_PASS < N_FULL16) ? (q0 + Q_PER_PASS) : N_FULL16;
                 cb_reserve_back(cb_d, NC_FIXED);
                 for (uint32_t c = 0; c < cols; ++c) {
+#ifdef STRATA_NEMO_GU_48
+                    static_assert(KT == 48 && GT == 2 && NP == 1 && FAST_UNPACK);
+                    reconfig_data_format_srca(cb_code);
+                    pack_reconfig_data_format(cb_wu);
+                    sm_ops::copy_init(cb_code);
+                    cb_wait_front(cb_code, 3);
+                    for (uint32_t q = q0; q < q1; ++q) smoe_c::unpack_s2k_body_fast(q);
+                    sm_ops::pop(cb_code, 3);
+
+                    reconfig_data_format(cb_wu, cb_xs);
+                    pack_reconfig_data_format(cb_d);
+                    sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, KT);
+                    // Keep three independent 16-tile Dst reductions. The
+                    // second and third add into L1 in the original order.
+                    for (uint32_t q = q0; q < q1; ++q)
+                        smoe_c::matmul_wu16<KT>(q * 16u, c, q > q0);
+#else
                     if constexpr (FAST_UNPACK) {
                         if constexpr (COALESCE_32) {
                             uint32_t q = q0;
@@ -3207,6 +3340,7 @@ void kernel_main() {
                             sm_ops::pop(cb_wu, 16);
                         }
                     }
+#endif
                 }
                 smoe_c::accumulate_tails<KT, FAST_UNPACK>(codec);
                 cb_push_back(cb_d, NC_FIXED);

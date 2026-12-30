@@ -372,6 +372,9 @@ void kernel_main() {
     constexpr uint32_t REM16 = IT % 16u;  // 0, 4, or 8
     constexpr uint32_t N_FULL32 = IT / 32u;
     constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
+#ifdef STRATA_PAIR_DN_CODES
+    static_assert(IT % 64u == 0u, "paired down reads require complete S2K and S3K packets");
+#endif
     constexpr uint32_t C_PER_LO = (REM16 > 0u) ? (16u / REM16) : 1u;
     constexpr uint32_t C_PER_HI = (REM16 > 0u) ? (32u / REM16) : 1u;
     static_assert(IT % 4u == 0 && R_ACT <= 32u && IT % KW == 0 && (NCH % 2u == 0) && NC <= 6 && K <= 16 && (GT == 2u || GT == 4u), "strata_dn dims");
@@ -725,10 +728,42 @@ void kernel_main() {
                 }
                 cb_push_back(cb_s, ncols);
 
+#ifndef STRATA_PAIR_DN_CODES
                 const uint32_t lo_tail_base = wbase + N_FULL16 * bank_cols * U32_TILE;
+#endif
+#if defined(STRATA_GLIM_NATIVE)
+                if (codec == CODEC_S2K || codec == CODEC_S3K) {
+                    static_assert(IT == 40 && GT == 2);
+                    for (uint32_t c = 0; c < ncols; ++c) {
+                        for (uint32_t k = 0; k < IT; k += 16u) {
+                            const uint32_t tile = (col_in_bank + c) * IT + k;
+                            // Advance by 16 even when the product uses only eight.
+                            const uint32_t count = IT - k < 16u ? IT - k : 16u;
+                            cb_reserve_back(cb_wu, 16);
+                            smdn::read_dram_chunked(bank, wbase + tile * BFP4_TB,
+                                                    get_write_ptr(cb_wu), count * BFP4_TB, vc);
+                            noc_async_read_barrier();
+                            cb_push_back(cb_wu, 16);
+                        }
+                    }
+                } else
+#endif
                 if (codec == CODEC_S2K) {
                     for (uint32_t c = 0; c < ncols; ++c) {
                         const uint32_t gc = col_in_bank + c;
+#ifdef STRATA_PAIR_DN_CODES
+                        for (uint32_t q = 0; q < N_FULL16; q += 2u) {
+                            cb_reserve_back(cb_code, 6);
+                            const uint32_t dst = get_write_ptr(cb_code);
+                            const uint32_t src = wbase + (q * bank_cols + gc) * U32_TILE;
+                            noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, U32_TILE, noc_index, vc);
+                            noc_async_read(get_noc_addr_from_bank_id<true>(bank, src + bank_cols * U32_TILE),
+                                           dst + 3u * U32_TILE, U32_TILE, noc_index, vc);
+                            noc_async_read_barrier();
+                            strata::store_done(dst + 3u * U32_TILE);
+                            cb_push_back(cb_code, 6);
+                        }
+#else
                         for (uint32_t q = 0; q < N_FULL16; ++q) {
                             cb_reserve_back(cb_code, 3);
                             const uint32_t src = wbase + (q * bank_cols + gc) * U32_TILE;
@@ -743,13 +778,35 @@ void kernel_main() {
                             noc_async_read_barrier();
                             cb_push_back(cb_code, 3);
                         }
+#endif
                     }
                 } else if (codec == CODEC_S3K) {
                     const uint32_t hbase = dn_addr + s_hoff[s];
+#ifndef STRATA_PAIR_DN_CODES
                     const uint32_t h_half_base = hbase + N_FULL32 * bank_cols * U32_TILE;
                     const uint32_t h_tail_base = h_half_base + (HAS_HALF16 ? ((bank_cols + 1u) / 2u) : 0u) * U32_TILE;
+#endif
                     for (uint32_t c = 0; c < ncols; ++c) {
                         const uint32_t gc = col_in_bank + c;
+#ifdef STRATA_PAIR_DN_CODES
+                        for (uint32_t h = 0; h < N_FULL32; h += 2u) {
+                            cb_reserve_back(cb_code, 6);
+                            const uint32_t dst = get_write_ptr(cb_code);
+                            for (uint32_t p = 0; p < 2u; ++p) {
+                                const uint32_t hp = h + p;
+                                const uint32_t at = dst + 3u * p * U32_TILE;
+                                const uint32_t hi = hbase + (hp * bank_cols + gc) * U32_TILE;
+                                const uint32_t lo = wbase + (2u * hp * bank_cols + gc) * U32_TILE;
+                                noc_async_read(get_noc_addr_from_bank_id<true>(bank, hi), at, U32_TILE, noc_index, vc);
+                                noc_async_read(get_noc_addr_from_bank_id<true>(bank, lo), at + U32_TILE, U32_TILE, noc_index, vc);
+                                noc_async_read(get_noc_addr_from_bank_id<true>(bank, lo + bank_cols * U32_TILE),
+                                               at + 2u * U32_TILE, U32_TILE, noc_index, vc);
+                            }
+                            noc_async_read_barrier();
+                            strata::store_done(dst + 5u * U32_TILE);
+                            cb_push_back(cb_code, 6);
+                        }
+#else
                         for (uint32_t h = 0; h < N_FULL32; ++h) {
                             cb_reserve_back(cb_code, 3);
                             const uint32_t dst = get_write_ptr(cb_code);
@@ -776,6 +833,7 @@ void kernel_main() {
                             noc_async_read_barrier();
                             cb_push_back(cb_code, 3);
                         }
+#endif
                     }
                 }
             }
@@ -1979,6 +2037,23 @@ void kernel_main() {
             sm_ops::pop(cb_xs, IT);
 
 #if !defined(STRATA_DN_STAGE)
+            smdn_c::accum_ds(ncols, has_strata);
+            has_strata = true;
+#endif
+#if defined(STRATA_GLIM_NATIVE)
+        } else if (codec == CODEC_S2K || codec == CODEC_S3K) {
+            cb_wait_front(cb_xs, IT);
+            cb_reserve_back(cb_d, ncols);
+            reconfig_data_format(cb_wu, cb_xs);
+            pack_reconfig_data_format(cb_d);
+            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+            for (uint32_t c = 0; c < ncols; ++c) {
+                smdn_c::matmul_wu<IT, 16u>(0, c, false);
+                smdn_c::matmul_wu<IT, 16u>(16, c, true);
+                smdn_c::matmul_wu<IT, 8u>(32, c, true);
+            }
+            cb_push_back(cb_d, ncols);
+            sm_ops::pop(cb_xs, IT);
             smdn_c::accum_ds(ncols, has_strata);
             has_strata = true;
 #endif

@@ -18,7 +18,11 @@ constexpr uint32_t DT = 16u;       // head_dim / 32 = 512 / 32
 constexpr uint32_t RT = 2u;        // rope_dim / 32 = 64 / 32
 constexpr uint32_t ROPE_T0 = 14u;  // trailing-64 starts at tile 14 (dim 448)
 
-// Circular buffer indices (28 CBs, strictly 1 producer and 1 consumer per CB).
+// Circular buffer indices (28 base CBs plus two optional counts, strictly 1 producer and 1 consumer per CB).
+#ifdef STRATA_LIVE_RATE
+constexpr uint32_t cb_count_c = 28u;
+constexpr uint32_t cb_count_w = 29u;
+#endif
 constexpr uint32_t cb_q = 0u;             // 16 BF16: rotated Q (rows 0..H_PER-1)
 constexpr uint32_t cb_kv = 1u;            // 32 BF16: double-buffered KV block (2 * 16 tiles)
 constexpr uint32_t cb_kt = 2u;            // 16 BF16: transposed K_b^T
@@ -107,7 +111,9 @@ void kernel_main() {
     constexpr uint32_t H_PER = get_compile_time_arg_val(0);
     constexpr uint32_t W_TILES = get_compile_time_arg_val(1);
     constexpr uint32_t C_TILES = get_compile_time_arg_val(2);
+#ifndef STRATA_LIVE_RATE
     constexpr uint32_t TOTAL_TILES = W_TILES + C_TILES;
+#endif
 
     constexpr auto qb_args = TensorAccessorArgs<3>();
     constexpr auto kv_args = TensorAccessorArgs<qb_args.next_compile_time_args_offset()>();
@@ -159,7 +165,8 @@ void kernel_main() {
     //   [320..447]   sin_rm[pos] (128 B)
     //   [448..575]   mask row staging (128 B: face0 at +0, face1 at +64)
     //   [576..1599]  kv_rot compact (16 * 64 = 1024 B: tile tc face0 at +tc*64, face1 at +tc*64+32)
-    //   [1600..3647] row0 read staging (16 * 128 = 2048 B) / kv_rot_out staging tile (2048 B)
+    //   [1600..3647] row0 read staging (16 * 128 = 2048 B)
+    //   [1600..7743] up to three zero-padded tiles for kv_rot_out
     cb_reserve_back(cb_rscr, 1);
     const uint32_t scr = get_write_ptr(cb_rscr);
     const uint32_t word_scr = scr;
@@ -171,6 +178,21 @@ void kernel_main() {
 
     // 1. Read dynamic per-token position, window start, and current cache row.
     const uint32_t pos = ds_attn::read_word(pos_acc, 0u, 0u, word_scr, 4u);
+#ifdef STRATA_LIVE_RATE
+    // Drop only whole, causally invisible suffix blocks. Keep the index mask
+    // and the final partial block. Every role must finish on the same block.
+    const uint32_t filled = ((pos + 1u) / STRATA_LIVE_RATE + 31u) / 32u;
+    const uint32_t TOTAL_TILES = W_TILES + (filled < C_TILES ? filled : C_TILES);
+    cb_reserve_back(cb_count_c, 1);
+    cb_reserve_back(cb_count_w, 1);
+    const uint32_t cc = get_write_ptr(cb_count_c);
+    const uint32_t cw = get_write_ptr(cb_count_w);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cc) = TOTAL_TILES;
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cw) = TOTAL_TILES;
+    strata::store_done(cw);
+    cb_push_back(cb_count_c, 1);
+    cb_push_back(cb_count_w, 1);
+#endif
     const uint32_t first_row = ds_attn::read_word(first_acc, 0u, 8u, word_scr, 16u);
     const int32_t kv_row = static_cast<int32_t>(ds_attn::read_word(kvrow_acc, 0u, 0u, word_scr, 4u));
     const uint32_t first_tr = first_row >> 5u;
@@ -351,6 +373,21 @@ void kernel_main() {
 
     // 6. Core 0 writes rotated kv_rot [1, 1, 1, 512] for the separate paged_update_cache write_row op.
     if (write_kv_rot != 0u) {
+#ifdef STRATA_SINGLE_HEAD_IO
+        constexpr uint32_t batch = 3u;
+        ds_attn::zero_l1(z, row_stage, batch * BF_TILE);
+        noc_async_read_barrier();
+        for (uint32_t tc = 0u; tc < DT; ++tc) {
+            const uint32_t dst = row_stage + (tc % batch) * BF_TILE;
+            ds_attn::copy32(dst, kv_rot_l1 + tc * 64u);
+            ds_attn::copy32(dst + 512u, kv_rot_l1 + tc * 64u + 32u);
+            strata::store_done(dst + 540u);
+            noc_async_write_page(tc, kvrot_acc, dst);
+            if ((tc + 1u) % batch == 0u || tc + 1u == DT) {
+                noc_async_write_barrier();
+            }
+        }
+#else
         ds_attn::zero_l1(z, row_stage, BF_TILE);
         noc_async_read_barrier();
         for (uint32_t tc = 0u; tc < DT; ++tc) {
@@ -360,6 +397,7 @@ void kernel_main() {
             noc_async_write_page(tc, kvrot_acc, row_stage);
             noc_async_write_barrier();
         }
+#endif
     }
 }
 
@@ -425,10 +463,17 @@ ALWI void zero_tiny_exp_full(uint32_t idst) {
 }  // namespace ds_comp
 
 void kernel_main() {
+#ifndef STRATA_LIVE_RATE
     constexpr uint32_t TOTAL_TILES = get_compile_time_arg_val(0);
+#endif
     constexpr uint32_t SCALE_BITS = get_compile_time_arg_val(1);
 
     compute_kernel_hw_startup(cb_fwd_x, cb_cos, cb_fwd_rope_out);
+#ifdef STRATA_LIVE_RATE
+    cb_wait_front(cb_count_c, 1);
+    const uint32_t TOTAL_TILES = read_tile_value(cb_count_c, 0, 0);
+    cb_pop_front(cb_count_c, 1);
+#endif
 
     // 1. Forward trailing-64 interleaved RoPE: x * cos + (x @ J_64) * sin (tiles 14..15).
     cb_wait_front(cb_cos, RT);
@@ -741,7 +786,13 @@ FORCE_INLINE int32_t f32_bits_to_ord(uint32_t u) {
 
 void kernel_main() {
     constexpr uint32_t H_PER = get_compile_time_arg_val(0);
+#ifdef STRATA_LIVE_RATE
+    cb_wait_front(cb_count_w, 1);
+    const uint32_t TOTAL_TILES = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_count_w));
+    cb_pop_front(cb_count_w, 1);
+#else
     constexpr uint32_t TOTAL_TILES = get_compile_time_arg_val(1);
+#endif
     constexpr auto sink_args = TensorAccessorArgs<2>();
     constexpr auto out_args = TensorAccessorArgs<sink_args.next_compile_time_args_offset()>();
 
@@ -755,12 +806,17 @@ void kernel_main() {
     const auto out_acc = TensorAccessor(out_args, out_addr, BF_TILE);
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
 
-    // Scratch inside cb_wscr (4096 B):
+    // Scratch inside cb_wscr (4096 B base, 16384 B with batched writes):
     //   [0..2047]    out_stage (1 zeroed BF16 tile for output page writes)
     //   [2048..2175] sink word read scratch (128 B)
     cb_reserve_back(cb_wscr, 1);
     const uint32_t wscr = get_write_ptr(cb_wscr);
+#if defined(STRATA_LIVE_RATE) || defined(STRATA_SINGLE_HEAD_IO)
+    // The sink read finishes before we clear and reuse its scratch.
+    uint32_t out_stage = wscr;
+#else
     const uint32_t out_stage = wscr;
+#endif
     const uint32_t sink_scr = wscr + BF_TILE;
 
     // 1. Read per-head sink scalars from sinks_dev [1, H_loc, 1, 1] BF16 TILE (page h0 + r, offset 0).
@@ -854,7 +910,11 @@ void kernel_main() {
     cb_reserve_back(cb_invz, 1);
     const uint32_t iz_ptr = get_write_ptr(cb_invz);
     ds_attn::zero_l1(z, iz_ptr, FP32_TILE);
+#if defined(STRATA_LIVE_RATE) || defined(STRATA_SINGLE_HEAD_IO)
+    ds_attn::zero_l1(z, out_stage, 8u * BF_TILE);
+#else
     ds_attn::zero_l1(z, out_stage, BF_TILE);
+#endif
     noc_async_read_barrier();
 
     volatile tt_l1_ptr uint32_t* iz_u = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(iz_ptr);
@@ -911,7 +971,15 @@ void kernel_main() {
             ds_attn::copy32(out_stage + 512u, src_t + 512u + off);
             strata::store_done(out_stage + 540u);
             noc_async_write_page(head_base + tc, out_acc, out_stage);
+#if defined(STRATA_LIVE_RATE) || defined(STRATA_SINGLE_HEAD_IO)
+            out_stage += BF_TILE;
+            if (out_stage == wscr + 8u * BF_TILE) {
+                noc_async_write_barrier();
+                out_stage = wscr;
+            }
+#else
             noc_async_write_barrier();
+#endif
         }
     }
     cb_pop_front(cb_out, DT);
@@ -929,9 +997,21 @@ void kernel_main() {
             ds_attn::copy32(out_stage + 512u, src_t + 512u + off);
             strata::store_done(out_stage + 540u);
             noc_async_write_page(head_base + ROPE_T0 + k, out_acc, out_stage);
+#if defined(STRATA_LIVE_RATE) || defined(STRATA_SINGLE_HEAD_IO)
+            out_stage += BF_TILE;
+            if (out_stage == wscr + 8u * BF_TILE) {
+                noc_async_write_barrier();
+                out_stage = wscr;
+            }
+#else
             noc_async_write_barrier();
+#endif
         }
     }
+#if defined(STRATA_LIVE_RATE) || defined(STRATA_SINGLE_HEAD_IO)
+    // DT is 16, so the last packet always closes a batch.
+    static_assert(DT % 8u == 0u);
+#endif
     cb_pop_front(cb_inv_rope_out, RT);
 }
 #endif

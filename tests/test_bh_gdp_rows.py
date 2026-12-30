@@ -104,6 +104,9 @@ def test_recurrence_state_and_output(monkeypatch):
     monkeypatch.setattr(bh_gdp_rows, "split", split)
     monkeypatch.setattr(bh_gdp_l1, "recurrence", stripe)
     monkeypatch.setenv("STRATA_TILE_GDP", "1")
+    monkeypatch.setenv("STRATA_HEAD_RMS", "0")
+    monkeypatch.setenv("STRATA_NEMO_GDP_PREP", "0")
+    monkeypatch.setenv("STRATA_NEMO_QK_L2", "0")
     rng = np.random.default_rng(7)
     def sample(*shape):
         return rng.standard_normal(shape, dtype=np.float32).view(Array)
