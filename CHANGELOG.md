@@ -5,7 +5,7 @@
 
 ## v0.1.7
 
-- Decode NemoChonk-Flash on four chips in 38.8 ms per token, down from 56.1.
+- Decode NemoChonk-Flash on four chips at 25.3 tokens per second, up from 17.7.
   The recurrence reads its operands in one program and stays in L1, convolution
   and projection splits are fused, the router scores and selects in one kernel,
   expert down products are split, unpacked and prefetched, and residual reads are
@@ -14,7 +14,7 @@
   `STRATA_NEMO_DN_UNPACK`, `STRATA_NEMO_DN_PREFETCH` and `STRATA_NEMO_WIDE_PACK`
   turn a single change off with `0`. `STRATA_NEMO_GDP_CONV` and `STRATA_NEMO_WIDE_PACK` round differently,
   so some greedy tokens change.
-- Decode INTELLECT-4 on four chips in 46.8 ms per token, down from 98.3. Stream
+- Decode INTELLECT-4 on four chips at 21.1 tokens per second, up from 10.2. Stream
   mixing, sink attention, compression and routing run in fused kernels, and
   prompts are read as before. It rounds differently, so some greedy tokens change.
   `STRATA_I4_FAST=0` before loading goes back.

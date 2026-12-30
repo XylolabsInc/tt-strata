@@ -64,12 +64,16 @@ Changes per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Results
 
-TT-QuietBox 2, four Blackhole p300c chips on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, batch 1, MTP off. Decode generates 128 tokens near the start of the context (d0) or at positions 4,096 to 4,223 (d4096). For d4096 the run prefills a short prompt and moves the position forward. Energy comes from the chips' `hwmon` power sensors, summed over all four and read at 4 Hz, at the stock 125 W per-chip limit unless the row names another. Both rows ran with the [decode options](#decode-options) below.
+TT-QuietBox 2, four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, tt-strata v0.1.7, traced decode, one user, MTP off, host CPU boost off, 30 December 2026. The prompt has 512 tokens of English prose. Decode generates 128 tokens near the start of the context (d0) or behind position 4,096 (d4096). Power and energy come from the chips' `hwmon` sensors, summed over all four and read at 4 Hz. All rows ran with the [decode options](#decode-options) below.
 
-| Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | J/token d0 |
-|---|---:|---|---:|---:|---:|---:|---:|
-| NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8 from MXFP4 | 24.96 | 552.17 | 33.33 | 28.06 | 5.06 |
-| NemoChonk-Flash-422B-A24B-Preview, 180 W per chip | 422B | S2_K, S3_K, calibrated, split over the chips | 31.31 | 217.76 | 17.69 | 15.53 | 10.18 |
+| Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | W | J/token d0 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.8-Flash-Next | 125B | BFP4, calibrated | 25.58 | 452.7 | 63.05 | 62.16 | 183.0 | 2.90 |
+| NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8 from MXFP4 | 24.96 | 550.5 | 33.18 | 27.01 | 164.2 | 4.95 |
+| hydra-1-flash | 321B | S2_K, S3_K, calibrated | 30.41 | 210.9 | 27.73 | 27.34 | 195.1 | 7.04 |
+| NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K, S3_K, calibrated, split over the chips | 31.32 | 202.6 | 25.31 | 19.92 | 189.8 | 7.50 |
+| INTELLECT-4 | 284B | S2_K, S3_K, calibrated | 29.24 | 274.2 | 21.09 | - | 182.5 | 8.65 |
+| Muse-Glimmer-1.5-30B | 30B | dense, S3_K, calibrated | 6.12 | 203.7 | 16.31 | - | 193.2 | 11.85 |
 
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
 DeepSeek can record again as the compressed cache grows during a long answer. Use `--no-trace` for eager decode.
@@ -110,7 +114,7 @@ NemoChonk-Flash splits every expert over the four chips, so all four work on eac
 |---|---|---|---|
 | Ling-3.2-air | `transcode_ling32_strata` | `ling32_runner` | none |
 | Ling-3.2-flash | `pack_ling32_flash` | `ling32_flash_runner` | none |
-| Qwen3.8-Flash-Next | `pack_qwen38_full` | `qwen38_runner` | none |
+| Qwen3.8-Flash-Next | `pack_qwen38_full` | `qwen38_runner` | [bundle](https://huggingface.co/Xylolabs/Qwen3.8-Flash-Next-Strata-tt-model) |
 | GLM-5.3-Flash | `pack_glm53_mckp` | `glm53_runner` | none |
 | hydra-1-flash | `pack_glm53_mckp` | `glm53_runner` | [bundle](https://huggingface.co/Xylolabs/hydra-1-flash-Strata-tt-model) |
 | Mistral 5 Flash Preview (NemoChonk-Flash-422B-A24B-Preview) | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile balanced` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
