@@ -12,7 +12,7 @@
   packed for RMSNorm. `STRATA_NEMO_GDP_ROWS`, `STRATA_NEMO_GDP_L1`,
   `STRATA_NEMO_GDP_CONV`, `STRATA_NEMO_ROUTER`, `STRATA_NEMO_DN_PAIR`,
   `STRATA_NEMO_DN_UNPACK`, `STRATA_NEMO_DN_PREFETCH` and `STRATA_NEMO_WIDE_PACK`
-  turn a single change off with `0`. `GDP_CONV` and `WIDE_PACK` round differently,
+  turn a single change off with `0`. `STRATA_NEMO_GDP_CONV` and `STRATA_NEMO_WIDE_PACK` round differently,
   so some greedy tokens change.
 - Decode INTELLECT-4 on four chips in 46.8 ms per token, down from 98.3. Stream
   mixing, sink attention, compression and routing run in fused kernels, and

@@ -116,8 +116,8 @@ NemoChonk-Flash splits every expert over the four chips, so all four work on eac
 | Mistral 5 Flash Preview (NemoChonk-Flash-422B-A24B-Preview) | `pack_nemochonk_flash` | `nemochonk_runner --trunk-profile balanced` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Strata-tt-model) |
 | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview) | `pack_nemochonk_nano` | `nemochonk_runner --trunk-profile bf16 --lm-head-fmt bf16` | [bundle](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-tt-model) |
 | DeepSeek-V4.1-Flash-1214 | `pack_deepseek_v41` | `deepseek_v41_runner` | none |
-| INTELLECT-4 | `pack_intellect4` | `intellect4_runner` | none |
-| Muse-Glimmer-1.5-30B | `pack_muse_glimmer` | `glimmer_runner` | [4-bit bundle](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-tt-model) for `tensix-runner` |
+| INTELLECT-4 | `pack_intellect4` | `intellect4_runner` | [bundle](https://huggingface.co/Xylolabs/INTELLECT-4-Strata-tt-model) |
+| Muse-Glimmer-1.5-30B | `pack_muse_glimmer` | `glimmer_runner` | [bundle](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-Strata-tt-model) |
 | Ten more models | `tt-strata-wave2-pack --model NAME` | `tt-strata-wave2-run --model NAME` | none |
 
 Each bundle ships `install.sh` and `run.sh`. For the last row, `--help` lists the ten model names.
@@ -165,6 +165,7 @@ or the BFP8 pack of Nano.
 
 - [Strata collection](https://huggingface.co/collections/Xylolabs/strata-quants-6b13c94c33d79537dc9e2c7d) on Hugging Face
 - Kernel Hub: [strata-moe-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/strata-moe-Tenstorrent-Tensix), [sinkhorn-mhc-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/sinkhorn-mhc-Tenstorrent-Tensix), [gdn-gates-sfpu-Tenstorrent-Tensix](https://huggingface.co/kernels/Xylolabs/gdn-gates-sfpu-Tenstorrent-Tensix)
+- The `.strata` container and its block codecs follow the file format of [Strata](https://github.com/Niko1221/Strata) by Niko1221 and the Strata contributors.
 - `.strata` checkpoints: [Qwen4-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen4-35B-A3B-Strata), [Qwen3.6-35B-A3B-Strata](https://huggingface.co/Xylolabs/Qwen3.6-35B-A3B-Strata)
 - [Xylolabs](https://xylolabs.com)
 
