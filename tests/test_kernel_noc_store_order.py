@@ -176,6 +176,9 @@ EXCEPTIONS = {
         "noc_async_write(stage+256,tile+256,256)",
         "noc_async_write(stage+768,tile+768,1280)",
     )),),
+    "bh_glimmer_norm_data.cpp": (
+        (PACKER, ("noc_async_write_page(first/32u,x,get_read_ptr(cb_out_x))",)),
+    ),
     "bh_nemo_wide_writer.cpp": ((PACKER, ("noc_async_write(src,dst,32)", "noc_async_write(src+512,dst+512,32)")),),
     "bh_dn_reduce_writer.cpp": ((PACKER, ("noc_async_write_page(col,y,get_read_ptr(16))",)),),
     "bh_dn_stage_writer.cpp": (

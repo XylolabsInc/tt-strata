@@ -30,6 +30,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     if constexpr (dram) {
+        invalidate_l1_cache();
         for (uint32_t off = 0; off < 2048u; off += 64u) {
             const auto* src = reinterpret_cast<const tt_l1_ptr uint32_t*>(dst + 2048u + off);
             auto* out_row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + 32u + off);

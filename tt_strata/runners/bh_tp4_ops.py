@@ -88,7 +88,7 @@ class _FLWeight:
         self.sharded_col = bool(sharded_col)
 
 
-def _fl_layout(dev, n_loc: int, k_loc: int, fmt: str, *, glu: bool = False, force: bool = False):
+def _fl_layout(dev, n_loc: int, k_loc: int, fmt: str, *, glu: bool = False, force: bool = False, tight: bool = False):
     if ((not force) and (not _use_fl())) or fmt not in ("bfp4", "bfp8", "bf16"):
         return None
     if n_loc <= 0 or k_loc <= 0 or (k_loc % TILE != 0):
@@ -119,9 +119,10 @@ def _fl_layout(dev, n_loc: int, k_loc: int, fmt: str, *, glu: bool = False, forc
     else:
         sbw = 1 if nt_per_bank <= 3 else (2 if nt_per_bank <= 12 else 4)
 
-    if sbw == 4 and nt_per_bank % 4 == 2 and os.environ.get("STRATA_FL_TIGHT", "0") == "1":
+    if sbw == 4 and nt_per_bank % 4 == 2 and (tight or os.environ.get("STRATA_FL_TIGHT", "0") == "1"):
         # Blocks of two tiles need no padding here; blocks of four do.
-        path_in_use("STRATA_FL_TIGHT")
+        if not tight:
+            path_in_use("STRATA_FL_TIGHT")
         sbw = 2
     bank_nsb = math.ceil(nt_per_bank / sbw)
     return banks, sbw, bank_nsb
@@ -137,11 +138,12 @@ def _pack_fl_ranks(
     replicated: bool = False,
     sharded_col: bool = False,
     force: bool = False,
+    tight: bool = False,
 ):
     """Pack per-rank [n_loc, k_loc] tensors into Wave-5 fast_linear format preserving (1, chips) mesh topology."""
     n_loc, k_loc = int(w_ranks[0].shape[0]), int(w_ranks[0].shape[1])
     glu = glu_up_ranks is not None
-    layout = _fl_layout(dev, n_loc, k_loc, fmt, glu=glu, force=force)
+    layout = _fl_layout(dev, n_loc, k_loc, fmt, glu=glu, force=force, tight=tight)
     if layout is None:
         return None
     banks, sbw, bank_nsb = layout
@@ -538,7 +540,7 @@ def sharded_col_fused_matrix(dev, w_list: list[torch.Tensor], fmt: str, chips: i
     return t, loc_widths
 
 
-def sharded_row_matrix(dev, w: torch.Tensor, fmt: str, chips: int, *, force_fl: bool = False):
+def sharded_row_matrix(dev, w: torch.Tensor, fmt: str, chips: int, *, force_fl: bool = False, tight: bool = False):
     """Row-parallel [out, in] -> [out, in // chips] per chip (shards K dim across chips!)."""
     import ttnn
     from tensix_runner import weights
@@ -548,7 +550,7 @@ def sharded_row_matrix(dev, w: torch.Tensor, fmt: str, chips: int, *, force_fl: 
     k_loc = int(w.shape[1]) // chips
     w_ranks = [w[:, r * k_loc : (r + 1) * k_loc].contiguous() for r in range(chips)]
     if force_fl or not (os.environ.get("STRATA_SMALL_K_STOCK", "0") == "1" and k_loc <= 1024 and fmt == "bfp8"):
-        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=False, sharded_col=False, force=force_fl)
+        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=False, sharded_col=False, force=force_fl, tight=tight)
         if flw is not None:
             return flw
     wt_ranks = [wr.T.contiguous() for wr in w_ranks]

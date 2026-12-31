@@ -25,6 +25,7 @@ PACKER_FILES = {
     "bh_nemo_qk_l2_compute.cpp",
     "nemo_qkvg_compute.cpp",
     "bh_gdp_step_compute.cpp",
+    "bh_glimmer_norm_compute.cpp",
     "bh_glm53_stream_prepare_compute.cpp",
     "bh_kda_1pass_compute.cpp",
     "bh_kda_gnorm_compute.cpp",
@@ -353,6 +354,15 @@ EXCEPTIONS = {
     "bh_nemo_router_down_writer.cpp": ((NOC, ("cb_push_back(0,16)",)),),
     "bh_nemo_proj_reader.cpp": ((NOC, ("cb_push_back(1,n*16)",)),),
     "bh_nemo_dsa_writer.cpp": ((NOC, ("cb_push_back(0,16)",)),),
+    "bh_glimmer_norm_data.cpp": (
+        (NOC, (
+            "cb_push_back(cb_y01,2*np)",
+            "cb_push_back(cb_res,np)",
+            "cb_push_back(cb_y23,2*np)",
+            "cb_push_back(cb_post,np)",
+            "cb_push_back(cb_pre,1)",
+        )),
+    ),
     "bh_nemo_rms_reader.cpp": ((NOC, ("cb_push_back(0,6)", "cb_push_back(1,1)")),),
     "bh_dn_reduce_reader.cpp": ((NOC, ("cb_push_back(6,10)", "cb_push_back(7,10)")),),
     "bh_wide_read_norm_data.cpp": (

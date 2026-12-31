@@ -5,7 +5,7 @@
 import os
 import sys
 
-__version__ = "0.1.9"
+__version__ = "0.1.10"
 
 # The kernels expect Blackhole's L1 data cache off, TT-NN's default. TT-Metal turns it on for TT_METAL_ENABLE_L1_DATA_CACHE_*,
 # so these are removed here, before TT-NN is loaded.

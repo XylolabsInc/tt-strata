@@ -27,6 +27,7 @@ from pathlib import Path
 
 import torch
 
+from tt_strata.kernels._source import path_in_use
 from tt_strata.kernels.upload_check import checks_uploads
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths
@@ -182,7 +183,27 @@ def _glim(option: str, chips: int) -> bool:
     return os.environ.get("STRATA_GLIM_" + option, GLIMMER_DECODE_DEFAULT if chips == 4 else "0") == "1"
 
 
+def _pack_norm_weight(dev, weight, chips, *, offset):
+    gamma = (weight.float().reshape(-1) + offset).to(torch.bfloat16)
+    padded = torch.nn.functional.pad(gamma, (0, -gamma.numel() % (TILE * TILE)))
+    tiles = padded.reshape(-1, TILE, TILE).transpose(0, 1)
+    return _to_dev_rep(dev, tiles.reshape(1, 1, TILE, -1).contiguous(), chips)
+
+
+def _qkvg_ranks(wq, wk, wv, wg, chips, kv_slices, head_dim):
+    """Put Q/K/V first so the existing decode head splitter can consume a single slice."""
+    q_ranks, g_ranks = wq.chunk(chips), wg.chunk(chips)
+    # Match the stock TP4 KV upload's BF16 conversion. Q/G keep their source dtype.
+    k, v = wk.to(torch.bfloat16), wv.to(torch.bfloat16)
+    return [
+        torch.cat((q_ranks[r], k[a * head_dim:b * head_dim], v[a * head_dim:b * head_dim], g_ranks[r]))
+        for r, (a, b) in enumerate(kv_slices)
+    ]
+
+
 class BlackholeGlimmerAttention:
+    attn_fast = False  # set from STRATA_GLIM_* in __init__
+
     def __init__(
         self,
         dev,
@@ -241,6 +262,21 @@ class BlackholeGlimmerAttention:
             self.w_k = tp4.replicated_matrix(dev, wk, attn_fmt, 1)
             self.w_v = tp4.replicated_matrix(dev, wv, attn_fmt, 1)
         self.w_o = tp4.sharded_row_matrix(dev, wo, attn_fmt, chips)
+        fits = (chips, self.H, self.H_loc, self.local_kv_heads, self.D, attn_fmt) == (4, 6656, 8, 1, 128, "bfp8")
+        self.attn_fast = _glim("ATTN_FAST", chips) and fits
+        if not fits and os.environ.get("STRATA_GLIM_ATTN_FAST") == "1":
+            raise ValueError("STRATA_GLIM_ATTN_FAST requires Glimmer BFP8 TP4 attention")
+        if self.attn_fast:
+            _paths.ensure_kernels_on_path("attention")
+            from prep import gated_join
+
+            self.gated_join = gated_join
+            self.w_qkvg = tp4.sharded_col_ranks(
+                dev, _qkvg_ranks(wq, wk, wv, wg, chips, kv_slices, self.D), attn_fmt, chips, force_fl=True,
+            )
+            self.w_o_fast = tp4.sharded_row_matrix(dev, wo, attn_fmt, chips, force_fl=True, tight=True)
+            if not all(isinstance(w, tp4._FLWeight) for w in (self.w_qkvg, self.w_o_fast)):
+                raise RuntimeError("STRATA_GLIM_ATTN_FAST requires fast_linear weight packing")
         self.kv = PagedKV(dev, self.local_kv_heads, self.D, max_seq)
 
     def reset(self) -> None:
@@ -325,21 +361,28 @@ class BlackholeGlimmerAttention:
         ttnn.deallocate(gated)
         return tp4.reduce_sum_mesh(y_part, self.chips) if self.chips > 1 else y_part
 
-    def decode(self, x_row, cur_pos_i32, cos_dec, sin_dec, mcs: dict):
+    def decode(self, x_row, cur_pos_i32, cos_dec, sin_dec, mcs: dict, *, defer_reduce: bool = False):
         import ttnn
         from tensix_runner import ops
+        from tt_strata.kernels import bh_fast_aux as fa, strata_moe as sm
         from . import bh_tp4_ops as tp4
 
         fid = ops.fidelity_for(self.fmt)
         x1 = ops.rows(x_row, 1)
-        q_flat = tp4.local_linear(x1, self.w_q, fid, mc=ttnn.L1_MEMORY_CONFIG)
-        g_flat = tp4.local_linear(x1, self.w_g, fid, mc=ttnn.L1_MEMORY_CONFIG)
-        k_flat = tp4.local_linear(x1, self.w_k, fid, mc=ttnn.L1_MEMORY_CONFIG)
-        v_flat = tp4.local_linear(x1, self.w_v, fid, mc=ttnn.L1_MEMORY_CONFIG)
-        qkv = ttnn.concat([q_flat, k_flat, v_flat], dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
-        ttnn.deallocate(q_flat)
-        ttnn.deallocate(k_flat)
-        ttnn.deallocate(v_flat)
+        fast = self.attn_fast
+        if fast:
+            raw = tp4.local_linear(x1, self.w_qkvg, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            qkv_width = self.q_loc + 2 * self.local_kv_heads * self.D
+            qkv = ttnn.slice(raw, [0, 0, 0, 0], [1, 1, 1, qkv_width], memory_config=ttnn.L1_MEMORY_CONFIG)
+        else:
+            q_flat = tp4.local_linear(x1, self.w_q, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            g_flat = tp4.local_linear(x1, self.w_g, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            k_flat = tp4.local_linear(x1, self.w_k, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            v_flat = tp4.local_linear(x1, self.w_v, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            qkv = ttnn.concat([q_flat, k_flat, v_flat], dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(q_flat)
+            ttnn.deallocate(k_flat)
+            ttnn.deallocate(v_flat)
 
         w_tot = int(qkv.shape[-1])
         qkv = ttnn.reshape(qkv, (1, 1, 1, w_tot), (1, 1, TILE, w_tot))
@@ -368,6 +411,23 @@ class BlackholeGlimmerAttention:
         a = self.kv.attend(q, cur_pos_i32, self.scale, ops.compute_config("hifi4", matmul=True, device=self.dev), 1, self.window)
         ttnn.deallocate(q)
 
+        if fast:
+            gated = self.gated_join(
+                a, raw, heads=self.H_loc, head_dim=self.D, gate_mode="vector", gate_offset=qkv_width // TILE,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(a)
+            ttnn.deallocate(raw)
+            packed = tp4.local_linear_packed(ops.rows(gated, 1), self.w_o_fast, fid)
+            ttnn.deallocate(gated)
+            path_in_use("STRATA_GLIM_ATTN_FAST")
+            if defer_reduce:
+                return packed
+            gathered = sm.all_gather_mesh(packed, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
+            y = fa.reduce4(gathered, cores=24, memory_config=ttnn.DRAM_MEMORY_CONFIG, packed_width=self.H)
+            ttnn.deallocate(gathered)
+            return y
+
         a_sh = _to_mc_consume(a, mcs["sdpa_out"])
         o_sh = ttnn.experimental.nlp_concat_heads_decode(a_sh, num_heads=self.H_loc)
         ttnn.deallocate(a_sh)
@@ -382,6 +442,10 @@ class BlackholeGlimmerAttention:
 
         y_part = tp4.local_linear(gated, self.w_o, fid, mc=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(gated)
+        if defer_reduce:
+            packed = fa.pack_decode_row(ops.rows(y_part, 1))
+            ttnn.deallocate(y_part)
+            return packed
         y = tp4.reduce_sum_mesh(
             y_part, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG, pack_row=_glim("PACK", self.chips)
         ) if self.chips > 1 else y_part
@@ -415,7 +479,7 @@ class BlackholeGlimmerStrataMLP:
             glimmer_native=tuple(part for part in ("gu", "dn") if _glim(part.upper() + "_NATIVE", chips)),
         )
 
-    def forward_row(self, x_row):
+    def forward_row(self, x_row, *, defer_reduce: bool = False):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
 
@@ -447,9 +511,15 @@ class BlackholeGlimmerStrataMLP:
             self.E,
             self.h128,
             act_mode="swiglu",
-            reduce=not packed,
+            reduce=not (packed or defer_reduce),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        if defer_reduce:
+            from tt_strata.kernels import bh_fast_aux as fa
+
+            local = fa.pack_decode_row(out)
+            ttnn.deallocate(out)
+            return local
         if packed:
             return sm.reduce_sum_mesh(out, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG, pack_row=True)
         return out
@@ -510,6 +580,8 @@ class BlackholeGlimmerStrataMLP:
 
 
 class GlimmerStrataHost:
+    fused_norm = False  # set from STRATA_GLIM_* in __init__
+
     @checks_uploads
     def __init__(
         self,
@@ -552,6 +624,10 @@ class GlimmerStrataHost:
         self._trace_failed = False
         self._trace_replays = 0
 
+        fused_norm = self.fused_norm = _glim("TP4_POST_PRE", chips)
+        if fused_norm and (chips != 4 or self.H != 6656 or self.n_layers == 0):
+            raise ValueError("STRATA_GLIM_TP4_POST_PRE requires a Glimmer TP4 mesh with hidden size 6656")
+
         t0 = time.perf_counter()
         self.embed_w = ttnn.as_tensor(
             store.get_global("embed_tokens.weight").to(torch.bfloat16).contiguous(),
@@ -561,7 +637,10 @@ class GlimmerStrataHost:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **tp4.rep_kw(dev, chips),
         )
-        self.final_norm_w = ops.norm_weight(dev, store.get_global("norm.weight"), offset=0.0)
+        final_norm = store.get_global("norm.weight")
+        self.final_norm_w = ops.norm_weight(dev, final_norm, offset=0.0)
+        if fused_norm:
+            self.final_norm_packed = _pack_norm_weight(dev, final_norm, chips, offset=0.0)
         lm_w = store.get_global("lm_head.weight")
         align_v = TILE * max(chips, 1)
         v_pad = ((self.vocab + align_v - 1) // align_v) * align_v
@@ -607,11 +686,18 @@ class GlimmerStrataHost:
 
         self.layers = []
         for l in range(self.n_layers):
-            self.layers.append({
-                "in_norm": ops.norm_weight(dev, store.get_layer(l, "input_layernorm.weight"), offset=1.0),
-                "post_attn_norm": ops.norm_weight(dev, store.get_layer(l, "post_attention_layernorm.weight"), offset=1.0),
-                "pre_ffn_norm": ops.norm_weight(dev, store.get_layer(l, "pre_feedforward_layernorm.weight"), offset=1.0),
-                "post_ffn_norm": ops.norm_weight(dev, store.get_layer(l, "post_feedforward_layernorm.weight"), offset=1.0),
+            layer = {}
+            for name, key in (
+                ("in_norm", "input_layernorm.weight"),
+                ("post_attn_norm", "post_attention_layernorm.weight"),
+                ("pre_ffn_norm", "pre_feedforward_layernorm.weight"),
+                ("post_ffn_norm", "post_feedforward_layernorm.weight"),
+            ):
+                gamma = store.get_layer(l, key)
+                layer[name] = ops.norm_weight(dev, gamma, offset=1.0)
+                if fused_norm and (name != "in_norm" or l > 0):
+                    layer[name + "_packed"] = _pack_norm_weight(dev, gamma, chips, offset=1.0)
+            layer.update({
                 "attn": BlackholeGlimmerAttention(
                     dev, chips, store, l, max_seq=max_seq, attn_fmt=attn_fmt,
                 ),
@@ -619,6 +705,7 @@ class GlimmerStrataHost:
                     dev, chips, store, l, self.h128, self.ids_const, self.w_const, prefill_mode=prefill_mode,
                 ),
             })
+            self.layers.append(layer)
             if (l + 1) % 13 == 0 or l == self.n_layers - 1:
                 print(f"[glimmer_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
@@ -658,22 +745,23 @@ class GlimmerStrataHost:
         ttnn.deallocate(e4)
         return out
 
-    def _lm_head_output(self, h_row, *, return_logits: bool = False):
+    def _lm_head_output(self, h_row, *, return_logits: bool = False, normalized: bool = False):
         import ttnn
         from . import bh_tp4_ops as tp4
 
-        hn = tp4.fast_rms_norm(h_row, self.final_norm_w, self.eps)
-        if not return_logits and os.environ.get("STRATA_FAST_HEAD", "1") != "0":
-            max16, _ = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
-            if max16 is not None:
+        hn = h_row if normalized else tp4.fast_rms_norm(h_row, self.final_norm_w, self.eps)
+        try:
+            if not return_logits and os.environ.get("STRATA_FAST_HEAD", "1") != "0":
+                max16, _ = tp4.lm_head_fast_top1(hn, self.lm_head, self.chips, fidelity="hifi4")
+                if max16 is not None:
+                    return max16, True
+            return tp4.lm_head_linear(hn, self.lm_head, self.chips, fidelity="hifi4"), False
+        finally:
+            if not normalized:
                 ttnn.deallocate(hn)
-                return max16, True
 
-        lg_dev = tp4.lm_head_linear(hn, self.lm_head, self.chips, fidelity="hifi4")
-        ttnn.deallocate(hn)
-        return lg_dev, False
-
-    def _read_lm_head(self, h_row, lg_dev, picked: bool, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+    def _read_lm_head(self, h_row, lg_dev, picked: bool, *, return_logits: bool = False,
+                      normalized: bool = False) -> tuple[int, torch.Tensor | None]:
         import ttnn
         from . import bh_tp4_ops as tp4
 
@@ -681,18 +769,18 @@ class GlimmerStrataHost:
             tok_id = tp4.read_picked_token(lg_dev, self.chips)
             if 0 <= tok_id < self.vocab:
                 return tok_id, None
-            return self._lm_head_next(h_row, return_logits=True)[0], None
+            return self._lm_head_next(h_row, return_logits=True, normalized=normalized)[0], None
         c0 = ttnn.get_device_tensors(lg_dev)[0] if self.chips > 1 else lg_dev
         lg = ttnn.to_torch(c0).float()[0, 0, 0, : self.vocab]
         lg = self.softcap * torch.tanh((lg * self.out_mult) / self.softcap)
         return int(lg.argmax().item()), (lg if return_logits else None)
 
-    def _lm_head_next(self, h_row, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
+    def _lm_head_next(self, h_row, *, return_logits: bool = False, normalized: bool = False) -> tuple[int, torch.Tensor | None]:
         import ttnn
 
-        out, picked = self._lm_head_output(h_row, return_logits=return_logits)
+        out, picked = self._lm_head_output(h_row, return_logits=return_logits, normalized=normalized)
         try:
-            return self._read_lm_head(h_row, out, picked, return_logits=return_logits)
+            return self._read_lm_head(h_row, out, picked, return_logits=return_logits, normalized=normalized)
         finally:
             ttnn.deallocate(out)
 
@@ -734,7 +822,7 @@ class GlimmerStrataHost:
         self._trace_in = self._decode_inputs(tok_id, pos_int, device=True)
         h, out, picked = self._decode_body(*self._trace_in)
         try:
-            token, _ = self._read_lm_head(h, out, picked)
+            token, _ = self._read_lm_head(h, out, picked, normalized=self.fused_norm)
         finally:
             ttnn.deallocate(out)
             ttnn.deallocate(h)
@@ -874,7 +962,7 @@ class GlimmerStrataHost:
         e = ttnn.embedding(ids, self.embed_w, layout=ttnn.TILE_LAYOUT)
         h = self._norm_embedding(e, TILE, 1)
         h = self._decode_layers(h, cur_pos_i32, pos_u32)
-        out, picked = self._lm_head_output(h, return_logits=return_logits)
+        out, picked = self._lm_head_output(h, return_logits=return_logits, normalized=self.fused_norm)
         return h, out, picked
 
     def _decode_layers(self, h, cur_pos_i32, pos_u32, *, consume_pos: bool = False):
@@ -901,16 +989,19 @@ class GlimmerStrataHost:
             ttnn.deallocate(norm)
             return result
 
-        for lay in self.layers:
-            xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
-            ao = lay["attn"].decode(xn, cur_pos_i32, cos_dec, sin_dec, self.mcs)
-            ttnn.deallocate(xn)
-            h = post(ao, lay["post_attn_norm"], h)
+        if self.fused_norm:
+            h = self._decode_fused_norm(h, cur_pos_i32, cos_dec, sin_dec)
+        else:
+            for lay in self.layers:
+                xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
+                ao = lay["attn"].decode(xn, cur_pos_i32, cos_dec, sin_dec, self.mcs)
+                ttnn.deallocate(xn)
+                h = post(ao, lay["post_attn_norm"], h)
 
-            xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
-            mo = lay["mlp"].forward_row(xm)
-            ttnn.deallocate(xm)
-            h = post(mo, lay["post_ffn_norm"], h)
+                xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
+                mo = lay["mlp"].forward_row(xm)
+                ttnn.deallocate(xm)
+                h = post(mo, lay["post_ffn_norm"], h)
 
         if consume_pos:
             ttnn.deallocate(cur_pos_i32)
@@ -918,12 +1009,43 @@ class GlimmerStrataHost:
         ttnn.deallocate(sin_dec)
         return h
 
+    def _decode_fused_norm(self, h, pos, cos, sin):
+        import ttnn
+        from tt_strata.kernels import bh_fast_aux as fa, strata_moe as sm
+        from . import bh_tp4_ops as tp4
+
+        residual = fa.pack_decode_row(h)
+        x = tp4.fast_rms_norm(h, self.layers[0]["in_norm"], self.eps)
+        ttnn.deallocate(h)
+
+        def finish_half(partial, residual, post_w, next_w):
+            gathered = sm.all_gather_mesh(partial, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
+            result = fa.reduce4_post_pre_rmsnorm(gathered, residual, post_w, next_w, self.H, self.post_eps, self.eps)
+            ttnn.deallocate(gathered)
+            ttnn.deallocate(residual)
+            path_in_use("STRATA_GLIM_TP4_POST_PRE")
+            return result
+
+        for index, layer in enumerate(self.layers):
+            partial = layer["attn"].decode(x, pos, cos, sin, self.mcs, defer_reduce=True)
+            ttnn.deallocate(x)
+            residual, x = finish_half(partial, residual, layer["post_attn_norm_packed"], layer["pre_ffn_norm_packed"])
+            partial = layer["mlp"].forward_row(x, defer_reduce=True)
+            ttnn.deallocate(x)
+            next_w = (self.layers[index + 1]["in_norm_packed"] if index + 1 < len(self.layers)
+                      else self.final_norm_packed)
+            residual, x = finish_half(partial, residual, layer["post_ffn_norm_packed"], next_w)
+        ttnn.deallocate(residual)
+        return x
+
     def _replay_decode(self, tok_id: int, pos_int: int) -> tuple[int, torch.Tensor | None]:
         import ttnn
 
         for src, dst in zip(self._decode_inputs(tok_id, pos_int, device=False), self._trace_in):
             ttnn.copy_host_to_device_tensor(src, dst, cq_id=0)
         ttnn.execute_trace(self.dev, self._trace, cq_id=0, blocking=False)
+        if self.fused_norm:
+            return self._read_lm_head(*self._trace_out, normalized=True)
         return self._read_lm_head(*self._trace_out)
 
     def decode_step(self, tok_id: int, pos_int: int, *, return_logits: bool = False) -> tuple[int, torch.Tensor | None]:
@@ -947,7 +1069,7 @@ class GlimmerStrataHost:
         h = self._embed_normed([tok_id], pad_to_tile=False)
         cur_pos_i32, pos_u32 = self._decode_positions(pos_int, device=True)
         h = self._decode_layers(h, cur_pos_i32, pos_u32, consume_pos=True)
-        nxt, logits = self._lm_head_next(h, return_logits=return_logits)
+        nxt, logits = self._lm_head_next(h, return_logits=return_logits, normalized=self.fused_norm)
         ttnn.deallocate(h)
         return nxt, logits
 

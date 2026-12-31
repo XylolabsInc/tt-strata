@@ -3,6 +3,18 @@
 
 # Changelog
 
+## v0.1.10
+
+- Decode Muse-Glimmer-1.5-30B on four Blackhole chips at 35.4 tokens per
+  second, up from 27.3 (the runner's bench mode, 128 tokens after a
+  512-token prompt). The attention projections run as one fast product, and
+  the post and pre RMSNorms share one program. Mean KL of the decode steps
+  against the original model is 0.056 over 22 texts, against 0.066 over 23
+  texts for the previous path (the two runs did not cover the same texts).
+  Logits round differently, so greedy tokens can change. Set
+  `STRATA_GLIM_ATTN_FAST=0` or `STRATA_GLIM_TP4_POST_PRE=0` to turn a path
+  off. The extra projection weights take about 1.3 GB of DRAM a chip.
+
 ## v0.1.9
 
 - Decode INTELLECT-4 on four Blackhole chips at 26.7 tokens per
