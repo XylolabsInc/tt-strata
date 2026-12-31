@@ -59,7 +59,7 @@ constexpr bool dn_routed(uint32_t c) {
 #include "strata_cb_order.h"
 #if (STRATA_CB_DN_S15_EXP || STRATA_CB_DN_COMPACT_SCALES || STRATA_CB_DN_ONES || \
     STRATA_CB_DN_META || STRATA_CB_DN_5TRIT_READER || STRATA_CB_DN_5TRIT_WRITER || \
-    defined(STRATA_DN_SPLIT))
+    defined(STRATA_DN_SPLIT) || defined(STRATA_PAIR_DN_CODES))
 #include "strata_store_done.h"
 #endif
 
