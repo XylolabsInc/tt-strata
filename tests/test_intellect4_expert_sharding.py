@@ -24,6 +24,38 @@ CFG = dict(hidden_size=4096, moe_intermediate_size=2048, n_routed_experts=256,
            num_experts_per_tok=6, routed_scaling_factor=1.5)
 
 
+@pytest.mark.parametrize("switch", ("SINK", "PROJ", "EXPERT", "COMP"))
+def test_fast_decode_switch_defaults_and_overrides(monkeypatch, switch):
+    knob = "STRATA_I4_" + switch
+    monkeypatch.delenv("STRATA_I4_FAST", raising=False)
+    monkeypatch.delenv(knob, raising=False)
+    assert runner._fast_decode_path(switch)
+    monkeypatch.setenv(knob, "0")
+    assert not runner._fast_decode_path(switch)
+    monkeypatch.setenv(knob, "1")
+    monkeypatch.setenv("STRATA_I4_FAST", "0")
+    assert not runner._fast_decode_path(switch)
+
+
+def test_decode_expert_pack_keeps_prefill_mode(monkeypatch):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
+    monkeypatch.delenv("STRATA_I4_FAST", raising=False)
+    monkeypatch.delenv("STRATA_I4_EXPERT", raising=False)
+    monkeypatch.setenv("STRATA_I4_PROJ", "0")
+    monkeypatch.setenv("STRATA_I4_COMP", "0")
+    pack = dict(H=4096, I=2048, chips=4, sharding="ep", routed_codecs={CODEC_S2K})
+    moe = SimpleNamespace(P=pack)
+    host = runner.Intellect4StrataHost.__new__(runner.Intellect4StrataHost)
+    host.fast_decode, host.expert_sharding, host.chips = True, "ep", 4
+    host.layers = [{"moe": moe}]
+
+    host._prepare_decode_paths()
+
+    assert moe.fast_pack["i4_expert_pair"]
+    assert moe.fast_pack["fast_mckp_selector"].enabled
+    assert "i4_expert_pair" not in pack and "fast_mckp_selector" not in pack
+
+
 def test_stream_split_default_falls_back_to_released_prepare(monkeypatch):
     from tt_strata.kernels import bh_glm53_stream_prepare as fused
 

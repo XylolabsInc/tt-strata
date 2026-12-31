@@ -18,6 +18,14 @@ COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 # the read-back and the command. Match the sequence so a stray load cannot
 # satisfy a send in a different branch.
 ORDERED_SENDS = {
+    "bh_compressed.cpp": (
+        """
+        strata::store_done(p + 143);
+        }
+        noc_async_write(src + (off & 32), dst, 32);
+        noc_async_write(src + (off & 32) + 512, dst + 512, 32);
+        """,
+    ),
     "bh_gdp_rows.cpp": (
         """
         strata::store_done(x);
@@ -134,6 +142,12 @@ SEND_PRODUCERS = {
 NOC_READ = "A completed NoC read supplies the payload."
 PACKER = "The packer supplies the payload before cb_wait_front returns."
 EXCEPTIONS = {
+    "bh_ds_fused_attn.cpp": (
+        (NOC_READ, ("noc_async_write_page(target*DT+lane*2+k,window,v+k*BF_TILE)",)),
+        ("The window substitution has its own read-back. The other tiles came by NoC.",
+         ("noc_async_write_page(b*DT+k,kvrot_acc,kv_ptr+k*BF_TILE)",)),
+        (PACKER, ("noc_async_write_page(start+i*lanes,scores,get_read_ptr(cb_scores_w))",)),
+    ),
     "bh_nemo_rows_writer.cpp": ((PACKER, ("noc_async_write_page(start+i,dst,ptr+i*bytes)",)),),
     "bh_nemo_row_up.cpp": ((NOC_READ, ("noc_async_write_page(t+i,out,buf+i*2048)",)),),
     "bh_nemo_row_pack.cpp": ((NOC_READ, (
@@ -386,6 +400,11 @@ EXCEPTIONS = {
 }
 
 
+# These released kernels have the same send exceptions as their live copies.
+for name in ("bh_glm53_stream_prepare_data.cpp", "strata_moe_dn.cpp", "strata_moe_gu.cpp"):
+    EXCEPTIONS[f"release017/{name}"] = EXCEPTIONS[name]
+
+
 def compact(source):
     return re.sub(r"\s+", "", source)
 
@@ -403,19 +422,19 @@ def calls(source):
         yield name, match.start(), end, compact(source[match.start():end])
 
 
-def ordered_calls(path, source, failures):
+def ordered_calls(kernel, source, failures):
     positions = [i for i, char in enumerate(source) if not char.isspace()]
     compact_source = compact(source)
     ordered = set()
-    producer = SEND_PRODUCERS.get(path.name)
+    producer = SEND_PRODUCERS.get(kernel)
     if producer and compact_source.count(compact(producer)) != 1:
-        failures.append(f"{path.name} lacks the gather_and_unpack read-back")
+        failures.append(f"{kernel} lacks the gather_and_unpack read-back")
         return ordered
-    for fragment in ORDERED_SENDS.get(path.name, ()):
+    for fragment in ORDERED_SENDS.get(kernel, ()):
         pattern = compact(fragment)
         hits = list(re.finditer(re.escape(pattern), compact_source))
         if len(hits) != 1:
-            failures.append(f"{path.name} lacks an ordered send sequence: {pattern}")
+            failures.append(f"{kernel} lacks an ordered send sequence: {pattern}")
             continue
         ordered.update(
             positions[hits[0].start() + start]
@@ -437,9 +456,10 @@ def noc_publication_failures(cpp):
     assert cpp.is_dir()
     failures = []
     for path in kernel_paths(cpp):
+        kernel = path.relative_to(cpp).as_posix()
         source = COMMENTS.sub(lambda match: "\n" * match[0].count("\n"), path.read_text())
-        ordered = ordered_calls(path, source, failures)
-        exceptions = Counter(call for _, group in EXCEPTIONS.get(path.name, ()) for call in group)
+        ordered = ordered_calls(kernel, source, failures)
+        exceptions = Counter(call for _, group in EXCEPTIONS.get(kernel, ()) for call in group)
         ordered_end = None
         for name, start, end, call in calls(source):
             trailer = source[end:].lstrip()
@@ -456,7 +476,7 @@ def noc_publication_failures(cpp):
                 failures.append(f"{path.name}:{line} lacks a read-back for {call}")
         for call, count in exceptions.items():
             if count:
-                failures.append(f"{path.name} has {count} unused exceptions for {call}")
+                failures.append(f"{kernel} has {count} unused exceptions for {call}")
     return failures
 
 

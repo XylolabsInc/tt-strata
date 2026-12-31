@@ -346,6 +346,7 @@ GUARDED_FRAGMENTS = {
 NOC = "A completed NoC read supplied the payload."
 PACKER = "The packer wrote the payload."
 EXCEPTIONS = {
+    "bh_ds_fused_attn.cpp": ((NOC, ("cb_push_back(cb_kv,2)", "cb_push_back(cb_scores_c,1)")),),
     "bh_nemo_rows_reader.cpp": ((NOC, ("cb_push_back(0,count)",)),),
     "bh_nemo_row_reader.cpp": ((NOC, ("cb_push_back(3,4)",)),),
     "bh_nemo_pick_reader.cpp": ((NOC, ("cb_push_back(0,1)", "cb_push_back(1,1)")),),

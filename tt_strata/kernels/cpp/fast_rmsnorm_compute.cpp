@@ -34,6 +34,12 @@ void kernel_main() {
     const uint32_t scalar_bits = get_arg_val<uint32_t>(3);
 
     compute_kernel_hw_startup(cb_pack, cb_pack, cb_sq);
+#ifdef STRATA_RMS_CLOSE
+    cb_wait_front(18, 1);
+    const uint32_t close = read_tile_value(18, 0, 0);
+    cb_pop_front(18, 1);
+    if (!close) return;
+#endif
     cb_wait_front(cb_pack, NP);
     cb_wait_front(cb_one, 1);
 

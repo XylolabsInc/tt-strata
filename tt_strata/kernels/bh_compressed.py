@@ -19,11 +19,14 @@ def _launch(role, tensors, constants, workers, scratch_tiles, *, row_io=False):
     ct = constants + [x for t in tensors for x in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
     kernel = ttnn.KernelDescriptor(
         kernel_source=("#define STRATA_COMP_ROW_IO 1\n" if row_io else "")
-                      + load_cpp("bh_compressed.cpp", role, experimental=row_io),
+                      + load_cpp("bh_compressed.cpp", role, experimental=row_io or role == "V4_JOINED"),
         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
         core_ranges=cores, compile_time_args=ct, runtime_args=args, config=ttnn.ReaderConfigDescriptor(),
     )
     scratch = _cb(cores, 0, ttnn.bfloat16, 2048, scratch_tiles)
+    # Joined K and gate share an accessor base and have distinct tile offsets.
+    if role == "V4_JOINED":
+        tensors = list({id(t): t for t in tensors}.values())
     ttnn.generic_op(tensors, ttnn.ProgramDescriptor(kernels=[kernel], cbs=[scratch], semaphores=[]))
 
 
@@ -38,7 +41,7 @@ def position_inputs(inputs):
                 [rate, capacity, most, int(rate == inputs.overlap), workers], workers, 3)
 
 
-def update_pool(tail, key, gate, group, ape, *, row_io=False):
+def update_pool(tail, key, gate, group, ape, *, row_io=False, joined=False):
     """One core owns each 32-column stripe across the full tail and both halves."""
     import ttnn
 
@@ -49,7 +52,8 @@ def update_pool(tail, key, gate, group, ape, *, row_io=False):
     if ape is not None:
         tiles.append(ape)
     if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded()
-           or t.shape[-1] != tail.width for t in tiles):
+           or t.shape[-1] != (2 * tail.width if joined and i < 2 else tail.width)
+           for i, t in enumerate(tiles)):
         raise ValueError("compressed decode requires interleaved BF16 tiles")
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 1, 512]), ttnn.bfloat16, ttnn.TILE_LAYOUT, tail.dev, ttnn.L1_MEMORY_CONFIG,
@@ -60,9 +64,20 @@ def update_pool(tail, key, gate, group, ape, *, row_io=False):
         pages += ((tail.rate + 31) // 32) * halves
     if row_io:
         path_in_use("STRATA_I4_COMP_ROWS")
-    _launch("V4_POOL", [group.tail_row, group.rope, out, *tiles],
+    _launch("V4_JOINED" if joined else "V4_POOL", [group.tail_row, group.rope, out, *tiles],
             [tail.rate, halves, int(ape is not None)], 16, pages, row_io=row_io)
     return out
+
+
+def compress_joined(attn, group, joined, *, row_io=False):
+    """Update both tails. Only a closing position may consume the pooled row."""
+    import ttnn
+    from .bh_fast_aux import decode_norms
+
+    pooled = update_pool(attn.decode_tail, joined, joined, group, attn.comp_ape_dev, joined=True, row_io=row_io)
+    ttnn.deallocate(joined)
+    decode_norms(pooled, [(512, attn.comp_norm_w)], attn.eps, closing=(attn, group), row_io=row_io)
+    ttnn.deallocate(pooled)
 
 
 def rotate_write(attn, group, src, cache, *, row_io=False):

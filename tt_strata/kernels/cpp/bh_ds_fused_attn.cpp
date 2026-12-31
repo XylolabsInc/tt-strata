@@ -23,6 +23,11 @@ constexpr uint32_t ROPE_T0 = 14u;  // trailing-64 starts at tile 14 (dim 448)
 constexpr uint32_t cb_count_c = 28u;
 constexpr uint32_t cb_count_w = 29u;
 #endif
+#if defined(DS_SPLIT_QK) || defined(DS_SPLIT_PV)
+constexpr uint32_t cb_compute_count = 28u;
+constexpr uint32_t cb_writer_count = 29u;
+#endif
+
 constexpr uint32_t cb_q = 0u;             // 16 BF16: rotated Q (rows 0..H_PER-1)
 constexpr uint32_t cb_kv = 1u;            // 32 BF16: double-buffered KV block (2 * 16 tiles)
 constexpr uint32_t cb_kt = 2u;            // 16 BF16: transposed K_b^T
@@ -102,10 +107,123 @@ FORCE_INLINE uint32_t bf16_row_off(uint32_t r) {
     return (r >> 4u) * 1024u + (r & 15u) * 32u;
 }
 
+#if defined(STRATA_DS_ATTN_READER) && (defined(DS_SPLIT_QK) || defined(DS_SPLIT_PV))
+// The same count goes to both consumers, including zero on idle QK workers.
+// Partial pages stay in the trace with the original per-key mask.
+inline uint32_t publish_work(uint32_t pos, uint32_t lane) {
+    constexpr uint32_t W = get_compile_time_arg_val(1);
+    constexpr uint32_t C = get_compile_time_arg_val(2);
+    constexpr uint32_t rate = get_compile_time_arg_val(3);
+    const uint32_t filled = ((pos + 1u) / rate + 31u) / 32u;
+    const uint32_t blocks = W + (filled < C ? filled : C);
+#ifdef DS_SPLIT_QK
+    constexpr uint32_t lanes = get_compile_time_arg_val(4);
+    const uint32_t count = (blocks + lanes - 1u - lane) / lanes;
+#else
+    const uint32_t count = blocks;
+#endif
+    cb_reserve_back(cb_compute_count, 1);
+    cb_reserve_back(cb_writer_count, 1);
+    auto cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_compute_count));
+    auto wr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_writer_count));
+    cp[0] = count;
+    cp[1] = lane;
+    wr[0] = count;
+    strata::store_done(cp + 1);
+    strata::store_done(wr);
+    cb_push_back(cb_compute_count, 1);
+    cb_push_back(cb_writer_count, 1);
+    return count;
+}
+#endif
+#if defined(STRATA_DS_ATTN_WRITER) && (defined(DS_SPLIT_QK) || defined(DS_SPLIT_PV))
+inline uint32_t writer_count() {
+    cb_wait_front(cb_writer_count, 1);
+    invalidate_l1_cache();
+    const uint32_t n = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_writer_count));
+    cb_pop_front(cb_writer_count, 1);
+    return n;
+}
+#endif
+
 }  // namespace ds_attn
 #endif
 
-#if defined(STRATA_DS_ATTN_READER)
+#if defined(STRATA_DS_ATTN_READER) && defined(DS_SPLIT_PV)
+
+void kernel_main() {
+    constexpr uint32_t heads = get_compile_time_arg_val(0);
+    constexpr auto pa = TensorAccessorArgs<5>();
+    constexpr auto fa = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
+    constexpr auto ra = TensorAccessorArgs<fa.next_compile_time_args_offset()>();
+    constexpr auto ca = TensorAccessorArgs<ra.next_compile_time_args_offset()>();
+    constexpr auto sa = TensorAccessorArgs<ca.next_compile_time_args_offset()>();
+    constexpr auto va = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
+    constexpr auto wa = TensorAccessorArgs<va.next_compile_time_args_offset()>();
+    const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(0), 4u);
+    const auto first = TensorAccessor(fa, get_arg_val<uint32_t>(1), BF_TILE);
+    const auto row = TensorAccessor(ra, get_arg_val<uint32_t>(2), 4u);
+    const auto cos_tab = TensorAccessor(ca, get_arg_val<uint32_t>(3), 128u);
+    const auto sin_tab = TensorAccessor(sa, get_arg_val<uint32_t>(4), 128u);
+    const auto values = TensorAccessor(va, get_arg_val<uint32_t>(5), BF_TILE);
+    const auto window = TensorAccessor(wa, get_arg_val<uint32_t>(6), BF_TILE);
+    const uint32_t h0 = get_arg_val<uint32_t>(7);
+    const uint32_t lane = get_arg_val<uint32_t>(8);
+    cb_reserve_back(cb_rscr, 1);
+    const uint32_t tmp = get_write_ptr(cb_rscr);
+    const uint32_t p = ds_attn::read_word(pos, 0, 0, tmp, 4);
+    const uint32_t blocks = ds_attn::publish_work(p, lane);
+    uint32_t target = 0, block = blocks;
+    if (h0 == 0) {
+        target = ds_attn::read_word(row, 0, 0, tmp, 4) / 32u;
+        block = target - ds_attn::read_word(first, 0, 8, tmp, 16) / 32u;
+    }
+    cb_reserve_back(cb_one, 1);
+    auto one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
+    for (uint32_t i = 0; i < BF_TILE / 4; ++i) one[i] = 0x3f803f80u;
+    strata::store_done(one + BF_TILE / 4 - 1);
+    cb_push_back(cb_one, 1);
+
+    if (lane == 7u) {
+        cb_reserve_back(cb_cos, RT);
+        cb_reserve_back(cb_sin, RT);
+        const uint32_t c = get_write_ptr(cb_cos), s = get_write_ptr(cb_sin);
+        ds_attn::zero_l1(get_noc_addr(MEM_ZEROS_BASE), c, RT * BF_TILE);
+        ds_attn::zero_l1(get_noc_addr(MEM_ZEROS_BASE), s, RT * BF_TILE);
+        noc_async_read_page(p, cos_tab, tmp);
+        noc_async_read_page(p, sin_tab, tmp + 128u);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        for (uint32_t k = 0; k < 4; ++k) {
+            for (uint32_t r = 0; r < heads; ++r) {
+                const uint32_t off = (k / 2) * BF_TILE + (k % 2) * 512u + r * 32u;
+                ds_attn::copy32(c + off, tmp + k * 32u);
+                ds_attn::copy32(s + off, tmp + 128u + k * 32u);
+            }
+        }
+        strata::store_done(c + BF_TILE + 512u + heads * 32u - 4u);
+        strata::store_done(s + BF_TILE + 512u + heads * 32u - 4u);
+        cb_push_back(cb_cos, RT);
+        cb_push_back(cb_sin, RT);
+    }
+    for (uint32_t b = 0; b < blocks; ++b) {
+        cb_reserve_back(cb_kv, 2);
+        const uint32_t v = get_write_ptr(cb_kv);
+        for (uint32_t k = 0; k < 2; ++k)
+            noc_async_read_page(b * DT + lane * 2 + k, values, v + k * BF_TILE);
+        noc_async_read_barrier();
+        // One team commits the substituted page. No other program reads the
+        // window between QK and PV. Each stripe owns two disjoint tiles.
+        if (b == block) {
+            for (uint32_t k = 0; k < 2; ++k)
+                noc_async_write_page(target * DT + lane * 2 + k, window, v + k * BF_TILE);
+            noc_async_write_barrier();
+        }
+        cb_push_back(cb_kv, 2);
+    }
+}
+
+#elif defined(STRATA_DS_ATTN_READER)
 
 void kernel_main() {
     constexpr uint32_t H_PER = get_compile_time_arg_val(0);
@@ -115,7 +233,12 @@ void kernel_main() {
     constexpr uint32_t TOTAL_TILES = W_TILES + C_TILES;
 #endif
 
+#ifdef DS_SPLIT_QK
+    constexpr uint32_t lanes = get_compile_time_arg_val(4);
+    constexpr auto qb_args = TensorAccessorArgs<5>();
+#else
     constexpr auto qb_args = TensorAccessorArgs<3>();
+#endif
     constexpr auto kv_args = TensorAccessorArgs<qb_args.next_compile_time_args_offset()>();
     constexpr auto cos_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
@@ -142,7 +265,11 @@ void kernel_main() {
     const uint32_t cmask_addr = get_arg_val<uint32_t>(a++);
     const uint32_t kvrot_addr = get_arg_val<uint32_t>(a++);
     const uint32_t h0 = get_arg_val<uint32_t>(a++);
+#ifdef DS_SPLIT_QK
+    const uint32_t lane = get_arg_val<uint32_t>(a++);
+#else
     const uint32_t write_kv_rot = get_arg_val<uint32_t>(a++);
+#endif
 
     const auto qb_acc = TensorAccessor(qb_args, qb_addr, BF_TILE);
     const auto kv_acc = TensorAccessor(kv_args, kv_addr, BF_TILE);
@@ -159,7 +286,7 @@ void kernel_main() {
 
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
 
-    // Scratch layout inside cb_rscr (8192 B, all offsets multiples of 64 B):
+    // Scratch layout inside cb_rscr (8192 B, 12288 B for split QK, offsets aligned to 64 B):
     //   [0..127]     word read scratch (128 B, handles arbitrary src % 64)
     //   [192..319]   cos_rm[pos] (128 B)
     //   [320..447]   sin_rm[pos] (128 B)
@@ -193,10 +320,15 @@ void kernel_main() {
     cb_push_back(cb_count_c, 1);
     cb_push_back(cb_count_w, 1);
 #endif
+#ifdef DS_SPLIT_QK
+    const uint32_t count = ds_attn::publish_work(pos, lane);
+    if (!count) return;
+#endif
     const uint32_t first_row = ds_attn::read_word(first_acc, 0u, 8u, word_scr, 16u);
     const int32_t kv_row = static_cast<int32_t>(ds_attn::read_word(kvrow_acc, 0u, 0u, word_scr, 4u));
     const uint32_t first_tr = first_row >> 5u;
 
+#ifndef DS_SPLIT_QK
     // 2. Push all-ones tile to cb_one while reading cos/sin and zeroing RoPE/Q buffers.
     cb_reserve_back(cb_one, 1);
     volatile tt_l1_ptr uint32_t* one_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
@@ -205,6 +337,7 @@ void kernel_main() {
     }
     strata::store_done(one_p + BF_TILE / 4u - 1u);
     cb_push_back(cb_one, 1);
+#endif
 
     cb_reserve_back(cb_cos, RT);
     cb_reserve_back(cb_sin, RT);
@@ -226,11 +359,26 @@ void kernel_main() {
 
     noc_async_read_page(pos, cos_acc, cos_buf);
     noc_async_read_page(pos, sin_acc, sin_buf);
-    // Read current kv row (16 tiles, row 0 left/right halves at 64-byte aligned staging).
-    for (uint32_t tc = 0u; tc < DT; ++tc) {
-        const uint64_t ka = kv_acc.get_noc_addr(tc);
-        noc_async_read(ka, row_stage + tc * 128u, 32u);
-        noc_async_read(ka + 512u, row_stage + tc * 128u + 64u, 32u);
+#ifdef DS_SPLIT_QK
+    // One lane per team substitutes this token. All four query rows share
+    // the barrier with cos/sin and that lane's KV read. End offset 11840.
+    const bool current = ((static_cast<uint32_t>(kv_row) >> 5u) - first_tr) % lanes == lane;
+    const uint32_t queries = row_stage + DT * 128u;
+    for (uint32_t j = 0; j < H_PER * DT; ++j) {
+        const uint64_t qa = qb_acc.get_noc_addr(h0 * DT + j);
+        noc_async_read(qa, queries + j * 128u, 32u);
+        noc_async_read(qa + 512u, queries + j * 128u + 64u, 32u);
+    }
+#else
+    constexpr bool current = true;
+#endif
+    if (current) {
+        // Read current kv row (16 tiles, row 0 left/right halves at 64-byte aligned staging).
+        for (uint32_t tc = 0u; tc < DT; ++tc) {
+            const uint64_t ka = kv_acc.get_noc_addr(tc);
+            noc_async_read(ka, row_stage + tc * 128u, 32u);
+            noc_async_read(ka + 512u, row_stage + tc * 128u + 64u, 32u);
+        }
     }
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -253,22 +401,27 @@ void kernel_main() {
     cb_push_back(cb_cos, RT);
     cb_push_back(cb_sin, RT);
 
-    // Save unrotated kv tiles 0..13 into kv_rot_l1, and stage kv tiles 14..15 into row H_PER of cb_fwd_x/j.
-    for (uint32_t tc = 0u; tc < ROPE_T0; ++tc) {
-        ds_attn::copy32(kv_rot_l1 + tc * 64u, row_stage + tc * 128u);
-        ds_attn::copy32(kv_rot_l1 + tc * 64u + 32u, row_stage + tc * 128u + 64u);
-    }
-    for (uint32_t k = 0u; k < RT; ++k) {
-        const uint32_t tc = ROPE_T0 + k;
-        const uint32_t off = H_PER * 32u;
-        ds_attn::copy32(fx_ptr + k * BF_TILE + off, row_stage + tc * 128u);
-        ds_attn::copy32(fx_ptr + k * BF_TILE + 512u + off, row_stage + tc * 128u + 64u);
-        ds_attn::copy32_j64(fj_ptr + k * BF_TILE + off, row_stage + tc * 128u);
-        ds_attn::copy32_j64(fj_ptr + k * BF_TILE + 512u + off, row_stage + tc * 128u + 64u);
+    if (current) {
+        // Save unrotated kv tiles 0..13 into kv_rot_l1, and stage kv tiles 14..15 into row H_PER of cb_fwd_x/j.
+        for (uint32_t tc = 0u; tc < ROPE_T0; ++tc) {
+            ds_attn::copy32(kv_rot_l1 + tc * 64u, row_stage + tc * 128u);
+            ds_attn::copy32(kv_rot_l1 + tc * 64u + 32u, row_stage + tc * 128u + 64u);
+        }
+        for (uint32_t k = 0u; k < RT; ++k) {
+            const uint32_t tc = ROPE_T0 + k;
+            const uint32_t off = H_PER * 32u;
+            ds_attn::copy32(fx_ptr + k * BF_TILE + off, row_stage + tc * 128u);
+            ds_attn::copy32(fx_ptr + k * BF_TILE + 512u + off, row_stage + tc * 128u + 64u);
+            ds_attn::copy32_j64(fj_ptr + k * BF_TILE + off, row_stage + tc * 128u);
+            ds_attn::copy32_j64(fj_ptr + k * BF_TILE + 512u + off, row_stage + tc * 128u + 64u);
+        }
     }
 
     // 3. Read this core's H_PER heads from qb_flat -> cb_q[0..13] and cb_fwd_x/j[0..1].
     for (uint32_t r = 0u; r < H_PER; ++r) {
+#ifdef DS_SPLIT_QK
+        const uint32_t q_stage = queries + r * DT * 128u;
+#else
         const uint32_t h = h0 + r;
         const uint32_t base_t = h * DT;
         for (uint32_t tc = 0u; tc < DT; ++tc) {
@@ -279,17 +432,19 @@ void kernel_main() {
         noc_async_read_barrier();
         invalidate_l1_cache();
 
+        const uint32_t q_stage = row_stage;
+#endif
         const uint32_t off = r * 32u;
         for (uint32_t tc = 0u; tc < ROPE_T0; ++tc) {
-            ds_attn::copy32(q_ptr + tc * BF_TILE + off, row_stage + tc * 128u);
-            ds_attn::copy32(q_ptr + tc * BF_TILE + 512u + off, row_stage + tc * 128u + 64u);
+            ds_attn::copy32(q_ptr + tc * BF_TILE + off, q_stage + tc * 128u);
+            ds_attn::copy32(q_ptr + tc * BF_TILE + 512u + off, q_stage + tc * 128u + 64u);
         }
         for (uint32_t k = 0u; k < RT; ++k) {
             const uint32_t tc = ROPE_T0 + k;
-            ds_attn::copy32(fx_ptr + k * BF_TILE + off, row_stage + tc * 128u);
-            ds_attn::copy32(fx_ptr + k * BF_TILE + 512u + off, row_stage + tc * 128u + 64u);
-            ds_attn::copy32_j64(fj_ptr + k * BF_TILE + off, row_stage + tc * 128u);
-            ds_attn::copy32_j64(fj_ptr + k * BF_TILE + 512u + off, row_stage + tc * 128u + 64u);
+            ds_attn::copy32(fx_ptr + k * BF_TILE + off, q_stage + tc * 128u);
+            ds_attn::copy32(fx_ptr + k * BF_TILE + 512u + off, q_stage + tc * 128u + 64u);
+            ds_attn::copy32_j64(fj_ptr + k * BF_TILE + off, q_stage + tc * 128u);
+            ds_attn::copy32_j64(fj_ptr + k * BF_TILE + 512u + off, q_stage + tc * 128u + 64u);
         }
     }
     strata::store_done(fx_ptr + BF_TILE + 512u + (H_PER - 1u) * 32u + 28u);
@@ -319,7 +474,12 @@ void kernel_main() {
     cb_push_back(cb_q, DT);
 
     // 5. Stream sliding-window KV blocks (0..W_TILES-1) and compressed KV blocks (W_TILES..TOTAL_TILES-1).
+#ifdef DS_SPLIT_QK
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t b = lane + lanes * i;
+#else
     for (uint32_t b = 0u; b < TOTAL_TILES; ++b) {
+#endif
         cb_reserve_back(cb_kv, DT);
         cb_reserve_back(cb_mask, 1);
         const uint32_t kv_ptr = get_write_ptr(cb_kv);
@@ -342,7 +502,11 @@ void kernel_main() {
             noc_async_read(ma, mask_stage, 32u);
             noc_async_read(ma + 512u, mask_stage + 64u, 32u);
         }
+#ifdef DS_SPLIT_QK
+        if (i < 2u) {
+#else
         if (b < 2u) {
+#endif
             ds_attn::zero_l1(z, mask_ptr, BF_TILE);
         }
         noc_async_read_barrier();
@@ -360,17 +524,24 @@ void kernel_main() {
             strata::store_done(kv_ptr + (DT - 1u) * BF_TILE + ro + 540u);
         }
 
+#ifdef DS_SPLIT_QK
+        if (h0 == 0) {
+            for (uint32_t k = 0; k < DT; ++k)
+                noc_async_write_page(b * DT + k, kvrot_acc, kv_ptr + k * BF_TILE);
+            noc_async_write_barrier();
+        }
+#endif
         for (uint32_t r = 0u; r < H_PER; ++r) {
             const uint32_t off = r * 32u;
             ds_attn::copy32(mask_ptr + off, mask_stage);
             ds_attn::copy32(mask_ptr + 512u + off, mask_stage + 64u);
         }
         strata::store_done(mask_ptr + 512u + (H_PER - 1u) * 32u + 28u);
-
         cb_push_back(cb_kv, DT);
         cb_push_back(cb_mask, 1);
     }
 
+#ifndef DS_SPLIT_QK
     // 6. Core 0 writes rotated kv_rot [1, 1, 1, 512] for the separate paged_update_cache write_row op.
     if (write_kv_rot != 0u) {
 #ifdef STRATA_SINGLE_HEAD_IO
@@ -399,6 +570,7 @@ void kernel_main() {
         }
 #endif
     }
+#endif
 }
 
 #elif defined(STRATA_DS_ATTN_COMPUTE)
@@ -463,17 +635,31 @@ ALWI void zero_tiny_exp_full(uint32_t idst) {
 }  // namespace ds_comp
 
 void kernel_main() {
-#ifndef STRATA_LIVE_RATE
+#if !defined(DS_SPLIT_QK) && !defined(DS_SPLIT_PV) && !defined(STRATA_LIVE_RATE)
     constexpr uint32_t TOTAL_TILES = get_compile_time_arg_val(0);
 #endif
     constexpr uint32_t SCALE_BITS = get_compile_time_arg_val(1);
-
+#ifdef DS_SPLIT_PV
+    compute_kernel_hw_startup(cb_kv, cb_one, cb_out);
+    constexpr uint32_t width = 2;
+#else
     compute_kernel_hw_startup(cb_fwd_x, cb_cos, cb_fwd_rope_out);
-#ifdef STRATA_LIVE_RATE
+    constexpr uint32_t width = DT;
+#endif
+#if defined(DS_SPLIT_QK) || defined(DS_SPLIT_PV)
+    cb_wait_front(cb_compute_count, 1);
+    const uint32_t TOTAL_TILES = read_tile_value(cb_compute_count, 0, 0);
+#ifdef DS_SPLIT_PV
+    const uint32_t lane = read_tile_value(cb_compute_count, 0, 1);
+#endif
+    cb_pop_front(cb_compute_count, 1);
+    if (!TOTAL_TILES) return;
+#elif defined(STRATA_LIVE_RATE)
     cb_wait_front(cb_count_c, 1);
     const uint32_t TOTAL_TILES = read_tile_value(cb_count_c, 0, 0);
     cb_pop_front(cb_count_c, 1);
 #endif
+#ifndef DS_SPLIT_PV
 
     // 1. Forward trailing-64 interleaved RoPE: x * cos + (x @ J_64) * sin (tiles 14..15).
     cb_wait_front(cb_cos, RT);
@@ -505,8 +691,13 @@ void kernel_main() {
     cb_pop_front(cb_fwd_j, RT);
 
     // 2. Online FP32 softmax attention over TOTAL_TILES KV blocks (32 keys per block).
+#ifndef DS_SPLIT_QK
     cb_wait_front(cb_one, 1);
+#endif
     cb_wait_front(cb_q, DT);
+#else
+    cb_wait_front(cb_one, 1);
+#endif
 
     uint32_t z_cur = cb_z_a;
     uint32_t z_nxt = cb_z_b;
@@ -514,7 +705,8 @@ void kernel_main() {
     uint32_t acc_nxt = cb_acc_b;
 
     for (uint32_t b = 0u; b < TOTAL_TILES; ++b) {
-        cb_wait_front(cb_kv, DT);
+        cb_wait_front(cb_kv, width);
+#ifndef DS_SPLIT_PV
         cb_wait_front(cb_mask, 1);
 
         // 2a. Transpose K_b (16 BF16 tiles) -> cb_kt.
@@ -558,7 +750,9 @@ void kernel_main() {
 
         cb_wait_front(cb_scores_c, 1);
         cb_reserve_back(cb_scores_w, 1);
+#ifndef DS_SPLIT_QK
         cb_reserve_back(cb_scores_c, 1);
+#endif
         tile_regs_acquire();
         ds_comp::load(cb_scores_c, 0, 0);
         ds_comp::load(cb_mask, 0, 1);
@@ -568,12 +762,18 @@ void kernel_main() {
         tile_regs_wait();
         pack_reconfig_data_format(cb_scores_w);
         pack_tile(0, cb_scores_w);
+#ifndef DS_SPLIT_QK
         pack_tile(0, cb_scores_c);
+#endif
         tile_regs_release();
         cb_pop_front(cb_scores_c, 1);
         cb_pop_front(cb_mask, 1);
         cb_push_back(cb_scores_w, 1);
+#ifndef DS_SPLIT_QK
         cb_push_back(cb_scores_c, 1);
+#endif
+#endif
+#ifndef DS_SPLIT_QK
 
         // 2c. E_b = exp(S_b - m_new) and rho = exp(m_old - m_new) in FP32.
         cb_wait_front(cb_scores_c, 1);
@@ -641,28 +841,28 @@ void kernel_main() {
 
         // 2e. Value accumulator update: A_nxt = rho * A_cur + E_b @ V_b (16 FP32 tiles).
         if (b == 0u) {
-            cb_reserve_back(acc_nxt, DT);
+            cb_reserve_back(acc_nxt, width);
             reconfig_data_format(cb_kv, cb_eb);
             matmul_init(cb_eb, cb_kv, 0);
             pack_reconfig_data_format(acc_nxt);
-            for (uint32_t g = 0u; g < DT; g += 4u) {
+            for (uint32_t g = 0u; g < width; g += (width < 4 ? width : 4u)) {
                 tile_regs_acquire();
-                for (uint32_t u = 0u; u < 4u; ++u) {
+                for (uint32_t u = 0u; u < (width < 4 ? width : 4u); ++u) {
                     matmul_tiles(cb_eb, cb_kv, 0, g + u, u);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                for (uint32_t u = 0u; u < 4u; ++u) {
+                for (uint32_t u = 0u; u < (width < 4 ? width : 4u); ++u) {
                     pack_tile(u, acc_nxt);
                 }
                 tile_regs_release();
             }
-            cb_push_back(acc_nxt, DT);
+            cb_push_back(acc_nxt, width);
         } else {
-            cb_wait_front(acc_cur, DT);
-            cb_reserve_back(acc_nxt, DT);
+            cb_wait_front(acc_cur, width);
+            cb_reserve_back(acc_nxt, width);
             pack_reconfig_data_format(acc_nxt);
-            for (uint32_t g = 0u; g < DT; g += 2u) {
+            for (uint32_t g = 0u; g < width; g += 2u) {
                 tile_regs_acquire();
                 ds_comp::load(acc_cur, g, 0);
                 ds_comp::load(acc_cur, g + 1u, 1);
@@ -681,13 +881,13 @@ void kernel_main() {
                 pack_tile(1, acc_nxt);
                 tile_regs_release();
             }
-            cb_push_back(acc_nxt, DT);
-            cb_pop_front(acc_cur, DT);
+            cb_push_back(acc_nxt, width);
+            cb_pop_front(acc_cur, width);
         }
 
         cb_pop_front(cb_eb, 1);
         cb_pop_front(cb_rho, 1);
-        cb_pop_front(cb_kv, DT);
+        cb_pop_front(cb_kv, width);
 
         uint32_t tmp = z_cur;
         z_cur = z_nxt;
@@ -695,14 +895,19 @@ void kernel_main() {
         tmp = acc_cur;
         acc_cur = acc_nxt;
         acc_nxt = tmp;
+#else
+        cb_pop_front(cb_kv, width);
+#endif
     }
 
+#ifndef DS_SPLIT_QK
+
     // 3. Final normalization: O = round_bf16(A * inv_Z) -> cb_out (16 BF16 tiles).
-    cb_wait_front(acc_cur, DT);
+    cb_wait_front(acc_cur, width);
     cb_wait_front(cb_invz, 1);
-    cb_reserve_back(cb_out, DT);
+    cb_reserve_back(cb_out, width);
     pack_reconfig_data_format(cb_out);
-    for (uint32_t g = 0u; g < DT; g += 2u) {
+    for (uint32_t g = 0u; g < width; g += 2u) {
         tile_regs_acquire();
         ds_comp::load(acc_cur, g, 0);
         ds_comp::load(acc_cur, g + 1u, 1);
@@ -719,11 +924,18 @@ void kernel_main() {
         pack_tile(1, cb_out);
         tile_regs_release();
     }
-    cb_push_back(cb_out, DT);
-    cb_pop_front(acc_cur, DT);
+    cb_push_back(cb_out, width);
+    cb_pop_front(acc_cur, width);
     cb_pop_front(cb_invz, 1);
+#ifndef DS_SPLIT_PV
     cb_pop_front(cb_q, DT);
+#endif
     cb_pop_front(cb_one, 1);
+#ifdef DS_SPLIT_PV
+    if (lane != 7u) return;
+    cb_wait_front(cb_cos, RT);
+    cb_wait_front(cb_sin, RT);
+#endif
 
     // 4. Inverse trailing-64 interleaved RoPE: o * cos - (o @ J_64) * sin (tiles 14..15).
     cb_wait_front(cb_inv_x, RT);
@@ -753,6 +965,27 @@ void kernel_main() {
     cb_pop_front(cb_inv_j, RT);
     cb_pop_front(cb_cos, RT);
     cb_pop_front(cb_sin, RT);
+#else
+    cb_pop_front(cb_q, DT);
+    cb_pop_front(cb_cos, RT);
+    cb_pop_front(cb_sin, RT);
+#endif
+}
+
+#elif defined(STRATA_DS_ATTN_WRITER) && defined(DS_SPLIT_QK)
+
+void kernel_main() {
+    constexpr uint32_t lanes = get_compile_time_arg_val(1);
+    constexpr auto args = TensorAccessorArgs<2>();
+    const auto scores = TensorAccessor(args, get_arg_val<uint32_t>(0), FP32_TILE);
+    const uint32_t start = get_arg_val<uint32_t>(1);
+    const uint32_t count = ds_attn::writer_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        cb_wait_front(cb_scores_w, 1);
+        noc_async_write_page(start + i * lanes, scores, get_read_ptr(cb_scores_w));
+        noc_async_write_barrier();
+        cb_pop_front(cb_scores_w, 1);
+    }
 }
 
 #elif defined(STRATA_DS_ATTN_WRITER)
@@ -786,7 +1019,9 @@ FORCE_INLINE int32_t f32_bits_to_ord(uint32_t u) {
 
 void kernel_main() {
     constexpr uint32_t H_PER = get_compile_time_arg_val(0);
-#ifdef STRATA_LIVE_RATE
+#ifdef DS_SPLIT_PV
+    const uint32_t TOTAL_TILES = ds_attn::writer_count();
+#elif defined(STRATA_LIVE_RATE)
     cb_wait_front(cb_count_w, 1);
     const uint32_t TOTAL_TILES = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_count_w));
     cb_pop_front(cb_count_w, 1);
@@ -802,6 +1037,12 @@ void kernel_main() {
     const uint32_t h0 = get_arg_val<uint32_t>(a++);
     const uint32_t out_tile0 = get_arg_val<uint32_t>(a++);
 
+#ifdef DS_SPLIT_PV
+    constexpr auto scores_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    const auto scores = TensorAccessor(scores_args, get_arg_val<uint32_t>(4), FP32_TILE);
+    const uint32_t start = get_arg_val<uint32_t>(5);
+    const uint32_t lane = get_arg_val<uint32_t>(6);
+#endif
     const auto sink_acc = TensorAccessor(sink_args, sink_addr, BF_TILE);
     const auto out_acc = TensorAccessor(out_args, out_addr, BF_TILE);
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
@@ -829,9 +1070,20 @@ void kernel_main() {
 
     // 2. Per-block exact FP32 max update -> broadcast cb_mnew and cb_mdiff (m_old - m_new).
     for (uint32_t b = 0u; b < TOTAL_TILES; ++b) {
+#ifdef DS_SPLIT_PV
+        // Run ahead of compute by a block. Scores and both broadcasts have
+        // two slots each, with exactly one producer and one consumer.
+        cb_reserve_back(cb_scores_c, 1);
+        const uint32_t score_ptr = get_write_ptr(cb_scores_c);
+        noc_async_read_page(start + b, scores, score_ptr);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const tt_l1_ptr uint32_t* s_u = reinterpret_cast<const tt_l1_ptr uint32_t*>(score_ptr);
+#else
         cb_wait_front(cb_scores_w, 1);
         invalidate_l1_cache();
         const tt_l1_ptr uint32_t* s_u = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_read_ptr(cb_scores_w));
+#endif
 
         uint32_t m_new_bits[H_PER];
         uint32_t m_diff_bits[H_PER];
@@ -863,13 +1115,21 @@ void kernel_main() {
             }
             m_old_bits[r] = best_u;
         }
+#ifdef DS_SPLIT_PV
+        cb_push_back(cb_scores_c, 1);
+#else
         cb_pop_front(cb_scores_w, 1);
+#endif
 
         cb_reserve_back(cb_mnew, 1);
         cb_reserve_back(cb_mdiff, 1);
         const uint32_t mn_ptr = get_write_ptr(cb_mnew);
         const uint32_t md_ptr = get_write_ptr(cb_mdiff);
+#ifdef DS_SPLIT_PV
+        if (b < 2u) {
+#else
         if (b == 0u) {
+#endif
             ds_attn::zero_l1(z, mn_ptr, FP32_TILE);
             ds_attn::zero_l1(z, md_ptr, FP32_TILE);
             noc_async_read_barrier();
@@ -910,7 +1170,9 @@ void kernel_main() {
     cb_reserve_back(cb_invz, 1);
     const uint32_t iz_ptr = get_write_ptr(cb_invz);
     ds_attn::zero_l1(z, iz_ptr, FP32_TILE);
-#if defined(STRATA_LIVE_RATE) || defined(STRATA_SINGLE_HEAD_IO)
+#ifdef DS_SPLIT_PV
+    ds_attn::zero_l1(z, out_stage, H_PER * 2u * BF_TILE);
+#elif defined(STRATA_LIVE_RATE) || defined(STRATA_SINGLE_HEAD_IO)
     ds_attn::zero_l1(z, out_stage, 8u * BF_TILE);
 #else
     ds_attn::zero_l1(z, out_stage, BF_TILE);
@@ -931,6 +1193,34 @@ void kernel_main() {
     strata::store_done(iz_u + 256u + (H_PER - 1u) * 16u + 15u);
     cb_push_back(cb_invz, 1);
 
+#ifdef DS_SPLIT_PV
+    // All stripes write two tiles per head. Only the last stripe needs
+    // inverse rotation. Stage separately so all writes share one barrier.
+    auto write_stripe = [&](uint32_t ptr) {
+        for (uint32_t r = 0; r < H_PER; ++r) {
+            for (uint32_t k = 0; k < 2; ++k) {
+                const uint32_t src = ptr + k * BF_TILE + r * 32u;
+                const uint32_t dst = out_stage + (r * 2 + k) * BF_TILE;
+                ds_attn::copy32(dst, src);
+                ds_attn::copy32(dst + 512u, src + 512u);
+                strata::store_done(dst + 540u);
+                noc_async_write_page(out_tile0 + r * DT + k, out_acc, dst);
+            }
+        }
+        noc_async_write_barrier();
+    };
+    if (lane != 7u) {
+        cb_wait_front(cb_out, 2);
+        invalidate_l1_cache();
+        write_stripe(get_read_ptr(cb_out));
+        cb_pop_front(cb_out, 2);
+        return;
+    }
+    constexpr uint32_t width = 2, rope_start = 0;
+#else
+    constexpr uint32_t width = DT, rope_start = ROPE_T0;
+#endif
+
     // 4. Prepare inverse trailing-64 RoPE inputs from cb_out[14..15] -> cb_inv_x, cb_inv_j.
     cb_reserve_back(cb_inv_x, RT);
     cb_reserve_back(cb_inv_j, RT);
@@ -940,12 +1230,12 @@ void kernel_main() {
     ds_attn::zero_l1(z, ij_ptr, RT * BF_TILE);
     noc_async_read_barrier();
 
-    cb_wait_front(cb_out, DT);
+    cb_wait_front(cb_out, width);
     invalidate_l1_cache();
     const uint32_t out_ptr = get_read_ptr(cb_out);
 
     for (uint32_t k = 0u; k < RT; ++k) {
-        const uint32_t src_t = out_ptr + (ROPE_T0 + k) * BF_TILE;
+        const uint32_t src_t = out_ptr + (rope_start + k) * BF_TILE;
         const uint32_t dx = ix_ptr + k * BF_TILE;
         const uint32_t dj = ij_ptr + k * BF_TILE;
         for (uint32_t r = 0u; r < H_PER; ++r) {
@@ -961,6 +1251,12 @@ void kernel_main() {
     cb_push_back(cb_inv_x, RT);
     cb_push_back(cb_inv_j, RT);
 
+#ifdef DS_SPLIT_PV
+    cb_pop_front(cb_out, width);
+    cb_wait_front(cb_inv_rope_out, RT);
+    invalidate_l1_cache();
+    write_stripe(get_read_ptr(cb_inv_rope_out));
+#else
     // 5. While TRISC runs inverse RoPE on tiles 14..15, write unrotated tiles 0..13 to wo_a group tensor.
     for (uint32_t r = 0u; r < H_PER; ++r) {
         const uint32_t off = r * 32u;
@@ -1011,6 +1307,7 @@ void kernel_main() {
 #if defined(STRATA_LIVE_RATE) || defined(STRATA_SINGLE_HEAD_IO)
     // DT is 16, so the last packet always closes a batch.
     static_assert(DT % 8u == 0u);
+#endif
 #endif
     cb_pop_front(cb_inv_rope_out, RT);
 }

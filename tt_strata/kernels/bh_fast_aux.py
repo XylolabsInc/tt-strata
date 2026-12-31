@@ -1289,6 +1289,86 @@ def mla_prep_pack(
     return q_in, kv_sh
 
 
+def decode_norms(x, segments, eps, *, closing=None, row_io=False):
+    """RMSNorm on disjoint slices of one decode row, with one group of cores per slice.
+
+    For compression each core owns exactly one output tile. The RoPE writer
+    consumes that tile directly and the three kernels skip unfinished groups.
+    """
+    import ttnn
+    from ._source import load_cpp
+
+    if int(x.shape[-1]) != sum(width for width, _ in segments):
+        raise ValueError("decode norm input width mismatch")
+    dev = x.device()
+    coords = _grid_coords(dev, 16 * len(segments))
+    kernels, cbs, outputs = [], [], []
+    tensors = [x]
+    offset = 0
+
+    def accessors(*ts):
+        return [a for t in ts for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
+
+    for idx, (width, weight) in enumerate(segments):
+        if width % TILE or (closing and width != 512):
+            raise ValueError("decode norm needs complete tiles")
+        tiles = width // TILE
+        np = (tiles + 31) // 32
+        team = coords[16 * idx:16 * idx + min(16, tiles)]
+        chunk, extra = divmod(tiles, len(team))
+        own = chunk + int(extra != 0)
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in team])
+        for cb, depth in ((0, np), (1, 1), (2, 1), (4, 1), (16, 1), (17, 3 if closing else own)):
+            cbs.append(_cb(cores, cb, ttnn.bfloat16, BF_TILE, depth))
+        for cb in (5, 6, 7):
+            cbs.append(_cb(cores, cb, ttnn.float32, FP32_TILE, np if cb == 5 else 1))
+        cbs.append(_cb(cores, 3, ttnn.uint8, tiles * 128 + own * 64, 1))
+        tensors.append(weight)
+        prefix = f"#define STRATA_RMS_OFFSET {offset}\n"
+        ct_rd = [tiles, np, 1, 0, 0, *accessors(x, weight, x)]
+        control = []
+        if closing:
+            attn, group = closing
+            prefix += f"#define STRATA_RMS_CLOSE {attn.max_comp}\n"
+            cbs.append(_cb(cores, 18, ttnn.uint32, FP32_TILE, 1))
+            ct_rd.extend(accessors(group.row))
+            control = [group.row.buffer_address()]
+            wr_inputs = [group.row, group.rope, x, attn.cos_c_rm, attn.sin_c_rm, attn.comp_pages]
+            tensors.extend(t for t in wr_inputs if t is not x)
+            wr_src = load_cpp("bh_compressed.cpp", "V4_ROPE_WRITE", experimental=True)
+            if row_io:
+                wr_src = "#define STRATA_COMP_ROW_IO 1\n" + wr_src
+            ct_wr = [tiles, attn.max_comp, *accessors(*wr_inputs)]
+        else:
+            out = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, 1, width]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG,
+            )
+            outputs.append(out)
+            wr_src = _wave4_src("fast_rmsnorm_writer.cpp")
+            ct_wr = [0, *accessors(out)]
+        rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for i, c in enumerate(team):
+            start, count = i * chunk + min(extra, i), chunk + int(i < extra)
+            rd[c.x][c.y] = [x.buffer_address(), weight.buffer_address(), x.buffer_address(), start, count, *control]
+            cp[c.x][c.y] = [count, _bits(eps), _bits(1.0 / width), 0]
+            wr[c.x][c.y] = ([i, *(t.buffer_address() for t in wr_inputs)] if closing
+                            else [out.buffer_address(), start, count])
+        compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                               fp32_dest_acc_en=True, dst_full_sync_en=False)
+        for src, ct, args, config in (
+            (_wave4_src("fast_rmsnorm_reader.cpp"), ct_rd, rd, ttnn.ReaderConfigDescriptor()),
+            (_wave4_src("fast_rmsnorm_compute.cpp"), [np, 1, 0, 0, 0], cp, compute),
+            (wr_src, ct_wr, wr, ttnn.WriterConfigDescriptor()),
+        ):
+            kernels.append(ttnn.KernelDescriptor(
+                kernel_source=prefix + src, source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=cores, compile_time_args=ct, runtime_args=args, config=config,
+            ))
+        offset += tiles
+    ttnn.generic_op(tensors + outputs, ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[]))
+    return outputs
+
+
 def glm53_mla_norms(qa_kva, qa_norm_w, kv_a_norm_w, eps: float, kv_shard, *, qa_dim: int = 2048, kv_lora: int = 512, cores: int = 16):
     """17-core 0-sem GLM-5.3 parallel RMSNorm(q_a[2048]) + RMSNorm(kv_a[512])->sharded L1 kv_sh in 1 launch!"""
     import ttnn

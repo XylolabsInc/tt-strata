@@ -27,6 +27,7 @@ from .decode_options import head_rms
 import torch
 
 from tt_strata.kernels.upload_check import checks_uploads
+from tt_strata.kernels._source import path_in_use
 from ..kernels.host_memory import WeightsFile
 from . import paths as _paths, server_stop
 from .chat_requests import REQUEST_ERRORS, completion_budget, read_request, request_max_tokens, request_messages
@@ -55,6 +56,14 @@ ANS7 = [
     ("python_sq", "Write a one-line Python expression for the sum of squares from 1 to 10 (no explanation).", ("sum(", "range(", "385")),
     ("bool_logic", "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Answer Yes or No.", ("yes",)),
 ]
+
+
+def _fast_decode_enabled():
+    return os.environ.get("STRATA_I4_FAST", "1") != "0"
+
+
+def _fast_decode_path(name):
+    return _fast_decode_enabled() and os.environ.get("STRATA_I4_" + name, "1") != "0"
 
 
 def _to_dev_rep(dev, t: torch.Tensor, chips: int, *, dtype=None, layout=None, mc=None):
@@ -517,6 +526,19 @@ class BlackholeDeepseekV4Attention:
                     self.dev, weight, self.fmt, self.chips, force_fl=True,
                 ))
 
+    def prepare_joined_weights(self, store):
+        """Extra layouts only for enabled switches. Retain them across prompts."""
+        from . import bh_tp4_ops as tp4
+
+        def join(first, second):
+            weight = torch.cat([store.get_layer(self.lid, f"attn.{k}.weight") for k in (first, second)])
+            return tp4.replicated_matrix(self.dev, weight, self.fmt, self.chips, force_fl=True)
+
+        if _fast_decode_path("PROJ") and not hasattr(self.fast, "qa_kv"):
+            self.fast.qa_kv = join("wq_a", "wkv")
+        if self.has_comp and _fast_decode_path("COMP") and not hasattr(self.fast, "comp_joined"):
+            self.fast.comp_joined = join("compressor.wkv", "compressor.wgate")
+
     def _compress_decode(self, x_dev, group, *, fast=False):
         import ttnn
         from tensix_runner import ops
@@ -524,10 +546,17 @@ class BlackholeDeepseekV4Attention:
 
         fid = ops.fidelity_for(self.fmt)
         w = self.fast if fast else self
+        row_io = fast and self.chips == 4 and os.environ.get("STRATA_I4_COMP_ROWS") == "1"
+        if fast and _fast_decode_path("COMP"):
+            from ..kernels.bh_compressed import compress_joined
+
+            path_in_use("STRATA_I4_COMP")
+            joined = tp4.local_linear(x_dev, w.comp_joined, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            compress_joined(self, group, joined, row_io=row_io)
+            return
         key = tp4.local_linear(x_dev, w.comp_wkv, fid)
         gate = tp4.local_linear(x_dev, w.comp_wgate, fid)
         if fast:
-            row_io = self.chips == 4 and os.environ.get("STRATA_I4_COMP_ROWS") == "1"
             pooled = self.decode_tail.update_pool(key, gate, group, self.comp_ape_dev,
                                                   **({"row_io": True} if row_io else {}))
         else:
@@ -609,11 +638,30 @@ class BlackholeDeepseekV4Attention:
         fid = ops.fidelity_for(self.fmt)
         t_pad = int(x_dev.shape[-2])
         w = self.fast if fast else self
-        qa_raw = tp4.local_linear(x_dev, w.w_qa, fid)
-        qa = tp4.fast_rms_norm(qa_raw, self.q_norm_w, self.eps); ttnn.deallocate(qa_raw)
-        qb_flat = tp4.local_linear(qa, w.w_qb, fid); ttnn.deallocate(qa)
-        kv_raw = tp4.local_linear(x_dev, w.w_kv, fid)
-        kv = tp4.fast_rms_norm(kv_raw, self.kv_norm_w, self.eps); ttnn.deallocate(kv_raw)
+        joined = fast and _fast_decode_path("PROJ")
+        if joined:
+            from ..kernels.bh_fast_aux import decode_norms
+
+            path_in_use("STRATA_I4_PROJ")
+            raw = tp4.local_linear(x_dev, w.qa_kv, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            rank = w.w_qa.n
+            if tp4._use_frms():
+                qa, kv = decode_norms(raw, [(rank, self.q_norm_w), (self.D, self.kv_norm_w)], self.eps)
+            else:
+                qa_raw = ttnn.slice(raw, [0, 0, 0, 0], [1, 1, 1, rank])
+                kv_raw = ttnn.slice(raw, [0, 0, 0, rank], [1, 1, 1, rank + self.D])
+                qa = ops.rms_norm(qa_raw, self.q_norm_w, self.eps)
+                kv = ops.rms_norm(kv_raw, self.kv_norm_w, self.eps)
+                ttnn.deallocate(qa_raw)
+                ttnn.deallocate(kv_raw)
+            ttnn.deallocate(raw)
+            qb_flat = tp4.local_linear(qa, w.w_qb, fid); ttnn.deallocate(qa)
+        else:
+            qa_raw = tp4.local_linear(x_dev, w.w_qa, fid)
+            qa = tp4.fast_rms_norm(qa_raw, self.q_norm_w, self.eps); ttnn.deallocate(qa_raw)
+            qb_flat = tp4.local_linear(qa, w.w_qb, fid); ttnn.deallocate(qa)
+            kv_raw = tp4.local_linear(x_dev, w.w_kv, fid)
+            kv = tp4.fast_rms_norm(kv_raw, self.kv_norm_w, self.eps); ttnn.deallocate(kv_raw)
 
         q_n = self._query_norm(qb_flat, t_pad, fast)
 
@@ -625,6 +673,7 @@ class BlackholeDeepseekV4Attention:
                 self, w, q_n, kv, decode, fid, self.comp_pages if group else None,
                 group.mask if group else None, group.capacity if group else 0, reduce=reduce, packed=True,
                 **({"single_head_io": True} if self.chips == 4 and os.environ.get("STRATA_I4_ATTN_IO", "1") == "1" else {}),
+                split_rate=(self.comp_rate if group else 0) if _fast_decode_path("SINK") else None, pack_output=joined,
             )
 
         # Fetch cos/sin [1, 1, t_pad, 64] on NPU
@@ -809,11 +858,17 @@ class BlackholeDeepseekV4MoE:
             ids, weights = v4.learned_route(self, x_row, *self.fast_router)
         else:
             ids, weights = self._route_npu(x_row, 1, tok_ids_dev)
+        pack = None
+        if fast and _fast_decode_path("EXPERT"):
+            pack = self.fast_pack
+            if "fast_mckp_selector" in pack:
+                path_in_use("STRATA_I4_EXPERT")
         return v4.experts(
             self, x_row, ids, weights, self.fast_shared if fast else self.shared_mlp,
             reduce=reduce, packed=fast, spread=fast, gu_exp_cpb=self.k if self.tp4i else 10, retile=fast,
             **({"expert_pair": True} if fast and not self.tp4i and self.chips == 4
                and os.environ.get("STRATA_I4_EXPERT_PAIR") == "1" else {}),
+            expert_pack=pack,
         )
 
     def prefill(self, x_tile, real_n: int, tok_ids_dev):
@@ -913,7 +968,7 @@ class Intellect4StrataHost:
 
         # Keep prefill and the baseline on the original weights. A single loaded
         # mesh can change modes between prompts without duplicating the experts.
-        self.fast_available = use_trace and chips == 4 and os.environ.get("STRATA_I4_FAST", "1") != "0"
+        self.fast_available = use_trace and chips == 4 and _fast_decode_enabled()
         self.fast_decode = self.fast_available
         self.layers = []
         for l in range(self.n_layers):
@@ -964,8 +1019,31 @@ class Intellect4StrataHost:
         self._decode_trace = CompressedDecode(
             self, window=int(self.cfg["sliding_window"]), width=int(self.cfg["head_dim"]), rates=rates, overlap=overlap,
         )
+        self._prepare_decode_paths()  # Include enabled layouts in the weight upload checks.
+
+    def _prepare_decode_paths(self):
+        # Warm-up can run an eager step before the first prefill. Later prompts
+        # can switch paths after begin_prompt releases the preceding traces.
+        if not self.fast_decode:
+            return
+        if _fast_decode_path("PROJ") or _fast_decode_path("COMP"):
+            for layer in self.layers:
+                layer["attn"].prepare_joined_weights(self.store)
+        if _fast_decode_path("EXPERT") and not hasattr(self, "_decode_selector"):
+            from ..kernels import mckp_dispatch
+
+            selector = mckp_dispatch.ModeSelector("intellect4", self.expert_sharding, self.chips, enabled=True)
+            for layer in self.layers:
+                # Share the image. Keep prefill's selector and fallback history separate.
+                moe = layer["moe"]
+                moe.fast_pack = dict(moe.P)
+                if (moe.P["H"], moe.P["I"], moe.P.get("gt", 2)) == (4096, 2048, 2):
+                    moe.fast_pack["i4_expert_pair"] = True
+                mckp_dispatch.configure(moe.fast_pack, "intellect4", selector=selector)
+            self._decode_selector = selector
 
     def _prepare_decode(self):
+        self._prepare_decode_paths()
         for lay in self.layers:
             attn = lay["attn"]
             prepare_tables(attn, attn.comp_rate if attn.has_comp else 0)
@@ -1080,7 +1158,8 @@ class Intellect4StrataHost:
         import ttnn
 
         self._decode_trace.begin_prompt()
-        self.fast_decode = self.fast_available and os.environ.get("STRATA_I4_FAST", "1") != "0"
+        self.fast_decode = self.fast_available and _fast_decode_enabled()
+        self._prepare_decode_paths()
         self.reset_states()
         *earlier, (start, real_n, t_pad) = prompt_pieces(len(ids), self.max_seq, trim_to_limit=False)
         for first, count, rows in earlier:
@@ -1157,7 +1236,9 @@ class Intellect4StrataHost:
             finally:
                 ttnn.deallocate(x)
             if fold:
-                hyper = hc.gather_inject_reduce4(hyper, y, post, comb, pack_row=True)
+                hyper = hc.gather_inject_reduce4(
+                    hyper, y, post, comb, pack_row=True, already_packed=name == "attn" and _fast_decode_path("PROJ"),
+                )
             else:
                 hyper = hc.inject(hyper, y, post, comb)
         return hyper
@@ -1178,7 +1259,6 @@ class Intellect4StrataHost:
         import ttnn
 
         if self.fast_decode:
-            from ..kernels._source import path_in_use
             from ..kernels.bh_compressed import position_inputs
 
             path_in_use("STRATA_I4_FAST")

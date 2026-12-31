@@ -1971,7 +1971,7 @@ class BlackholeSinkhornMHC:
         ttnn.deallocate(hyper_4xh); ttnn.deallocate(branch_1xh); ttnn.deallocate(post_4x1); ttnn.deallocate(comb_t_4x4)
         return out
 
-    def gather_inject_reduce4(self, hyper_4xh, y_local, post_4x1, comb_t_4x4, *, pack_row=False):
+    def gather_inject_reduce4(self, hyper_4xh, y_local, post_4x1, comb_t_4x4, *, pack_row=False, already_packed=False):
         """Consume one partial row per rank and fold the reduction into mHC."""
         from tt_strata.kernels import strata_moe as sm
 
@@ -1982,8 +1982,9 @@ class BlackholeSinkhornMHC:
             mc = ttnn.L1_MEMORY_CONFIG
         gathered, width = sm._gather_partials(
             y_local, mc, force_pack=pack_row, num_links=2 if pack_row else None,
+            **({"can_pack": False} if already_packed else {}),
         )
-        return self.inject_reduce4(hyper_4xh, gathered, post_4x1, comb_t_4x4, packed=width is not None)
+        return self.inject_reduce4(hyper_4xh, gathered, post_4x1, comb_t_4x4, packed=already_packed or width is not None)
 
     def inject_reduce4(self, hyper_4xh, y_all_1x4h, post_4x1, comb_t_4x4, *, packed=False):
         import os as _os, ttnn

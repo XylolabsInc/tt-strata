@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Interleaved BF16 tiles. Each worker is the sole writer of its output pages.
+#ifdef V4_JOINED
+#define V4_POOL 1
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "strata_store_done.h"
 #if defined(V4_POOL) || defined(V4_ROPE_WRITE)
@@ -182,10 +185,45 @@ void kernel_main() {
     const uint32_t t = read_word(tail, tmp);
     const bool complete = t % rate == rate - 1;
     const bool previous = halves == 2 && complete && read_word(rope, tmp) != 0;
+#ifdef V4_JOINED
+    constexpr uint32_t gate_base = halves * 16;
+    if (!complete) {
+        // The source is one L1 row, the destination is a row in an identity-mapped
+        // DRAM page. Stage only the two faces. Match the DRAM address modulo 64.
+        const uint32_t off = 2 * offset(t, 0);
+        for (uint32_t i = 0; i < 2 * halves; ++i) {
+            const uint64_t src = key.get_noc_addr(i * 16 + id);
+            const uint32_t dst = k + i * bf_tile_bytes;
+            noc_async_read(src, dst, 32);
+            noc_async_read(src + 512, dst + 512, 32);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        for (uint32_t i = 0; i < 2 * halves; ++i) {
+            const uint32_t tile = (t / 32 * halves + i % halves) * 16 + id;
+            const uint64_t dst = (i < halves ? keys.get_noc_addr(tile) : gates.get_noc_addr(tile)) + off;
+            const uint32_t src = k + i * bf_tile_bytes;
+            if (off & 32) {
+                auto p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+                for (uint32_t j = 0; j < 8; ++j) {
+                    p[8 + j] = p[j];
+                    p[136 + j] = p[128 + j];
+                }
+                strata::store_done(p + 143);
+            }
+            noc_async_write(src + (off & 32), dst, 32);
+            noc_async_write(src + (off & 32) + 512, dst + 512, 32);
+        }
+        noc_async_write_barrier();
+        return;
+    }
+#else
+    constexpr uint32_t gate_base = 0;
+#endif
     zero_page(result);
     for (uint32_t h = 0; h < halves; ++h) {
         noc_async_read_page(h * 16 + id, key, k + h * bf_tile_bytes);
-        noc_async_read_page(h * 16 + id, gate, g + h * bf_tile_bytes);
+        noc_async_read_page(gate_base + h * 16 + id, gate, g + h * bf_tile_bytes);
     }
 #ifdef STRATA_COMP_ROW_IO
     if (!complete) {
@@ -284,14 +322,21 @@ void kernel_main() {
     const auto cos_table = TensorAccessor(ca, get_arg_val<uint32_t>(4), 128u);
     const auto sin_table = TensorAccessor(sa, get_arg_val<uint32_t>(5), 128u);
     const auto cache = TensorAccessor(ya, get_arg_val<uint32_t>(6), bf_tile_bytes);
+#ifdef STRATA_RMS_CLOSE
+    cb_reserve_back(17, 3);
+    const uint32_t tmp = get_write_ptr(17);
+#else
     cb_reserve_back(0, 3);
     const uint32_t tmp = get_write_ptr(0);
+#endif
     const uint32_t row = read_word(index, tmp);
     if (row >= spare) return;  // The unfinished group's slot is never read.
     const uint32_t at = row / 32 * width_tiles + id;
+#ifndef STRATA_RMS_CLOSE
     const uint32_t src = tmp + bf_tile_bytes;
+#endif
 #ifndef STRATA_COMP_ROW_IO
-    const uint32_t dst = src + bf_tile_bytes;
+    const uint32_t dst = tmp + 2 * bf_tile_bytes;
 #endif
     const bool rotate = id + 2 >= width_tiles;
     if (rotate) {
@@ -299,11 +344,17 @@ void kernel_main() {
         noc_async_read_page(p, cos_table, tmp);
         noc_async_read_page(p, sin_table, tmp + 128);
     }
+#ifndef STRATA_RMS_CLOSE
     noc_async_read_page(id, x, src);
+#endif
 #ifndef STRATA_COMP_ROW_IO
     noc_async_read_page(at, cache, dst);
 #endif
     noc_async_read_barrier();
+#ifdef STRATA_RMS_CLOSE
+    cb_wait_front(16, 1);
+    const uint32_t src = get_read_ptr(16);
+#endif
     invalidate_l1_cache();
     if (rotate) {
         // x @ J maps (a,b) to (-b,a). Round the two products as in the tiled path.
@@ -328,5 +379,8 @@ void kernel_main() {
     replace_row(cache, at, dst, src, row);
 #endif
     noc_async_write_barrier();
+#ifdef STRATA_RMS_CLOSE
+    cb_pop_front(16, 1);
+#endif
 }
 #endif

@@ -42,12 +42,14 @@ class _Choice:
 
 
 class ModeSelector:
-    def __init__(self, runner, sharding, chips, *, default=False):
+    def __init__(self, runner, sharding, chips, *, default=False, enabled=None):
         self.runner = runner
         self.sharding = sharding
         self.chips = chips
         self.listed = (runner, sharding, chips) in OPT_IN_RUNNERS
         switch = os.environ.get("STRATA_FAST_MCKP_DEQUANT") or ("1" if default else "0")
+        if enabled is not None:
+            switch = "1" if enabled else "0"
         if self.listed and switch not in ("0", "1"):
             raise ValueError(f"STRATA_FAST_MCKP_DEQUANT must be 0 or 1, got {switch!r}")
         self.enabled = self.listed and switch == "1"

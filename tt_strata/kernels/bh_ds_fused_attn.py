@@ -83,13 +83,15 @@ def ds_fused_decode_attn(
     single_head_io: bool = False,
     scale: float = HEAD_DIM ** -0.5,
     memory_config=None,
+    split_rate=None,
 ):
-    """Run one fused decode attention program.
+    """Run serial attention or a pair of QK and PV programs.
 
     Returns ``(out_groups, kv_rot)`` where:
       - ``out_groups`` is a list of ``o_groups_loc`` BF16 TILE tensors of shape
         ``[1, 1, 1, (h_loc // o_groups_loc) * 512]`` ready for ``wo_a``.
-      - ``kv_rot`` is a BF16 TILE tensor of shape ``[1, 1, 1, 512]`` ready for ``write_row``.
+      - ``kv_rot`` is a BF16 TILE tensor of shape ``[1, 1, 1, 512]`` ready for ``write_row``,
+        or None when the split path already updated the cache.
     """
     import ttnn
 
@@ -121,6 +123,14 @@ def ds_fused_decode_attn(
 
     grid = dev.compute_with_storage_grid_size()
     gx, gy = int(grid.x), int(grid.y)
+    if (split_rate is not None and h_loc == 16 and o_groups_loc == 2 and gx * gy >= 48
+            and total_tiles <= 64 and (not c_tiles or split_rate > 0)):
+        path_in_use("STRATA_I4_SINK")
+        return _split_attention(
+            qb_flat, kv, cos_rm, sin_rm, pos_u32, first_u32, kv_row_i32, kv_pages, window_mask,
+            sinks_dev, comp_pages if c_tiles else kv_pages, comp_mask if c_tiles else window_mask,
+            heads=h_loc, groups=o_groups_loc, wt=w_tiles, ct=c_tiles, rate=max(1, split_rate), scale=scale, mc=mc,
+        )
     if single_head_io and (not per_head or h_loc > gx * gy):
         raise ValueError("I4 attention I/O requires one worker per normalized head")
     h_per = 1 if single_head_io else _choose_heads_per_core(h_loc, o_groups_loc, gx * gy)
@@ -326,3 +336,98 @@ def ds_fused_decode_attn(
     ios = [t for t in raw_ios if not (id(t) in seen or seen.add(id(t)))]
     ttnn.generic_op(ios, prog)
     return out_groups, kv_rot
+
+
+def _split_attention(q, kv, cos, sin, pos, first, row, window, wmask, sinks, comp, cmask, *,
+                     heads, groups, wt, ct, rate, scale, mc):
+    """Parallelize scores over key blocks, then the online recurrence over D.
+
+    One copy of each substituted KV block survives in L1 between programs.
+    Only PV writes the window, after every QK reader has finished with it.
+    """
+    import ttnn
+
+    dev = q.device()
+    grid = dev.compute_with_storage_grid_size()
+    per = 4
+    teams = heads // per
+    blocks = wt + ct
+    lanes = min(blocks, 12)
+    scores = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([teams, 1, blocks * TILE, TILE]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG,
+    )
+    values = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([blocks, 1, TILE, HEAD_DIM]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG,
+    )
+    group_width = heads // groups * HEAD_DIM
+    outs = [
+        ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, group_width]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+        for _ in range(groups)
+    ]
+
+    def launch(qk, readers, writers):
+        stripes = lanes if qk else 8
+        coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(teams * stripes)]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        # Retain the same CB numbers and source/destination formats as the serial path.
+        if qk:
+            bf = {0: 16, 1: 32, 2: 16, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 18: 2}
+            fp = {9: 1, 22: 2}
+        else:
+            bf = {1: 4, 6: 2, 7: 2, 8: 1, 19: 2, 23: 2, 24: 2, 25: 2}
+            fp = {10: 2, 11: 2, 12: 1, 13: 1, 14: 1, 15: 1, 16: 2, 17: 2, 22: 2, 26: 1, 27: 1}
+        cbs = [_cb(cores, i, ttnn.bfloat16, BF_TILE, n) for i, n in bf.items()]
+        cbs.extend(_cb(cores, i, ttnn.float32, FP32_TILE, n) for i, n in fp.items())
+        cbs.extend(_cb(cores, i, ttnn.uint32, FP32_TILE, 1) for i in (28, 29))
+        # The QK reader stages four heads and the new key concurrently.
+        cbs.append(_cb(cores, 20, ttnn.uint8, 12288 if qk else RSCR_BYTES, 1))
+        if not qk:
+            cbs.append(_cb(cores, 21, ttnn.uint8, per * 2 * BF_TILE, 1))
+
+        rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        ra = [t.buffer_address() for t in readers]
+        wa = [t.buffer_address() for t in writers]
+        for i, c in enumerate(coords):
+            team, lane = divmod(i, stripes)
+            h0 = team * per
+            rd[c.x][c.y] = [*ra, h0, lane]
+            if qk:
+                wr[c.x][c.y] = [*wa, team * blocks + lane]
+            else:
+                gl, h = divmod(h0, heads // groups)
+                wr[c.x][c.y] = [wa[0], outs[gl].buffer_address(), h0, h * 16 + lane * 2,
+                                wa[2], team * blocks, lane]
+
+        def accessors(tensors):
+            return [v for t in tensors for v in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
+
+        def kernel(role, ct_args, args, config):
+            stage = "DS_SPLIT_QK" if qk else "DS_SPLIT_PV"
+            src = load_cpp("bh_ds_fused_attn.cpp", "STRATA_DS_ATTN_" + role, experimental=True)
+            return ttnn.KernelDescriptor(
+                kernel_source=f"#define {stage} 1\n" + src,
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=cores,
+                compile_time_args=ct_args, runtime_args=args, config=config,
+            )
+
+        compute = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+            fp32_dest_acc_en=True, dst_full_sync_en=False,
+        )
+        utd = [ttnn.UnpackToDestMode.Default] * 64
+        for i in fp.keys() & set(_FP32_UNPACK_CBS):
+            utd[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        compute.unpack_to_dest_mode = utd
+        kernels = [
+            kernel("READER", [per, wt, ct, rate, stripes, *accessors(readers)], rd, ttnn.ReaderConfigDescriptor()),
+            kernel("WRITER", [per, stripes, *accessors(writers)], wr, ttnn.WriterConfigDescriptor()),
+            kernel("COMPUTE", [blocks, _bits(scale)], ttnn.RuntimeArgs(), compute),
+        ]
+        ios = {id(t): t for t in [*readers, *writers, *([] if qk else outs[1:])]}
+        ttnn.generic_op(list(ios.values()), ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[]))
+
+    launch(True, [q, kv, cos, sin, pos, first, row, window, comp, wmask, cmask, values], [scores])
+    launch(False, [pos, first, row, cos, sin, values, window], [sinks, outs[0], scores])
+    ttnn.deallocate(scores)
+    ttnn.deallocate(values)
+    return outs, None

@@ -113,7 +113,7 @@ def _reduce(y, chips, packed, retile_weight):
     return y
 
 
-def project_output(w, chips, oa_outs, fid, t_pad, *, reduce, packed, retile=True):
+def project_output(w, chips, oa_outs, fid, t_pad, *, reduce, packed, retile=True, pack_output=False):
     import ttnn
     from tensix_runner import ops
     from . import bh_tp4_ops as tp4
@@ -121,6 +121,10 @@ def project_output(w, chips, oa_outs, fid, t_pad, *, reduce, packed, retile=True
     oa_cat = ttnn.concat(oa_outs, dim=3)
     for t in oa_outs:
         ttnn.deallocate(t)
+    if pack_output and not reduce:
+        y = tp4.local_linear_packed(oa_cat, w.w_ob, fid)
+        ttnn.deallocate(oa_cat)
+        return y
     if reduce and not packed:
         y = tp4.local_linear(oa_cat, w.w_ob, fid)
     else:
@@ -131,7 +135,8 @@ def project_output(w, chips, oa_outs, fid, t_pad, *, reduce, packed, retile=True
     return ops.rows(y, t_pad)
 
 
-def fused_attention(attn, w, qb_flat, kv, decode, fid, comp_pages, comp_mask, c_pad, *, reduce, packed, live_rate=0, single_head_io=False):
+def fused_attention(attn, w, qb_flat, kv, decode, fid, comp_pages, comp_mask, c_pad, *, reduce, packed,
+                    live_rate=0, single_head_io=False, split_rate=None, pack_output=False):
     """Consume Q and KV after the model-specific norms. The reader substitutes this token before the cache write."""
     import ttnn
     from tt_strata.kernels.bh_ds_fused_attn import ds_fused_decode_attn
@@ -157,17 +162,19 @@ def fused_attention(attn, w, qb_flat, kv, decode, fid, comp_pages, comp_mask, c_
         scale=attn.scale,
         live_rate=live_rate,
         **({"single_head_io": True} if single_head_io else {}),
+        **({"split_rate": split_rate} if split_rate is not None else {}),
     )
     ttnn.deallocate(qb_flat)
     ttnn.deallocate(kv)
-    write_row(attn.kv_pages, attn.kv_table, attn.cache_shard, kv_rot, decode.kv_row)
-    ttnn.deallocate(kv_rot)
+    if kv_rot is not None:  # Split PV already committed the substituted page.
+        write_row(attn.kv_pages, attn.kv_table, attn.cache_shard, kv_rot, decode.kv_row)
+        ttnn.deallocate(kv_rot)
 
     oa_outs = []
     for gl in range(attn.o_groups_loc):
         oa_outs.append(tp4.local_linear(out_groups[gl], w.w_oa_groups[gl], fid))
         ttnn.deallocate(out_groups[gl])
-    return project_output(w, attn.chips, oa_outs, fid, 1, reduce=reduce, packed=packed)
+    return project_output(w, attn.chips, oa_outs, fid, 1, reduce=reduce, packed=packed, pack_output=pack_output)
 
 
 def router_weights(dev, store, lid, chips, bias):
@@ -213,11 +220,14 @@ def shared_expert(dev, store, lid, chips, limit, *, fast_dense):
     )
 
 
-def experts(moe, x_row, ids_d, w_d, shared_mlp, *, reduce, packed, spread=False, gu_exp_cpb=10, retile=True, expert_pair=False):
+def experts(moe, x_row, ids_d, w_d, shared_mlp, *, reduce, packed, spread=False, gu_exp_cpb=10, retile=True,
+            expert_pair=False, expert_pack=None):
     import ttnn
     from tt_strata.kernels import strata_moe as sm
 
-    pack = dict(moe.P, gu_spread=True) if spread else moe.P
+    pack = moe.P if expert_pack is None else expert_pack
+    if spread:
+        pack = dict(pack, gu_spread=True)
     if expert_pair:
         pack = dict(pack, i4_expert_pair=True)
     try:

@@ -9,7 +9,7 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "strata_cb_order.h"
-#if (STRATA_CB_RMS_ONES || STRATA_CB_RMS_PACK || STRATA_CB_RMS_OWN || \
+#if (defined(STRATA_RMS_CLOSE) || STRATA_CB_RMS_ONES || STRATA_CB_RMS_PACK || STRATA_CB_RMS_OWN || \
     STRATA_CB_RMS_GAMMA || STRATA_CB_RMS_RESIDUAL)
 #include "strata_store_done.h"
 #endif
@@ -62,9 +62,29 @@ void kernel_main() {
     const uint32_t lwscr = lscr + KT * 128u;
     const uint32_t lrscr = lwscr + (HAS_W ? n_own * 64u : 0u);
 
+#ifdef STRATA_RMS_CLOSE
+    constexpr auto index_args = TensorAccessorArgs<res_args.next_compile_time_args_offset()>();
+    const auto index = TensorAccessor(index_args, get_arg_val<uint32_t>(a++), 4u);
+    const uint64_t src = index.get_noc_addr(0);
+    const uint32_t at = lscr + ((static_cast<uint32_t>(src) - lscr) & 63u);
+    noc_async_read(src, at, 4);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const bool close = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(at) < STRATA_RMS_CLOSE;
+    cb_reserve_back(18, 1);
+    auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18));
+    flag[0] = close;
+    strata::store_done(flag);
+    cb_push_back(18, 1);
+    if (!close) return;
+#endif
     const auto x_acc = TensorAccessor(x_args, x_addr, frms::BF_TILE);
     for (uint32_t t = 0; t < KT; ++t) {
+#ifdef STRATA_RMS_OFFSET
+        const uint64_t xa = x_acc.get_noc_addr(STRATA_RMS_OFFSET + t);
+#else
         const uint64_t xa = x_acc.get_noc_addr(t);
+#endif
         noc_async_read(xa, lscr + t * 128u, 32);
         noc_async_read(xa + 512u, lscr + t * 128u + 64u, 32);
     }
