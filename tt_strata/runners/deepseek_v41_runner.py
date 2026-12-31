@@ -538,14 +538,19 @@ class BlackholeEngram:
 def _ds_fast_streams(store=None, *, chips: int = 0) -> bool:
     # The calibrated DeepSeek pack is loaded through the runner's EP image loader.
     meta = getattr(store, "meta", {})
+    try:  # the packer's calibrated stores say so in every expert layer
+        layer = json.loads((store.root / "experts" / "layer_00.mckp.json").read_text())
+    except (AttributeError, OSError, ValueError):
+        layer = {}
     default = (
         chips == 4
         and meta.get("model") == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-        and meta.get("codec") == "MIXED_MCKP_S3K_S2K_S15_5TRIT_G128_LDLQ"
+        and str(meta.get("codec", "")).startswith("MIXED_MCKP_S3K_S2K_S15_5TRIT_G128")
+        and layer.get("pack_version") == "v3_mckp_calibrated"
         and meta.get("calibrated", True) is True
         and meta.get("expert_sharding", meta.get("sharding", "ep")) == "ep"
     )
-    return os.environ.get("STRATA_DS_FAST_STREAMS", "1" if default else "0") == "1"
+    return (os.environ.get("STRATA_DS_FAST_STREAMS") or ("1" if default else "0")) == "1"
 
 
 class BlackholePipelinedMHC:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,6 +16,7 @@ from tt_strata.runners.deepseek_v41_runner import DeepSeekV41StrataHost
 
 @pytest.mark.parametrize("chips, metadata, override, expected", [
     (4, {}, None, True),
+    (4, {"pack_version": "v2_mckp_ldlq"}, None, False),
     (4, {}, "0", False),
     (2, {}, None, False),
     (4, {"model": "other"}, None, False),
@@ -23,7 +25,7 @@ from tt_strata.runners.deepseek_v41_runner import DeepSeekV41StrataHost
     (4, {"expert_sharding": "tp4_i"}, None, False),
     (2, {}, "1", True),
 ])
-def test_imported_host_sets_fast_streams(monkeypatch, chips, metadata, override, expected):
+def test_imported_host_sets_fast_streams(monkeypatch, tmp_path, chips, metadata, override, expected):
     from tt_strata import kernels
     from tt_strata.runners import bh_tp4_ops as tp4, deepseek_v41_runner as ds
 
@@ -34,12 +36,15 @@ def test_imported_host_sets_fast_streams(monkeypatch, chips, metadata, override,
         monkeypatch.setenv("STRATA_DS_FAST_STREAMS", override)
     meta = {
         "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-        "codec": "MIXED_MCKP_S3K_S2K_S15_5TRIT_G128_LDLQ",
+        "codec": "MIXED_MCKP_S3K_S2K_S15_5TRIT_G128",
         **metadata,
     }
+    (tmp_path / "experts").mkdir()
+    (tmp_path / "experts" / "layer_00.mckp.json").write_text(
+        json.dumps({"pack_version": meta.pop("pack_version", "v3_mckp_calibrated")}))
     cfg = dict(hidden_size=32, hc_mult=4, hc_eps=1e-6, rms_norm_eps=1e-6, vocab_size=32,
                num_hidden_layers=1, qk_rope_head_dim=64, hc_sinkhorn_iters=20, sliding_window=128, head_dim=512)
-    store = SimpleNamespace(meta=meta, cfg=cfg, get_global=lambda _: torch.zeros(32, 32),
+    store = SimpleNamespace(root=tmp_path, meta=meta, cfg=cfg, get_global=lambda _: torch.zeros(32, 32),
                             get_layer=lambda *_: torch.zeros(1))
     tt = SimpleNamespace(as_tensor=Mock(), ShardTensorToMesh=Mock(), bfloat16="bf16",
                          ROW_MAJOR_LAYOUT="row", DRAM_MEMORY_CONFIG="dram")
