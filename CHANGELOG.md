@@ -17,6 +17,9 @@
   stream path is enabled by default there. Logits round differently from
   v0.1.8, so greedy tokens can change ({ds_token_agreement}).
   Set `STRATA_DS_FAST_STREAMS=0` to turn off the path.
+- Remove `TT_METAL_ENABLE_L1_DATA_CACHE_*` variables from the environment at
+  start and print one line saying so. The kernels expect Blackhole's L1 data
+  cache off, TT-NN's default.
 
 ## v0.1.8
 
