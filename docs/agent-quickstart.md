@@ -44,10 +44,10 @@ ls /dev/tenstorrent                    # needs the device: 0 1 2 3 by-id
 cat /sys/module/tenstorrent/version    # needs the device: 2.12.0 on our QuietBox 2
 ```
 
-Install the `v0.1.8` tag with pinned host dependencies (CPU build of PyTorch, no `ttnn`):
+Install the `v0.1.9` tag with pinned host dependencies (CPU build of PyTorch, no `ttnn`):
 
 ```sh
-git clone --branch v0.1.8 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.9 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python --torch-backend cpu -e ".[dev,quant]" \
