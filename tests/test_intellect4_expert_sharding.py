@@ -41,6 +41,7 @@ def test_decode_expert_pack_keeps_prefill_mode(monkeypatch):
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
     monkeypatch.delenv("STRATA_I4_FAST", raising=False)
     monkeypatch.delenv("STRATA_I4_EXPERT", raising=False)
+    monkeypatch.setenv("STRATA_I4_EXPERT_PAIR", "1")
     monkeypatch.setenv("STRATA_I4_PROJ", "0")
     monkeypatch.setenv("STRATA_I4_COMP", "0")
     pack = dict(H=4096, I=2048, chips=4, sharding="ep", routed_codecs={CODEC_S2K})
@@ -56,14 +57,19 @@ def test_decode_expert_pack_keeps_prefill_mode(monkeypatch):
     assert "i4_expert_pair" not in pack and "fast_mckp_selector" not in pack
 
 
-@pytest.mark.parametrize("switch, value", [("STRATA_GU_ROW_SPLIT", "1"), ("STRATA_I4_EXPERT_PAIR", "0")])
+@pytest.mark.parametrize("switch, value", [("STRATA_GU_ROW_SPLIT", "1"), ("STRATA_I4_EXPERT_PAIR", "0"),
+                                           ("STRATA_I4_EXPERT_PAIR", None)])
 def test_decode_expert_pack_leaves_the_pair_readers_off(monkeypatch, switch, value):
     monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
     for name in ("STRATA_I4_FAST", "STRATA_I4_EXPERT"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("STRATA_I4_PROJ", "0")
     monkeypatch.setenv("STRATA_I4_COMP", "0")
-    monkeypatch.setenv(switch, value)
+    monkeypatch.setenv("STRATA_I4_EXPERT_PAIR", "1")
+    if value is None:
+        monkeypatch.delenv(switch)
+    else:
+        monkeypatch.setenv(switch, value)
     moe = SimpleNamespace(P=dict(H=4096, I=2048, chips=4, sharding="ep", routed_codecs={CODEC_S2K}))
     host = runner.Intellect4StrataHost.__new__(runner.Intellect4StrataHost)
     host.fast_decode, host.expert_sharding, host.chips = True, "ep", 4

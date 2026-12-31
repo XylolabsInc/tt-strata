@@ -1039,7 +1039,7 @@ class Intellect4StrataHost:
                 moe.fast_pack = dict(moe.P)
                 if ((moe.P["H"], moe.P["I"], moe.P.get("gt", 2)) == (4096, 2048, 2)
                         and os.environ.get("STRATA_GU_ROW_SPLIT", "0").strip() != "1"  # the pair readers take whole rows
-                        and os.environ.get("STRATA_I4_EXPERT_PAIR") != "0"):
+                        and os.environ.get("STRATA_I4_EXPERT_PAIR") == "1"):  # slower on the chips, so opt-in
                     moe.fast_pack["i4_expert_pair"] = True
                 mckp_dispatch.configure(moe.fast_pack, "intellect4", selector=selector)
             self._decode_selector = selector

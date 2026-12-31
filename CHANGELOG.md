@@ -5,17 +5,21 @@
 
 ## v0.1.9
 
-- Decode INTELLECT-4 on four Blackhole chips at {i4_v019_tps} tokens per
-  second, up from {i4_v018_tps}. The fast decode path splits sink attention,
+- Decode INTELLECT-4 on four Blackhole chips at 26.7 tokens per
+  second, up from 21.9. The fast decode path splits sink attention,
   joins Q and KV projection with their norms and a packed output projection,
-  uses fast expert unpack with paired reads where supported, and fuses compressor projection and cache updates. Logits round
-  differently from v0.1.8, so greedy tokens can change ({i4_token_agreement}).
+  uses fast expert unpack, and fuses compressor projection and cache updates. Logits round
+  differently from v0.1.8, so greedy tokens can change (the next token is
+  the same at 98.0 % of scored positions).
   Set `STRATA_I4_SINK`, `STRATA_I4_PROJ`, `STRATA_I4_EXPERT` or
-  `STRATA_I4_COMP` to `0` to turn off that path.
+  `STRATA_I4_COMP` to `0` to turn off that path. Paired expert readers are off
+  because they were 0.3 tokens per second slower; `STRATA_I4_EXPERT_PAIR=1`
+  turns them on.
 - Decode DeepSeek-V4.1-Flash on four Blackhole chips with the calibrated EP
-  store at {ds_v019_tps} tokens per second, up from {ds_v018_tps}. The fast
+  store at 9.55 tokens per second, up from 7.33. The fast
   stream path is enabled by default there. Logits round differently from
-  v0.1.8, so greedy tokens can change ({ds_token_agreement}).
+  v0.1.8, so greedy tokens can change (the next token is the same at 70 of
+  72 scored positions).
   With the default collective mode it also runs the reduction and residual
   injection in one program. Set `STRATA_DS_FAST_STREAMS=0` to turn off the path.
 - Remove `TT_METAL_ENABLE_L1_DATA_CACHE_*` variables from the environment at
