@@ -56,6 +56,24 @@ def test_decode_expert_pack_keeps_prefill_mode(monkeypatch):
     assert "i4_expert_pair" not in pack and "fast_mckp_selector" not in pack
 
 
+@pytest.mark.parametrize("switch, value", [("STRATA_GU_ROW_SPLIT", "1"), ("STRATA_I4_EXPERT_PAIR", "0")])
+def test_decode_expert_pack_leaves_the_pair_readers_off(monkeypatch, switch, value):
+    monkeypatch.setenv("STRATA_FAST_MCKP_DEQUANT", "0")
+    for name in ("STRATA_I4_FAST", "STRATA_I4_EXPERT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("STRATA_I4_PROJ", "0")
+    monkeypatch.setenv("STRATA_I4_COMP", "0")
+    monkeypatch.setenv(switch, value)
+    moe = SimpleNamespace(P=dict(H=4096, I=2048, chips=4, sharding="ep", routed_codecs={CODEC_S2K}))
+    host = runner.Intellect4StrataHost.__new__(runner.Intellect4StrataHost)
+    host.fast_decode, host.expert_sharding, host.chips = True, "ep", 4
+    host.layers = [{"moe": moe}]
+
+    host._prepare_decode_paths()
+
+    assert "i4_expert_pair" not in moe.fast_pack
+
+
 def test_stream_split_default_falls_back_to_released_prepare(monkeypatch):
     from tt_strata.kernels import bh_glm53_stream_prepare as fused
 

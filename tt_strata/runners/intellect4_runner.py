@@ -1037,7 +1037,9 @@ class Intellect4StrataHost:
                 # Share the image. Keep prefill's selector and fallback history separate.
                 moe = layer["moe"]
                 moe.fast_pack = dict(moe.P)
-                if (moe.P["H"], moe.P["I"], moe.P.get("gt", 2)) == (4096, 2048, 2):
+                if ((moe.P["H"], moe.P["I"], moe.P.get("gt", 2)) == (4096, 2048, 2)
+                        and os.environ.get("STRATA_GU_ROW_SPLIT", "0").strip() != "1"  # the pair readers take whole rows
+                        and os.environ.get("STRATA_I4_EXPERT_PAIR") != "0"):
                     moe.fast_pack["i4_expert_pair"] = True
                 mckp_dispatch.configure(moe.fast_pack, "intellect4", selector=selector)
             self._decode_selector = selector
