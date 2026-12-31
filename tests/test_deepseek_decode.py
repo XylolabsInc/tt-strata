@@ -3,6 +3,7 @@
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -10,6 +11,54 @@ from test_compressed_decode import StandIn
 
 from tt_strata.runners.compressed_decode import DecodeInputs
 from tt_strata.runners.deepseek_v41_runner import DeepSeekV41StrataHost
+
+
+@pytest.mark.parametrize("chips, metadata, override, expected", [
+    (4, {}, None, True),
+    (4, {}, "0", False),
+    (2, {}, None, False),
+    (4, {"model": "other"}, None, False),
+    (4, {"codec": "other"}, None, False),
+    (4, {"calibrated": False}, None, False),
+    (4, {"expert_sharding": "tp4_i"}, None, False),
+    (2, {}, "1", True),
+])
+def test_imported_host_sets_fast_streams(monkeypatch, chips, metadata, override, expected):
+    from tt_strata import kernels
+    from tt_strata.runners import bh_tp4_ops as tp4, deepseek_v41_runner as ds
+
+    monkeypatch.setenv("STRATA_CHECK_UPLOADS", "0")
+    if override is None:
+        monkeypatch.delenv("STRATA_DS_FAST_STREAMS", raising=False)
+    else:
+        monkeypatch.setenv("STRATA_DS_FAST_STREAMS", override)
+    meta = {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "codec": "MIXED_MCKP_S3K_S2K_S15_5TRIT_G128_LDLQ",
+        **metadata,
+    }
+    cfg = dict(hidden_size=32, hc_mult=4, hc_eps=1e-6, rms_norm_eps=1e-6, vocab_size=32,
+               num_hidden_layers=1, qk_rope_head_dim=64, hc_sinkhorn_iters=20, sliding_window=128, head_dim=512)
+    store = SimpleNamespace(meta=meta, cfg=cfg, get_global=lambda _: torch.zeros(32, 32),
+                            get_layer=lambda *_: torch.zeros(1))
+    tt = SimpleNamespace(as_tensor=Mock(), ShardTensorToMesh=Mock(), bfloat16="bf16",
+                         ROW_MAJOR_LAYOUT="row", DRAM_MEMORY_CONFIG="dram")
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=SimpleNamespace(norm_weight=Mock())))
+    monkeypatch.setattr(kernels, "strata_moe", SimpleNamespace(fwht128_matrix=Mock()), raising=False)
+    monkeypatch.setattr(tp4, "_use_fl", lambda: False)
+    monkeypatch.setattr(tp4, "sharded_col_lm_head", Mock())
+    monkeypatch.setattr(ds, "_to_dev_rep", Mock())
+    monkeypatch.setattr(ds, "_make_j64_dev", Mock())
+    monkeypatch.setattr(ds, "_build_dsv41_rope_dev", Mock())
+    monkeypatch.setattr(ds, "BlackholeDeepSeekV41Attention", Mock(return_value=SimpleNamespace(is_kv_src=False)))
+    monkeypatch.setattr(ds, "BlackholeDeepSeekV41MoE", Mock(return_value=SimpleNamespace(P={})))
+    mhc = Mock()
+    monkeypatch.setattr(ds, "BlackholePipelinedMHC", mhc)
+
+    DeepSeekV41StrataHost(store, "device", chips=chips, max_seq=128)
+
+    assert [call.kwargs["use_fast_aux"] for call in mhc.call_args_list] == [expected, expected]
 
 
 def test_sharded_embedding_and_engram_inputs_change_in_place(monkeypatch):

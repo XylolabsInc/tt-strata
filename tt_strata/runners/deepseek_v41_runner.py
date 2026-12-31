@@ -323,7 +323,8 @@ class DeepSeekV41Store:
         self.root = Path(store_dir)
         cfg_all = json.loads((self.root / "config.json").read_text())
         self.cfg = cfg_all.get("text_config", cfg_all)
-        self.codec = json.loads((self.root / "pack_meta.json").read_text())["codec"]  # the packer names it, not the runner
+        self.meta = json.loads((self.root / "pack_meta.json").read_text())
+        self.codec = self.meta["codec"]
         self.dense_dir = self.root / "dense_q8"
         self._handles: dict[str, object] = {}
         for lid in range(int(self.cfg["num_hidden_layers"])):
@@ -534,8 +535,17 @@ class BlackholeEngram:
         return tuple(out)
 
 
-def _ds_fast_streams() -> bool:
-    return os.environ.get("STRATA_DS_FAST_STREAMS", "0") == "1"
+def _ds_fast_streams(store=None, *, chips: int = 0) -> bool:
+    # The calibrated DeepSeek pack is loaded through the runner's EP image loader.
+    meta = getattr(store, "meta", {})
+    default = (
+        chips == 4
+        and meta.get("model") == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        and meta.get("codec") == "MIXED_MCKP_S3K_S2K_S15_5TRIT_G128_LDLQ"
+        and meta.get("calibrated", True) is True
+        and meta.get("expert_sharding", meta.get("sharding", "ep")) == "ep"
+    )
+    return os.environ.get("STRATA_DS_FAST_STREAMS", "1" if default else "0") == "1"
 
 
 class BlackholePipelinedMHC:
@@ -1397,6 +1407,7 @@ class DeepSeekV41StrataHost:
         self.j64 = _make_j64_dev(dev, chips, int(self.cfg["qk_rope_head_dim"]))
         self.rope_dev = _build_dsv41_rope_dev(dev, chips, self.cfg, max_seq)
 
+        fast_streams = _ds_fast_streams(store, chips=chips)
         self.layers = []
         for lid in range(self.n_layers):
             eng = BlackholeEngram(dev, chips, store, lid, fmt=attn_fmt) if (lid in self.engram_lids and engram_provider is not None) else None
@@ -1406,7 +1417,7 @@ class DeepSeekV41StrataHost:
                 store.get_layer(lid, "hc_attn_base"),
                 store.get_layer(lid, "hc_attn_scale"),
                 hc_mult=self.hc_mult, iters=int(self.cfg["hc_sinkhorn_iters"]),
-                hc_eps=self.hc_eps, rms_eps=self.eps,
+                hc_eps=self.hc_eps, rms_eps=self.eps, use_fast_aux=fast_streams,
             )
             mhc_ffn = BlackholePipelinedMHC(
                 dev, chips,
@@ -1414,7 +1425,7 @@ class DeepSeekV41StrataHost:
                 store.get_layer(lid, "hc_ffn_base"),
                 store.get_layer(lid, "hc_ffn_scale"),
                 hc_mult=self.hc_mult, iters=int(self.cfg["hc_sinkhorn_iters"]),
-                hc_eps=self.hc_eps, rms_eps=self.eps,
+                hc_eps=self.hc_eps, rms_eps=self.eps, use_fast_aux=fast_streams,
             )
             attn_nw = ops.norm_weight(dev, store.get_layer(lid, "attn_norm.weight"), offset=0.0)
             ffn_nw = ops.norm_weight(dev, store.get_layer(lid, "ffn_norm.weight"), offset=0.0)
