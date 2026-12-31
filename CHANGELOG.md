@@ -7,8 +7,8 @@
 
 - Decode INTELLECT-4 on four Blackhole chips at {i4_v019_tps} tokens per
   second, up from {i4_v018_tps}. The fast decode path splits sink attention,
-  joins Q and KV projection, uses fast expert unpack with paired reads where
-  supported, and fuses compressor projection and cache updates. Logits round
+  joins Q and KV projection with their norms and a packed output projection,
+  uses fast expert unpack with paired reads where supported, and fuses compressor projection and cache updates. Logits round
   differently from v0.1.8, so greedy tokens can change ({i4_token_agreement}).
   Set `STRATA_I4_SINK`, `STRATA_I4_PROJ`, `STRATA_I4_EXPERT` or
   `STRATA_I4_COMP` to `0` to turn off that path.
@@ -16,10 +16,12 @@
   store at {ds_v019_tps} tokens per second, up from {ds_v018_tps}. The fast
   stream path is enabled by default there. Logits round differently from
   v0.1.8, so greedy tokens can change ({ds_token_agreement}).
-  Set `STRATA_DS_FAST_STREAMS=0` to turn off the path.
+  With the default collective mode it also runs the reduction and residual
+  injection in one program. Set `STRATA_DS_FAST_STREAMS=0` to turn off the path.
 - Remove `TT_METAL_ENABLE_L1_DATA_CACHE_*` variables from the environment at
   start and print one line saying so. The kernels expect Blackhole's L1 data
-  cache off, TT-NN's default.
+  cache off, TT-NN's default. If TT-NN was imported before `tt_strata` while
+  one of them was set, the import stops with an error.
 
 ## v0.1.8
 

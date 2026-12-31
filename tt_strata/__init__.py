@@ -12,5 +12,7 @@ __version__ = "0.1.9"
 _removed = sorted(k for k in os.environ if k.startswith("TT_METAL_ENABLE_L1_DATA_CACHE"))
 for _name in _removed:
     del os.environ[_name]
+if _removed and "ttnn" in sys.modules:  # TT-Metal may have read them already
+    raise RuntimeError(f"tt-strata: unset {', '.join(_removed)}: TT-NN was imported before tt_strata, and its kernels need the L1 data cache off")
 if _removed:
     print(f"tt-strata: removed {', '.join(_removed)} from the environment, its kernels need the L1 data cache off", file=sys.stderr)

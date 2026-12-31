@@ -23,5 +23,12 @@ def test_l1_data_cache_variables_are_removed_at_import():
     assert "TT_METAL_ENABLE_L1_DATA_CACHE_CORES, TT_METAL_ENABLE_L1_DATA_CACHE_RISCVS" in lines[0]
 
 
+def test_import_fails_when_ttnn_came_first(tmp_path):
+    (tmp_path / "ttnn.py").write_text("")
+    env = {**os.environ, "TT_METAL_ENABLE_L1_DATA_CACHE_CORES": "all", "PYTHONPATH": os.pathsep.join([str(tmp_path), str(ROOT)])}
+    r = subprocess.run([sys.executable, "-c", "import ttnn, tt_strata"], env=env, capture_output=True, text=True)
+    assert r.returncode != 0 and "TT-NN was imported before" in r.stderr
+
+
 def test_nothing_is_printed_without_them():
     assert run({}).stderr == ""
