@@ -85,7 +85,7 @@ def test_projection_dispatch(monkeypatch, rows, native_gu, native_dn):
     import tt_strata.kernels as kernels
     from tt_strata.kernels import glimmer_projection
 
-    for part in ("GU", "DN"):
+    for part in ("GU", "DN", "FWHT"):
         monkeypatch.delenv("STRATA_GLIM_PREFILL_" + part, raising=False)
     p = pack()
     if native_gu:
@@ -102,7 +102,9 @@ def test_projection_dispatch(monkeypatch, rows, native_gu, native_dn):
         assert tile_view
         if x is source:
             assert (rows_pad, dim, tiled_output) == (rows, 6656, gu)
+            assert kw["flat_l1"] is gu
             return "xrot"
+        assert not kw.get("flat_l1")
         assert x == "h"
         assert (rows_pad, dim, tiled_output) == (4 * rows, 1280, True)
         return "hrot"

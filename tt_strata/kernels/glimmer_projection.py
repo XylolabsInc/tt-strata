@@ -23,7 +23,7 @@ def project(x, pack, *, down):
     )
     # One interleaved L1 copy feeds the workers. Each GU worker uses an input
     # tile for the two columns of a pair in each of two local experts and two banks.
-    tiles = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
+    tiles = x if x.memory_config() == ttnn.L1_MEMORY_CONFIG else ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
     ra, wa = _accessor_args(tiles), _accessor_args(out, ids, tiles)
     fidelity = sm._moe_fidelity()
     key = (id(dev), down, ra, wa, str(fidelity))
@@ -71,7 +71,8 @@ def project(x, pack, *, down):
         rd[c.x][c.y] = [src, w, bank, j]
         wr[c.x][c.y] = [dst, local, bank, j, src]
     ttnn.generic_op([tiles, weights, ids, out], prog)
-    ttnn.deallocate(tiles)
+    if tiles is not x:
+        ttnn.deallocate(tiles)
     if down:
         # Match ordered_sum's final rounding, including exact half ties.
         rounded = ttnn.typecast(out, ttnn.bfloat16)

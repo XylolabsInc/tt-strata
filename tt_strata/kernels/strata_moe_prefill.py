@@ -89,7 +89,7 @@ def _check_bucket_capacity(hdr, max_buckets):
 
 def _fwht128_batched_tile(
     x_tile, h128, *, rows_pad: int, dim: int, tiled_output: bool = False, deallocate_input: bool = False,
-    tile_view: bool = False,
+    tile_view: bool = False, flat_l1: bool = False,
 ):
     """Apply FWHT independently to each 128-column group of a padded batch."""
     n_blk = dim // 128
@@ -104,8 +104,14 @@ def _fwht128_batched_tile(
         and x_tile.layout == ttnn.TILE_LAYOUT
         and not x_tile.memory_config().is_sharded()
     )
+    placement = {}
     if tile_view:
         path_in_use("STRATA_TILE_FWHT")
+        if flat_l1 and tiled_output:
+            # All vectors use the same matrix. Flatten only where the
+            # resulting matmul schedule preserves the original rounding.
+            mat_shape = (1, 1, rows_pad * n_blk, 128)
+            placement["memory_config"] = ttnn.L1_MEMORY_CONFIG
         # Four consecutive tiles cover 32 independent 128-element vectors.
         # The view permutes whole vectors. The inverse view undoes this
         # permutation because the same matrix acts on every vector.
@@ -124,7 +130,7 @@ def _fwht128_batched_tile(
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
     )
-    t_out = ttnn.matmul(t_in, h128, compute_kernel_config=ck)
+    t_out = ttnn.matmul(t_in, h128, compute_kernel_config=ck, **placement)
     if tile_view:
         # t_in aliases x_tile until matmul consumes it.
         if deallocate_input:

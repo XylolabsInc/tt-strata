@@ -647,3 +647,31 @@ with 512-row capacity on the TP4 Blackhole path that needs the FP32
 fallback. Set `STRATA_GLIM_PREFILL_NORM=0` before loading to skip
 the extra allocation. Smaller pieces and decode use the original
 weights.
+
+### D9. Feed the gate/up transform directly into L1
+
+With 512 rows and the native gate/up reader we can put all 26,624
+hidden 128-element vectors in one matrix. The tiled view still
+permutes whole vectors. Gate/up reads the result directly from L1.
+`STRATA_GLIM_PREFILL_FWHT=0` restores the grouped transform and copy.
+
+These first-layer times include moving the result to L1, scaled to
+52 calls. Each uses the median of three batches of 20. All four
+hidden transforms matched. The counts in the last column cover the
+four ranks combined.
+
+| Grouping | Destination | Hidden ms | Intermediate ms | Changed intermediate values |
+| --- | --- | ---: | ---: | ---: |
+| Groups of 32 token rows | DRAM | 6.56 | 11.95 | 0 |
+| One matrix | DRAM | 3.82 | 3.15 | 330 |
+| Groups of 32 token rows | L1 | 4.26 | 14.48 | 330 |
+| One matrix | L1 | 2.16 | 1.71 | 330 |
+
+The intermediate transform stayed grouped in DRAM for this run.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D9 | 2507.91 | 2380.75 | 2181.09 | 51.76 |
+
+Median seconds were 0.204154, 1.720469 and 7.511856. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
