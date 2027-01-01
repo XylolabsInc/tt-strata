@@ -403,3 +403,25 @@ On piece 31 the two attention intervals together cost 180.23 ms.
 The projections cost 263.47 ms, already beyond the 170.67 ms budget
 for 3,000 tok/s. On that piece the two gathers took 40.76 ms, their
 local reductions 30.41 ms and Q, gate, K and V together 34.15 ms.
+
+### D1. Bound the sliding SDPA read
+
+On four chips, for the 2048-token window and aligned piece starts
+beyond it, [attention](tt_strata/runners/prompt_pieces.py) passes a
+short page table starting one window before the first query. Query
+indices start at 2048 in that view. The causal and sliding masks still
+apply, including on padded tails. The write table uses the original
+absolute positions. Global layers, RoPE and decode keep their existing
+positions. `STRATA_GLIM_PREFILL_WINDOW=0` disables the change.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D1 | 1020.75 | 1000.73 | 960.28 | 51.53 |
+
+Median seconds were 0.501592, 4.093027 and 17.061690. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+The sliding layers took 20.32, 20.25, 20.25 and 20.25 ms on pieces
+4, 7, 15 and 31. Piece 31 fell to 557.65 ms, with global attention
+still at 43.62 ms. The shorter table saved 1.642 s on pp16384.
+The measured SDPA program uses 32-row Q and K chunks on an 11 × 10
+grid with exact exponential mode and one K split.

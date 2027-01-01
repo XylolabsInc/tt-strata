@@ -139,3 +139,45 @@ def test_projection_dispatch(monkeypatch, rows, native_gu, native_dn):
     assert steps == ["reuse" if gu else "gu"] + (["fused"] if dn else ["down", "fold"])
     assert (rows in buckets) == (not (gu and dn))
     assert p["dn_cpb"] == 10
+
+
+@pytest.mark.parametrize("pos,rows", [(2048, 512), (2560, 32), (4096, 128), (15872, 512)])
+def test_window_read_view_keeps_global_writes(monkeypatch, pos, rows):
+    from tt_strata.runners.prompt_pieces import attend_paged
+
+    device = SimpleNamespace(get_num_devices=lambda: 4)
+    block = 32
+    cache = SimpleNamespace(shape=(512, 1, block, 128))
+    writes = []
+    kv = SimpleNamespace(
+        k=cache, v=cache, blocks=512, device=device,
+        fill=lambda k, v, page_table: writes.append(page_table),
+    )
+    def read(q, k, v, table, *, chunk_start_idx_tensor, sliding_window_size):
+        assert k is v is cache and sliding_window_size == 2048
+        return table, chunk_start_idx_tensor
+
+    tt = SimpleNamespace(
+        from_torch=lambda x, **kw: x, int32=torch.int32, ROW_MAJOR_LAYOUT="rm",
+        ReplicateTensorToMesh=lambda dev: dev,
+        transformer=SimpleNamespace(chunked_scaled_dot_product_attention=read),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    q = SimpleNamespace(shape=(1, 8, rows, 128))
+    def run(bound):
+        return attend_paged(kv, q, None, None, pos, bound_window=bound, sliding_window_size=2048)
+
+    full, absolute = run(False)
+    view, offset = run(True)
+    assert absolute.item() == pos and offset.item() == 2048
+    assert writes[0] is writes[1] and writes[1][0, 0] == pos // block
+    assert view is run(True)[0] and view.shape[1] % 8 == 0
+    if pos == 2048:
+        assert view is full
+    else:
+        assert view.shape[1] == (2048 + rows + 255) // 256 * 8
+    # The first and last queries see the same physical keys after rebasing.
+    for i in (0, rows - 1):
+        keys = torch.arange(pos + i - 2047, pos + i + 1)
+        relative = keys - (pos - offset.item())
+        assert torch.equal(view[0, relative // block] * block + relative % block, keys)

@@ -180,7 +180,28 @@ def paged_prefill_tables(kv, pos_start: int):
     return pages[pos_start]
 
 
-def attend_paged(kv, q, k, v, pos_start: int, *, fill=None, **kw):
+def _window_read_tables(kv, pos_start, rows, window):
+    """Rebase only SDPA's view. Keep one complete window before the first query."""
+    import ttnn
+
+    block = int(kv.k.shape[2])
+    first = (pos_start - window) // block
+    end = (pos_start + rows + block - 1) // block
+    pages = kv.__dict__.setdefault("window_pages", {})
+    key = first, end, window
+    if key not in pages:
+        table = torch.arange(first, end, dtype=torch.int32)
+        table = torch.nn.functional.pad(table, (0, -len(table) % 8)).reshape(1, -1)
+        rm = dict(dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=kv.device,
+                  **_replicated(kv.device, kv.device.get_num_devices()))
+        pages[key] = (
+            ttnn.from_torch(table, **rm),
+            ttnn.from_torch(torch.tensor([window], dtype=torch.int32), **rm),
+        )
+    return pages[key]
+
+
+def attend_paged(kv, q, k, v, pos_start: int, *, fill=None, bound_window=False, **kw):
     """Write a piece's keys and values [1, heads, rows, dim] to a PagedKV cache and attend from q.
 
     The first piece attends to itself, later ones to the cache. `fill` replaces (k, v) in the cache when its format
@@ -194,6 +215,10 @@ def attend_paged(kv, q, k, v, pos_start: int, *, fill=None, **kw):
         return ttnn.transformer.scaled_dot_product_attention(q, k, v, is_causal=True, **kw)
     table, whole, start = paged_prefill_tables(kv, pos_start)
     kv.fill(k_cache, v_cache, page_table=table)
+    if bound_window:
+        window = kw.get("sliding_window_size")
+        if window and pos_start > window and (pos_start - window) % int(kv.k.shape[2]) == 0:
+            whole, start = _window_read_tables(kv, pos_start, int(q.shape[-2]), window)
     return ttnn.transformer.chunked_scaled_dot_product_attention(
         q, kv.k, kv.v, whole, chunk_start_idx_tensor=start, **kw
     )

@@ -346,6 +346,10 @@ class BlackholeGlimmerAttention:
             k = k_r
 
         sdpa_kw = {"sliding_window_size": self.window} if self.window is not None else {}
+        if (self.window == 2048 and self.chips == 4 and pos_start % 512 == 0
+                and os.environ.get("STRATA_GLIM_PREFILL", "1") == "1"
+                and os.environ.get("STRATA_GLIM_PREFILL_WINDOW", "1") == "1"):
+            sdpa_kw["bound_window"] = True
         a = attend_paged(
             self.kv,
             q,
