@@ -118,7 +118,7 @@ void kernel_main() {
             read_input<cb_second>(x, round * 16 + first_row(bank) + 4, q);
         }
     }
-    constexpr uint32_t out_bytes = rounds == 4 ? 4096 : bf;
+    constexpr uint32_t out_bytes = bf;
     const auto y = TensorAccessor(args, get_arg_val<uint32_t>(0), out_bytes);
 
 #ifdef GLIMMER_DOWN
@@ -158,7 +158,9 @@ void kernel_main() {
 }
 
 #elif defined(GLIMMER_COMPUTE)
+#define INP_FLOAT32 1
 #include "strata_compat.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 
@@ -267,6 +269,13 @@ void kernel_main() {
                 add_binary_tile(0, e, 0);
                 add_binary_tile(4, 4 + e, 4);
             }
+            // A direct BF16 pack rounds halfway cases differently from
+            // ordered_sum. Use the explicit FP32-to-BF16 conversion first.
+            constexpr auto fp = static_cast<uint32_t>(DataFormat::Float32);
+            constexpr auto bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
+            typecast_tile_init<fp, bf16>();
+            typecast_tile<fp, bf16>(0);
+            typecast_tile<fp, bf16>(4);
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_out);

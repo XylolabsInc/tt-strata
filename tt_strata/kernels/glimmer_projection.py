@@ -17,9 +17,8 @@ def project(x, pack, *, down):
     weights = pack["native_dn" if down else "native_gu"]
     shape = [1, 1, 512, 6656] if down else [1, 1, 2048, 1280]
     ids = pack["local_ids"]
-    dtype, page = (ttnn.float32, 4096) if down else (ttnn.bfloat16, 2048)
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
+        ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
     )
     # One interleaved L1 copy feeds the workers. Each GU worker uses an input
     # tile for the two columns of a pair in each of two local experts and two banks.
@@ -39,7 +38,7 @@ def project(x, pack, *, down):
             _cb(cores, 3, ttnn.bfloat16, 2048, cols * 16),
             _cb(cores, 4, ttnn.float32, 4096, cols * 8),
             _cb(cores, 5, ttnn.uint32, 4096, 1),
-            _cb(cores, 16, dtype, page, 8),
+            _cb(cores, 16, ttnn.bfloat16, 2048, 8),
         ]
 
         if down:
@@ -73,9 +72,4 @@ def project(x, pack, *, down):
     ttnn.generic_op([tiles, weights, ids, out], prog)
     if tiles is not x:
         ttnn.deallocate(tiles)
-    if down:
-        # Match ordered_sum's final rounding, including exact half ties.
-        rounded = ttnn.typecast(out, ttnn.bfloat16)
-        ttnn.deallocate(out)
-        return rounded
     return out

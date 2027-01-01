@@ -675,3 +675,22 @@ The intermediate transform stayed grouped in DRAM for this run.
 
 Median seconds were 0.204154, 1.720469 and 7.511856. All 15 prefill
 heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+
+### D10. Convert the local sum in the down kernel
+
+After the last ordered FP32 add, the down kernel now runs an explicit
+FP32-to-BF16 conversion in the destination registers. It then packs
+the already rounded value. This avoids a write and read of the FP32
+output. The first layer matched on all ranks, including the halfway
+cases that failed at C2. Three batches of 20 calls scaled to 52
+layers took 34.96 ms with separate conversion and 33.02 ms with
+conversion inside the kernel.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D10 | 2535.77 | 2402.43 | 2198.07 | 51.55 |
+
+Median seconds were 0.201911, 1.704940 and 7.453818. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+On piece 31, gate/up took 42.00 ms, down 31.31 ms, the two gathers
+38.37 ms and global attention with KV writes 44.23 ms.
