@@ -89,7 +89,7 @@ def _check_bucket_capacity(hdr, max_buckets):
 
 def _fwht128_batched_tile(
     x_tile, h128, *, rows_pad: int, dim: int, tiled_output: bool = False, deallocate_input: bool = False,
-    tile_view: bool = False, flat_l1: bool = False,
+    tile_view: bool = False, tile_groups: int | None = None, l1_output: bool = False,
 ):
     """Apply FWHT independently to each 128-column group of a padded batch."""
     n_blk = dim // 128
@@ -107,10 +107,14 @@ def _fwht128_batched_tile(
     placement = {}
     if tile_view:
         path_in_use("STRATA_TILE_FWHT")
-        if flat_l1 and tiled_output:
-            # All vectors use the same matrix. Flatten only where the
-            # resulting matmul schedule preserves the original rounding.
-            mat_shape = (1, 1, rows_pad * n_blk, 128)
+        if tile_groups is not None:
+            # A group must contain whole 32-row tiles. Grouping can
+            # affect matmul rounding, so only opt in for measured shapes.
+            vectors = rows_pad * n_blk
+            if tile_groups < 1 or vectors % (TILE * tile_groups):
+                raise ValueError("Each Hadamard group must contain whole tiles")
+            mat_shape = (1, tile_groups, vectors // tile_groups, 128)
+        if l1_output and tiled_output:
             placement["memory_config"] = ttnn.L1_MEMORY_CONFIG
         # Four consecutive tiles cover 32 independent 128-element vectors.
         # The view permutes whole vectors. The inverse view undoes this

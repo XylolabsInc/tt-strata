@@ -98,13 +98,15 @@ def test_projection_dispatch(monkeypatch, rows, native_gu, native_dn):
     buckets = {}
     source = SimpleNamespace(shape=(1, 1, rows, 6656), device=lambda: None)
 
-    def rotate(x, h128, *, dim, rows_pad, tile_view, tiled_output, **kw):
+    def rotate(x, h128, *, dim, rows_pad, tile_view, tiled_output, tile_groups, l1_output=False, **kw):
         assert tile_view
         if x is source:
             assert (rows_pad, dim, tiled_output) == (rows, 6656, gu)
-            assert kw["flat_l1"] is gu
+            assert l1_output is (gu and tuned)
+            assert tile_groups == (1 if gu and tuned else None)
             return "xrot"
-        assert not kw.get("flat_l1")
+        assert not l1_output
+        assert tile_groups == (20 if dn and tuned else None)
         assert x == "h"
         assert (rows_pad, dim, tiled_output) == (4 * rows, 1280, True)
         return "hrot"
@@ -138,8 +140,12 @@ def test_projection_dispatch(monkeypatch, rows, native_gu, native_dn):
     monkeypatch.setattr(gp, "ordered_sum", fold)
     monkeypatch.setattr(gp, "reduce_prompt", sm.reduce_sum_mesh)
     monkeypatch.setattr(glimmer_projection, "project", project)
-    assert gp.forward(source, p, buckets, object()) == ("local", 4)
-    assert steps == ["reuse" if gu else "gu"] + (["fused"] if dn else ["down", "fold"])
+    for tuned in (True, False):
+        if not tuned:
+            monkeypatch.setenv("STRATA_GLIM_PREFILL_FWHT", "0")
+        steps.clear()
+        assert gp.forward(source, p, buckets, object()) == ("local", 4)
+        assert steps == ["reuse" if gu else "gu"] + (["fused"] if dn else ["down", "fold"])
     assert (rows in buckets) == (not (gu and dn))
     assert p["dn_cpb"] == 10
 

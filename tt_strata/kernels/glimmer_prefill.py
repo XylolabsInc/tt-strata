@@ -96,9 +96,10 @@ def forward(x, pack, buckets, h128):
         hdr, desc = buckets[rows]
     from .glimmer_projection import project
 
+    tune_fwht = os.environ.get("STRATA_GLIM_PREFILL_FWHT", "1") == "1"
     xrot = batch._fwht128_batched_tile(
         x, h128, rows_pad=rows, dim=6656, tile_view=True, tiled_output=reuse,
-        flat_l1=reuse and os.environ.get("STRATA_GLIM_PREFILL_FWHT", "1") == "1",
+        tile_groups=1 if reuse and tune_fwht else None, l1_output=reuse and tune_fwht,
     )
     if reuse:
         h = project(xrot, pack, down=False)
@@ -107,6 +108,7 @@ def forward(x, pack, buckets, h128):
     ttnn.deallocate(xrot)
     hrot = batch._fwht128_batched_tile(
         h, h128, rows_pad=4 * rows, dim=1280, tile_view=True, tiled_output=True, deallocate_input=True,
+        tile_groups=20 if fuse and tune_fwht else None,
     )
     if fuse:
         local = project(hrot, pack, down=True)

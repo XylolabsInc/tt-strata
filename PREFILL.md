@@ -694,3 +694,81 @@ Median seconds were 0.201911, 1.704940 and 7.453818. All 15 prefill
 heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
 On piece 31, gate/up took 42.00 ms, down 31.31 ms, the two gathers
 38.37 ms and global attention with KV writes 44.23 ms.
+
+### D11. Integrated rerun and projection read schedules
+
+A fresh process loaded the D10 source, including the new RMSNorm
+packing and dispatch. All 15 prefill heads, 12 KV hashes, 22 decode
+heads and 70 greedy IDs matched. Median seconds were 0.201631,
+1.700479 and 7.444931.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D10 rerun | 2539.29 | 2408.73 | 2200.69 | 51.47 |
+
+We timed three batches of 24 first-layer calls, scaled to 52 layers.
+The shared barrier waits for both weight levels and X before releasing
+either to compute. The staggered schedule varies the first row and K
+tile by worker. Double buffering the levels requires using a single
+buffer for gate/up's second group of X rows.
+
+| Schedule | Gate/up ms | Down ms |
+| --- | ---: | ---: |
+| D10 | 44.27 | 33.53 |
+| Shared barrier | 61.78 | 39.81 |
+| Stagger X | 45.16 | 32.62 |
+| Double buffer levels | 48.11 | 33.99 |
+| Double buffer and share barrier | 61.48 | 39.12 |
+| Double buffer and stagger X | 47.10 | 33.08 |
+
+All matched on every rank. None cleared the 4% threshold in either
+projection. We kept the D10 schedules.
+
+### D12. Group the intermediate transform into 20 batches
+
+With 2048 rows the intermediate transform has 20,480 independent
+vectors of width 128. Each of 20 groups has 1024 vectors, or 32
+tile rows. The output stays in DRAM until the down reader moves it
+to L1. The inverse view restores the original dimensions. Smaller
+pieces, the generic down reader and `STRATA_GLIM_PREFILL_FWHT=0`
+retain the original grouping.
+
+We repeated the D9 first-layer test with 32, 16, 8, 4, 2, 1, 5, 10
+and 20 groups. Only two DRAM variants matched, 32 groups at 7.35 ms
+and 20 at 6.53 ms. The original 64 groups took 12.08 ms. Every L1
+variant and every other DRAM variant changed 330 BF16 values across
+four ranks.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D12 | 2598.13 | 2469.08 | 2252.97 | 51.54 |
+
+Median seconds were 0.197064, 1.658921 and 7.272183. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+On piece 31 the intermediate transform fell from 11.13 to 5.68 ms.
+
+### D13. Key chunks and gather placement
+
+We repeated D7 at position 3584 with queries fixed at 32 and varied
+the key chunk size instead. Times include KV writes. Changed values
+are counts across all four ranks.
+
+| Key rows | Sliding ms | Changed | Global ms | Changed |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 0.52353 | 0 | 0.82776 | 0 |
+| 64 | 0.42878 | 947306 | 0.70232 | 1733984 |
+| 128 | 0.42735 | 1051944 | 0.69791 | 1789645 |
+
+Both larger sizes were faster and both failed the byte comparison.
+We kept 32 rows for keys and queries.
+
+The gather wrapper declined the async ring path on this mesh, so
+we skipped the async worker-count experiment. For the regular gather,
+the first 512-row input gave the times below, scaled to 104 calls
+from three batches of 32. All matched on every rank. No change
+cleared 5%, so D12 remains the full-run result.
+
+| Destination | Default links, ms | Two links, ms |
+| --- | ---: | ---: |
+| DRAM | 36.63 | 36.41 |
+| L1 | 35.92 | 35.99 |
