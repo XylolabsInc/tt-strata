@@ -592,13 +592,18 @@ class BlackholeGlimmerStrataMLP:
             return sm.reduce_sum_mesh(out, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG, pack_row=True)
         return out
 
-    def forward_seq(self, x, real_n: int, ids_rm=None, w_rm=None):
+    def forward_seq(self, x, real_n: int, ids_rm=None, w_rm=None, *, unit_routes=False):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
         from tt_strata.kernels import strata_moe_prefill as smp
 
         t_pad = int(x.shape[-2])
         if self.prefill_mode == "batch" and real_n <= 512 and ids_rm is not None and w_rm is not None:
+            from tt_strata.kernels import glimmer_prefill
+
+            if (unit_routes and self.E == 16 and real_n == t_pad
+                    and glimmer_prefill.eligible(self.P, t_pad, self.dev.compute_with_storage_grid_size())):
+                return glimmer_prefill.forward(x, self.P, ids_rm, w_rm, self.h128)
             return smp.moe_prefill_mckp_ep(
                 x,
                 self.P,
@@ -1006,7 +1011,7 @@ class GlimmerStrataHost:
             h = h2
 
             xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
-            mo = lay["mlp"].forward_seq(xm, t_pad, ids_rm=ids_rm, w_rm=w_rm)
+            mo = lay["mlp"].forward_seq(xm, t_pad, ids_rm=ids_rm, w_rm=w_rm, unit_routes=self.E_v == 16)
             ttnn.deallocate(xm)
             mn = tp4.fast_rms_norm(mo, lay["post_ffn_norm"], self.post_eps)
             ttnn.deallocate(mo)

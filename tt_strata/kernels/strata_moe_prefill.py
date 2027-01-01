@@ -970,6 +970,7 @@ def moe_prefill_mckp_ep(
     act_mode: str = "swiglu",
     reduce: bool = True,
     precomputed: tuple | None = None,
+    local_sum=None,
 ):
     """100% on-NPU batched expert-grouped mixed S2_K + S3_K Strata MoE prefill (SwiGLU & ClampedReLU^2, T <= 2048)."""
     if P.get("mckp_decode_only"):
@@ -1029,7 +1030,12 @@ def moe_prefill_mckp_ep(
         and t_pad <= sml.MAX_SCATTER_MM_T
         and max_buckets <= sml.MAX_SCATTER_MM_BUCKETS
     )
-    y_loc = _scatter_add_buckets(y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets, use_mm=use_mm_scatter)
+    if local_sum is None:
+        y_loc = _scatter_add_buckets(
+            y_bkt, hdr, desc, bw, T=T, t_pad=t_pad, H=H, max_buckets=max_buckets, use_mm=use_mm_scatter,
+        )
+    else:
+        y_loc = local_sum(y_bkt, t_pad)
     ttnn.deallocate(y_bkt)
     if own_pre:
         ttnn.deallocate(hdr); ttnn.deallocate(desc); ttnn.deallocate(bw)

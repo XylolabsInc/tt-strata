@@ -243,3 +243,66 @@ takes 93.71 ms, and the two sets of gathers and their local sums take
 The review decision is whether to integrate the two measured paths under
 the stated guards and evaluate block reuse. The timing estimates for a
 new kernel should be revisited against a fresh stage trace after that.
+
+## Integration measurements, 2027-01-01
+
+The tables above describe the original runner and probes. The following
+measurements use the same four chips, 16,384-position cache, release text
+and three timed top-1 calls per length. Throughput is length divided by
+median elapsed time. Raw heads, cache copies, decode and stage traces
+are separate calls. The timed first IDs must be 26, 11670 and 1063.
+
+### Correctness protocol
+
+The stock reference was the unchanged tree at `b42c9db`. Its three
+release heads matched the original saved files. Each comparison uses
+all 202,112 BF16 values (404,224 bytes) of the last row on rank zero
+before host softcap. We also made a separate input at each of 31, 33,
+511, 512, 513, 545, 1023, 1024, 1025, 2561, 4096 and 16384 tokens.
+For length `n`, seed Python's `Random` with `190000 + n`, concatenate
+`Station {randrange(1000)} measured {randrange(10000)} millimeters on day {i}.\n`
+from day zero, tokenize without special tokens and take the first `n` IDs.
+Compare the input IDs as well. These exercise 32-, 128- and 512-row
+padding, both sides of piece boundaries and the first piece beyond the
+sliding window.
+
+After each independent prefill, compare the SHA-256 of the full logical
+KV tensors, including unused positions, in layer, K/V and rank order
+(52 × 2 × 4 tensors). Compare two further full BF16 heads after feeding
+release IDs at indices 71 and 72 wherever two cache slots remain. At
+16384 the cache is full. Separately compare 70 greedy IDs starting with
+the prefill pick at 513 tokens. Decode speed covers the last 64 steps
+of that single sequence after five warm steps. It is a regression check,
+not a precise speed comparison. Stock ran 68 trace replays at 51.54 tok/s.
+
+### A. Ordered local sum and worker counts
+
+The [Glimmer runner](tt_strata/runners/glimmer_runner.py) explicitly
+identifies its unit routes over all padded rows. The [guard](tt_strata/kernels/glimmer_prefill.py)
+checks the EP4 pack, G64 S3_K geometry, bank columns, validated local
+ownership, grid and padded shape. The generic route stays available with
+`STRATA_GLIM_PREFILL=0`. Decode keeps its original pack. Gate/up uses
+96 workers and down uses 104. The local sum starts at positive zero,
+adds the four contiguous blocks in ascending expert order in FP32 and
+converts once to BF16. A CPU arithmetic test covers cancellation, half
+ties, signed zero and a subnormal. Only the actual prompt and decode
+comparisons test device arithmetic.
+
+The review correctly identifies the repeated row-major input conversion.
+Its stall estimate cannot be isolated from the original stage times.
+The measured pack uses HiFi3. The helper named `lofi_mm` calls
+`matmul_block` with the configured fidelity. The Glimmer defaults also
+use the ordinary unpack loop, so the coalesced fast path is not the
+baseline. Both paths pack scaled weights to BF16 and accumulate in FP32
+L1 every 16 K tiles, including a final 8-tile panel for down.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| A | 393.52 | 389.55 | 369.08 | 51.55 |
+
+Median seconds were 1.301086, 10.514709 and 44.391125. The first 512
+top-1 call after the raw head took 2.122331 s. The other two took
+1.301086 and 1.300186 s. Later steps include an extra untimed top-1
+warmup. All three release and 12 independent heads matched byte for
+byte. All 12 KV hashes, 22 decode heads and 70 greedy IDs matched,
+with 68 trace replays.
