@@ -328,8 +328,8 @@ needs row-major input at this step.
 
 Median seconds were 1.185249, 9.578443 and 40.492746. All 15 prefill
 heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
-The measured pp512 saving over A was 115.84 ms. B and both steps of
-C ran consecutively on one load. Each step used a fresh trace and
+The measured pp512 saving over A was 115.84 ms. B and C1
+ran consecutively on one load. Each step used a fresh trace and
 added 68 replays to the process counter.
 
 ### C1. Gate/up weight reuse with tiled X
@@ -356,3 +356,50 @@ cannot apportion the gain between the three.
 Median seconds were 0.591790, 4.847237 and 21.558133. All 15 prefill
 heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched. The
 pp512 saving over B was 593.46 ms.
+
+### C2. Down projection and ordered local scatter
+
+For 512 rows with a native down image, 104 workers each own two
+columns for all four local experts. They retain the BF16 results in
+L1, then add them in order in FP32 starting at positive zero. Only
+the sum leaves the worker. The existing BF16 conversion runs before
+the mesh gather. `STRATA_GLIM_PREFILL_DN=0` restores C1's down path.
+
+An earlier direct BF16 pack picked token 26 but changed 138,148 of
+404,224 pp512 head bytes. On the first layer of the release prompt
+all 16 expert blocks matched C1. The direct pack differed on 236,201,
+235,939, 237,388 and 229,629 local sums across ranks 0 to 3. Every
+difference was an exact halfway case. The FP32 output with separate
+conversion matched C1 and the host FP32 fold on every rank. C2 used
+a new process after this correction.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| C2 | 1021.53 | 993.54 | 875.96 | 51.63 |
+
+Median seconds were 0.501211, 4.122650 and 18.703972. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+The pp512 saving over C1 was 90.58 ms.
+
+### Where the time went after C2
+
+One warm pp16384 used 990 markers per sampled piece, with the same
+four-rank clock method as above. Piece times below exclude the initial
+cache reset and final head. SDPA includes KV fill. Each column sums
+the relevant layers in milliseconds.
+
+| Piece | First token index | Gate/up | Down and sum | 39 sliding | 13 global | Norms and residuals | Total |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 150.31 | 113.92 | 2.94 | 1.05 | 99.18 | 499.34 |
+| 1 | 512 | 150.21 | 114.14 | 7.39 | 2.38 | 98.99 | 504.45 |
+| 4 | 2048 | 150.26 | 113.10 | 20.32 | 6.50 | 98.97 | 520.95 |
+| 7 | 3584 | 149.96 | 114.12 | 33.25 | 10.62 | 98.96 | 537.30 |
+| 15 | 7680 | 150.34 | 113.63 | 67.73 | 21.62 | 99.13 | 583.66 |
+| 31 | 15872 | 150.04 | 113.43 | 136.62 | 43.61 | 98.96 | 674.83 |
+
+The review predicted prefix-dependent work even on sliding layers.
+The trace confirms that their time keeps increasing past the window.
+On piece 31 the two attention intervals together cost 180.23 ms.
+The projections cost 263.47 ms, already beyond the 170.67 ms budget
+for 3,000 tok/s. On that piece the two gathers took 40.76 ms, their
+local reductions 30.41 ms and Q, gate, K and V together 34.15 ms.

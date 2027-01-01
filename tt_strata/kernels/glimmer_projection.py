@@ -7,40 +7,47 @@ from ._source import load_cpp, path_in_use
 _PROGRAMS = {}
 
 
-def project(x, pack):
+def project(x, pack, *, down):
     import ttnn
     from . import strata_moe as sm
     from .strata_moe_prefill import _accessor_args, _cb
 
-    path_in_use("STRATA_GLIM_PREFILL_GU")
+    path_in_use("STRATA_GLIM_PREFILL_DN" if down else "STRATA_GLIM_PREFILL_GU")
     dev = x.device()
-    weights = pack["native_gu"]
+    weights = pack["native_dn" if down else "native_gu"]
+    shape = [1, 1, 512, 6656] if down else [1, 1, 2048, 1280]
     ids = pack["local_ids"]
+    dtype, page = (ttnn.float32, 4096) if down else (ttnn.bfloat16, 2048)
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, 2048, 1280]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
+        ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
     )
     # One interleaved L1 copy feeds the workers. Each GU worker uses an input
     # tile for the two columns of a pair in each of two local experts.
     tiles = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
     ra, wa = _accessor_args(tiles), _accessor_args(out, ids)
     fidelity = sm._moe_fidelity()
-    key = (id(dev), ra, wa, str(fidelity))
+    key = (id(dev), down, ra, wa, str(fidelity))
     if key not in _PROGRAMS:
-        work = sm._place_cores(dev, 8, 10)
+        work = sm._place_cores(dev, 8, 13 if down else 10)
+        cols = 2 if down else 4
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
         cbs = [
             _cb(cores, 0, ttnn.bfloat16, 2048, 2 * 8 * 16),  # two half panels
-            _cb(cores, 1, ttnn.bfloat4_b, 576, 4 * 16),
-            _cb(cores, 2, ttnn.bfloat16, 2048, 4 * 4),
-            _cb(cores, 3, ttnn.bfloat16, 2048, 4 * 16),
-            _cb(cores, 4, ttnn.float32, 4096, 4 * 16),
+            _cb(cores, 1, ttnn.bfloat4_b, 576, cols * 16),
+            _cb(cores, 2, ttnn.bfloat16, 2048, 2 if down else 16),
+            _cb(cores, 3, ttnn.bfloat16, 2048, cols * 16),
+            _cb(cores, 4, ttnn.float32, 4096, cols * 16),
             _cb(cores, 5, ttnn.uint32, 4096, 1),
-            _cb(cores, 16, ttnn.bfloat16, 2048, 8),
+            _cb(cores, 16, dtype, page, 8),
         ]
+
+        if down:
+            cbs.append(_cb(cores, 6, ttnn.bfloat16, 2048, 4 * 32))
+        define = "#define GLIMMER_DOWN 1\n" if down else ""
 
         def kernel(role, args, config):
             return ttnn.KernelDescriptor(
-                kernel_source=load_cpp("glimmer_projection.cpp", "GLIMMER_" + role),
+                kernel_source=define + load_cpp("glimmer_projection.cpp", "GLIMMER_" + role),
                 source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores, compile_time_args=list(args), runtime_args=ttnn.RuntimeArgs(), config=config,
             )
@@ -64,4 +71,9 @@ def project(x, pack):
         wr[c.x][c.y] = [dst, local, bank, j]
     ttnn.generic_op([tiles, weights, ids, out], prog)
     ttnn.deallocate(tiles)
+    if down:
+        # Match ordered_sum's final rounding, including exact half ties.
+        rounded = ttnn.typecast(out, ttnn.bfloat16)
+        ttnn.deallocate(out)
+        return rounded
     return out

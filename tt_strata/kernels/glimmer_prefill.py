@@ -86,25 +86,31 @@ def forward(x, pack, buckets, h128):
     path_in_use("STRATA_GLIM_PREFILL")
     rows = int(x.shape[-2])
     count = 4 * (rows // 32)
-    if rows not in buckets:
-        buckets[rows] = _buckets(x.device(), pack["local_experts"], rows)
-    hdr, desc = buckets[rows]
     reuse = (rows == 512 and pack.get("native_gu") is not None
              and os.environ.get("STRATA_GLIM_PREFILL_GU", "1") == "1")
+    fuse = (rows == 512 and pack.get("native_dn") is not None
+            and os.environ.get("STRATA_GLIM_PREFILL_DN", "1") == "1")
+    if not (reuse and fuse):
+        if rows not in buckets:
+            buckets[rows] = _buckets(x.device(), pack["local_experts"], rows)
+        hdr, desc = buckets[rows]
+    from .glimmer_projection import project
+
     xrot = batch._fwht128_batched_tile(x, h128, rows_pad=rows, dim=6656, tile_view=True, tiled_output=reuse)
     if reuse:
-        from .glimmer_projection import project
-
-        h = project(xrot, pack)
+        h = project(xrot, pack, down=False)
     else:
         h = batch._gate_up_mckp_batch(xrot, pack, hdr, desc, max_buckets=count, exp_cpb=6)
     ttnn.deallocate(xrot)
     hrot = batch._fwht128_batched_tile(
         h, h128, rows_pad=4 * rows, dim=1280, tile_view=True, tiled_output=True, deallocate_input=True,
     )
-    prompt = dict(pack, dn_cpb=13, core_slices=sm._dn_core_slices(pack["bank_cols"], 13))
-    y = batch._down_mckp_batch(hrot, prompt, hdr, desc, max_buckets=count)
+    if fuse:
+        local = project(hrot, pack, down=True)
+    else:
+        prompt = dict(pack, dn_cpb=13, core_slices=sm._dn_core_slices(pack["bank_cols"], 13))
+        y = batch._down_mckp_batch(hrot, prompt, hdr, desc, max_buckets=count)
+        local = ordered_sum(y, rows)
+        ttnn.deallocate(y)
     ttnn.deallocate(hrot)
-    local = ordered_sum(y, rows)
-    ttnn.deallocate(y)
     return sm.reduce_sum_mesh(local, 4)

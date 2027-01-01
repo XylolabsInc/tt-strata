@@ -75,3 +75,67 @@ def test_full_buckets(rows):
         expected = [[eid, 32] + [0] * 30 + list(range(i, i + 32))
                     for eid in local for i in range(0, rows, 32)]
         assert desc[rank, 0].tolist() == expected
+
+
+@pytest.mark.parametrize("rows,native_gu,native_dn", [
+    (32, True, True), (128, True, True), (512, False, False),
+    (512, True, False), (512, False, True), (512, True, True),
+])
+def test_projection_dispatch(monkeypatch, rows, native_gu, native_dn):
+    import tt_strata.kernels as kernels
+    from tt_strata.kernels import glimmer_projection
+
+    for part in ("GU", "DN"):
+        monkeypatch.delenv("STRATA_GLIM_PREFILL_" + part, raising=False)
+    p = pack()
+    if native_gu:
+        p["native_gu"] = object()
+    if native_dn:
+        p["native_dn"] = object()
+    gu = native_gu and rows == 512
+    dn = native_dn and rows == 512
+    steps = []
+    buckets = {}
+    source = SimpleNamespace(shape=(1, 1, rows, 6656), device=lambda: None)
+
+    def rotate(x, h128, *, dim, rows_pad, tile_view, tiled_output, **kw):
+        assert tile_view
+        if x is source:
+            assert (rows_pad, dim, tiled_output) == (rows, 6656, gu)
+            return "xrot"
+        assert x == "h"
+        assert (rows_pad, dim, tiled_output) == (4 * rows, 1280, True)
+        return "hrot"
+
+    def project(x, pack, *, down):
+        assert pack is p and x == ("hrot" if down else "xrot")
+        steps.append("fused" if down else "reuse")
+        return "local" if down else "h"
+
+    def gate(x, pack, hdr, desc, *, max_buckets, exp_cpb):
+        assert x == "xrot" and max_buckets == rows // 8 and exp_cpb == 6
+        steps.append("gu")
+        return "h"
+
+    def down(x, prompt, hdr, desc, *, max_buckets):
+        assert x == "hrot" and max_buckets == rows // 8 and prompt["dn_cpb"] == 13
+        steps.append("down")
+        return "blocks"
+
+    def fold(y, n):
+        assert y == "blocks" and n == rows
+        steps.append("fold")
+        return "local"
+
+    sm = SimpleNamespace(_dn_core_slices=lambda *a: (), reduce_sum_mesh=lambda x, chips: (x, chips))
+    ops = SimpleNamespace(_fwht128_batched_tile=rotate, _gate_up_mckp_batch=gate, _down_mckp_batch=down)
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(deallocate=lambda _: None))
+    monkeypatch.setattr(kernels, "strata_moe", sm, raising=False)
+    monkeypatch.setattr(kernels, "strata_moe_prefill", ops, raising=False)
+    monkeypatch.setattr(gp, "_buckets", lambda *a: (object(), object()))
+    monkeypatch.setattr(gp, "ordered_sum", fold)
+    monkeypatch.setattr(glimmer_projection, "project", project)
+    assert gp.forward(source, p, buckets, object()) == ("local", 4)
+    assert steps == ["reuse" if gu else "gu"] + (["fused"] if dn else ["down", "fold"])
+    assert (rows in buckets) == (not (gu and dn))
+    assert p["dn_cpb"] == 10

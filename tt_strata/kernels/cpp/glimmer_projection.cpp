@@ -6,8 +6,13 @@
 #include <cstdint>
 
 constexpr uint32_t cb_x = 0, cb_level = 1, cb_scale = 2, cb_weight = 3;
-constexpr uint32_t cb_acc = 4, cb_ids = 5, cb_out = 16;
-constexpr uint32_t kt = 208, bank_cols = 10, slots = 2;
+constexpr uint32_t cb_acc = 4, cb_ids = 5, cb_local = 6, cb_out = 16;
+#ifdef GLIMMER_DOWN
+constexpr uint32_t kt = 40, bank_cols = 26, slots = 1, rounds = 4;
+#else
+constexpr uint32_t kt = 208, bank_cols = 10, slots = 2, rounds = 1;
+#endif
+constexpr uint32_t k_tiles(uint32_t q) { return kt - q < 16 ? kt - q : 16; }
 constexpr uint32_t scale_passes = (kt + 63) / 64;
 constexpr uint32_t scales = slots * 2 * scale_passes;
 constexpr uint32_t stripe = 16 * 2, panel = 8 * 16;
@@ -49,37 +54,41 @@ void kernel_main() {
     const auto x = TensorAccessor(args, get_arg_val<uint32_t>(0), bf);
     const uint32_t w = get_arg_val<uint32_t>(1);
     const uint32_t bank = get_arg_val<uint32_t>(2), j = get_arg_val<uint32_t>(3);
-    const uint32_t pair = j % 5, expert = (j / 5) * 2;
-    constexpr uint32_t stride = bank_cols * kt * (576 + 32);
-    cb_reserve_back(cb_scale, scales);
-    for (uint32_t i = 0; i < slots; ++i) {
-        read_scales(bank, w + (expert + i) * stride + bank_cols * kt * 576, pair,
-                    get_write_ptr(cb_scale) + i * scale_passes * 2 * bf);
-    }
-    noc_async_read_barrier();
-    cb_push_back(cb_scale, scales);
-
-    for (uint32_t q = 0; q < kt; q += 16) {
-        cb_reserve_back(cb_level, slots * 32);
+    for (uint32_t round = 0; round < rounds; ++round) {
+        const uint32_t pair = rounds == 4 ? j : j % 5;
+        const uint32_t expert = rounds == 4 ? round : (j / 5) * 2;
+        const uint32_t base_row = round * 16;
+        constexpr uint32_t stride = bank_cols * kt * (576 + 32);
+        cb_reserve_back(cb_scale, scales);
         for (uint32_t i = 0; i < slots; ++i) {
-            for (uint32_t c = 0; c < 2; ++c) {
-                const uint32_t page = (pair * 2 + c) * kt + q;
-                fetch(bank, w + (expert + i) * stride + page * 576,
-                      get_write_ptr(cb_level) + (i * 2 + c) * 16 * 576, 16 * 576);
-            }
+            read_scales(bank, w + (expert + i) * stride + bank_cols * kt * 576, pair,
+                        get_write_ptr(cb_scale) + i * scale_passes * 2 * bf);
         }
         noc_async_read_barrier();
-        cb_push_back(cb_level, slots * 32);
-        for (uint32_t half = 0; half < 16; half += 8) {
-            cb_reserve_back(cb_x, panel);
-            const uint32_t dst = get_write_ptr(cb_x);
-            for (uint32_t r = 0; r < 8; ++r) {
-                for (uint32_t k = 0; k < 16; ++k) {
-                    noc_async_read_page((half + r) * kt + q + k, x, dst + (r * 16 + k) * bf);
+        cb_push_back(cb_scale, scales);
+
+        for (uint32_t q = 0; q < kt; q += 16) {
+            cb_reserve_back(cb_level, slots * 32);
+            for (uint32_t i = 0; i < slots; ++i) {
+                for (uint32_t c = 0; c < 2; ++c) {
+                    const uint32_t page = (pair * 2 + c) * kt + q;
+                    fetch(bank, w + (expert + i) * stride + page * 576,
+                          get_write_ptr(cb_level) + (i * 2 + c) * 16 * 576, k_tiles(q) * 576);
                 }
             }
             noc_async_read_barrier();
-            cb_push_back(cb_x, panel);
+            cb_push_back(cb_level, slots * 32);
+            for (uint32_t half = 0; half < 16; half += 8) {
+                cb_reserve_back(cb_x, panel);
+                const uint32_t dst = get_write_ptr(cb_x);
+                for (uint32_t r = 0; r < 8; ++r) {
+                    for (uint32_t k = 0; k < k_tiles(q); ++k) {
+                        noc_async_read_page((base_row + half + r) * kt + q + k, x, dst + (r * 16 + k) * bf);
+                    }
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_x, panel);
+            }
         }
     }
 }
@@ -89,10 +98,22 @@ void kernel_main() {
 
 void kernel_main() {
     constexpr auto args = TensorAccessorArgs<0>();
-    constexpr auto id_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
-    const auto y = TensorAccessor(args, get_arg_val<uint32_t>(0), bf);
-    const auto ids = TensorAccessor(id_args, get_arg_val<uint32_t>(1), 64u);
+    constexpr uint32_t out_bytes = rounds == 4 ? 4096 : bf;
+    const auto y = TensorAccessor(args, get_arg_val<uint32_t>(0), out_bytes);
     const uint32_t bank = get_arg_val<uint32_t>(2), j = get_arg_val<uint32_t>(3);
+#ifdef GLIMMER_DOWN
+    for (uint32_t first = 0; first < stripe; first += 4) {
+        cb_wait_front(cb_out, 4);
+        for (uint32_t t = 0; t < 4; ++t) {
+            const uint32_t page = (first + t) / 2 * 208 + bank * 26 + j * 2 + (t % 2);
+            noc_async_write_page(page, y, get_read_ptr(cb_out) + t * out_bytes);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(cb_out, 4);
+    }
+#else
+    constexpr auto id_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
+    const auto ids = TensorAccessor(id_args, get_arg_val<uint32_t>(1), 64u);
     cb_reserve_back(cb_ids, 1);
     const uint32_t ptr = get_write_ptr(cb_ids);
     noc_async_read(ids.get_noc_addr(0), ptr, 64);
@@ -112,11 +133,13 @@ void kernel_main() {
             cb_pop_front(cb_out, 4);
         }
     }
+#endif
 }
 
 #elif defined(GLIMMER_COMPUTE)
 #include "strata_compat.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 
 ALWI void dequant(uint32_t q) {
     reconfig_data_format(cb_level, cb_scale);
@@ -127,7 +150,7 @@ ALWI void dequant(uint32_t q) {
     for (uint32_t i = 0; i < slots; ++i) {
         for (uint32_t c = 0; c < 2; ++c) {
             const uint32_t scale = (i * scale_passes + q / 64) * 2 + c;
-            for (uint32_t k = 0; k < 16; k += 8) {
+            for (uint32_t k = 0; k < k_tiles(q); k += 8) {
                 tile_regs_acquire();
                 for (uint32_t t = 0; t < 8; ++t) {
                     mul_tiles_bcast_rows(cb_level, cb_scale, (i * 2 + c) * 16 + k + t,
@@ -160,7 +183,7 @@ ALWI void project_stripe() {
             for (uint32_t i = 0; i < slots; ++i) {
                 for (uint32_t r = 0; r < 8; r += 4) {
                     tile_regs_acquire();
-                    for (uint32_t k = 0; k < 16; ++k) {
+                    for (uint32_t k = 0; k < k_tiles(q); ++k) {
                         matmul_block(cb_x, cb_weight, r * 16 + k, i * 32 + k * 2, 0, 0, 2, 4, 16);
                     }
                     tile_regs_commit();
@@ -181,6 +204,60 @@ ALWI void project_stripe() {
     cb_push_back(cb_acc, slots * stripe);
 }
 
+#ifdef GLIMMER_DOWN
+// Round each expert result exactly where the original down writer did.
+// All four stripes stay local until the ordered FP32 scatter is complete.
+void kernel_main() {
+    sm_ops::mm_init(cb_x, cb_weight, cb_acc, 2, 4, 16);
+    cb_reserve_back(cb_local, 4 * stripe);
+    for (uint32_t e = 0; e < 4; ++e) {
+        project_stripe();
+        reconfig_data_format_srca(cb_acc);
+        pack_reconfig_data_format(cb_local);
+        sm_ops::copy_init(cb_acc);
+        cb_wait_front(cb_acc, stripe);
+        for (uint32_t p = 0; p < stripe; p += 8) {
+            tile_regs_acquire();
+            for (uint32_t t = 0; t < 8; ++t) copy_tile(cb_acc, p + t, t);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t t = 0; t < 8; ++t) pack_tile(t, cb_local);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_acc, stripe);
+    }
+    cb_push_back(cb_local, 4 * stripe);
+    cb_wait_front(cb_local, 4 * stripe);
+    reconfig_data_format_srca(cb_local);
+    pack_reconfig_data_format(cb_out);
+    sm_ops::copy_init(cb_local);
+    for (uint32_t p = 0; p < stripe; p += 4) {
+        cb_reserve_back(cb_out, 4);
+        for (uint32_t t = 0; t < 4; t += 2) {
+            tile_regs_acquire();
+            for (uint32_t e = 0; e < 4; ++e) {
+                copy_tile(cb_local, e * stripe + p + t, e);
+                copy_tile(cb_local, e * stripe + p + t + 1, 4 + e);
+            }
+            binop_with_scalar_tile_init();
+            add_unary_tile(0, 0u);
+            add_unary_tile(4, 0u);
+            add_binary_tile_init();
+            for (uint32_t e = 1; e < 4; ++e) {
+                add_binary_tile(0, e, 0);
+                add_binary_tile(4, 4 + e, 4);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_out);
+            pack_tile(4, cb_out);
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, 4);
+    }
+    cb_pop_front(cb_local, 4 * stripe);
+}
+#else
 void kernel_main() {
     sm_ops::mm_init(cb_x, cb_weight, cb_acc, 2, 4, 16);
     project_stripe();
@@ -204,4 +281,5 @@ void kernel_main() {
     }
     cb_pop_front(cb_acc, slots * stripe);
 }
+#endif
 #endif
