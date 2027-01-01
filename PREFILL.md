@@ -288,7 +288,7 @@ Heads use the raw little-endian BF16 bytes. For KV, concatenate the
 
 The [Glimmer runner](tt_strata/runners/glimmer_runner.py) explicitly
 identifies its unit routes over all padded rows. The [guard](tt_strata/kernels/glimmer_prefill.py)
-checks the EP4 pack, G64 S3_K geometry, bank columns, validated local
+checks the EP4 pack, G64 S3_K geometry, bank columns, local expert
 ownership, grid and padded shape. The generic route stays available with
 `STRATA_GLIM_PREFILL=0`. Decode keeps its original pack. Gate/up uses
 96 workers and down uses 104. The local sum starts at positive zero,
@@ -319,7 +319,7 @@ with 68 trace replays.
 ### B. Full buckets and tiled Hadamard transforms
 
 For 32, 128 and 512 padded rows, the exact counts are 4, 16 and 64
-buckets per rank. The loader retains the four validated expert IDs
+buckets per rank. The loader retains the four checked expert IDs
 for each rank. The runner skips route uploads and the bucketing program.
 Each layer caches a header and descriptors by padded length. The
 descriptors contain the global IDs and ascending token indices, including
@@ -438,7 +438,7 @@ grid with exact exponential mode and one K split.
 ### D2. Projection schedules and RMSNorm placement, 2027-01-02
 
 The two projection kernels were the largest remaining intervals. We
-tested changes on the same first-layer inputs and compared every BF16
+ran each change on the same first-layer inputs and compared every BF16
 output on all four ranks. Times below are the median of three batches
 of 16 fenced calls, divided by 16 and multiplied by 52. They include
 host dispatch. Each row after the first builds on the preceding row,
@@ -746,29 +746,3 @@ four ranks.
 Median seconds were 0.197064, 1.658921 and 7.272183. All 15 prefill
 heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
 On piece 31 the intermediate transform fell from 11.13 to 5.68 ms.
-
-### D13. Key chunks and gather placement
-
-We repeated D7 at position 3584 with queries fixed at 32 and varied
-the key chunk size instead. Times include KV writes. Changed values
-are counts across all four ranks.
-
-| Key rows | Sliding ms | Changed | Global ms | Changed |
-| ---: | ---: | ---: | ---: | ---: |
-| 32 | 0.52353 | 0 | 0.82776 | 0 |
-| 64 | 0.42878 | 947306 | 0.70232 | 1733984 |
-| 128 | 0.42735 | 1051944 | 0.69791 | 1789645 |
-
-Both larger sizes were faster and both failed the byte comparison.
-We kept 32 rows for keys and queries.
-
-The gather wrapper declined the async ring path on this mesh, so
-we skipped the async worker-count experiment. For the regular gather,
-the first 512-row input gave the times below, scaled to 104 calls
-from three batches of 32. All matched on every rank. No change
-cleared 5%, so D12 remains the full-run result.
-
-| Destination | Default links, ms | Two links, ms |
-| --- | ---: | ---: |
-| DRAM | 36.63 | 36.41 |
-| L1 | 35.92 | 35.99 |

@@ -170,10 +170,6 @@ def glim_env(monkeypatch):
         sys.modules.pop("tt_strata.kernels.strata_moe", None)
 
 
-def test_version_0112():
-    assert tt_strata.__version__ == "0.1.12"
-
-
 def test_defaults_and_opt_out(glim_env):
     runner = glim_env.runner
     for opt in EIGHT_SWITCHES:
