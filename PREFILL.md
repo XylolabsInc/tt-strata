@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B prefill on four Blackhole chips
 
-## Where one pp512 prompt spends its time
+## Original pp512 profile on v0.1.12
 
 **Gate/up and local scatter consume 76.9% of pp512.** On tt-strata v0.1.12
 (`73e1a9d`), they take 1,931.33 ms of a 2,511.17 ms prompt. The 104 large
@@ -145,7 +145,7 @@ and across the repeats bracketing both profiling runs. The comparison includes
 202,048 vocabulary entries and 64 padding entries. The timed path uses
 on-device top-1. No host model computation is needed.
 
-## Two changes for review
+## Original probes
 
 Together the two probes raised pp512 to **394.88 tok/s** and pp16384 to
 **371.35 tok/s** with byte-identical last-row logits on these inputs.
@@ -213,8 +213,8 @@ be added to them.
 ### Combined result and limits
 
 These are measurements of the two small probes together, using the same
-three-run protocol as the length baseline. No weight-reuse kernel was
-implemented. The release runner and its defaults are unchanged.
+three-run protocol as the length baseline. These measurements predate
+the weight-reuse kernel and the changes to the runner below.
 
 | Prompt | Stock tok/s | Projections only tok/s | Both tok/s | Both seconds | Saved seconds | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -239,10 +239,6 @@ with the other stages held fixed. It already exceeds the time budget by
 185.62 ms before any projection work. The intermediate transform alone
 takes 93.71 ms, and the two sets of gathers and their local sums take
 67.61 ms. Long prompts also pay for attention to earlier pieces.
-
-The review decision is whether to integrate the two measured paths under
-the stated guards and evaluate block reuse. The timing estimates for a
-new kernel should be revisited against a fresh stage trace after that.
 
 ## Integration measurements, 2027-01-01
 
@@ -274,6 +270,19 @@ release IDs at indices 71 and 72 wherever two cache slots remain. At
 the prefill pick at 513 tokens. Decode speed covers the last 64 steps
 of that single sequence after five warm steps. It is a regression check,
 not a precise speed comparison. Stock ran 68 trace replays at 51.54 tok/s.
+
+For an independent rerun, these are stock SHA-256 checksums over the
+concatenated results in ascending prompt length and decode step order.
+Heads use the raw little-endian BF16 bytes. For KV, concatenate the
+12 binary digests, 32 bytes each. The greedy sequence uses Python
+`json.dumps(ids).encode()` without a newline.
+
+| Reference | SHA-256 |
+| --- | --- |
+| 12 independent prefill heads | `a07ceb3eeea7f42f45d42e0ecf32fc747d92ec8b4a5f92e91a8169446610bba9` |
+| 12 KV digests | `1165752ce67c92eb882f69b85f28897516e5e9bef0d7ef9c9911588ab591b58b` |
+| 22 decode heads | `fd255592b4486fa79f89a331d51e744466e559dd6044f34bc20ba99e2b60456c` |
+| 70 greedy IDs | `c7cefd41e47b5adfff537919b156723f9addef40db5ba4e5164c689707c1c5c0` |
 
 ### A. Ordered local sum and worker counts
 
@@ -482,3 +491,31 @@ Median seconds were 0.480230, 3.929394 and 16.354457. All 15 prefill
 heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
 On piece 31 both reductions together fell from 30.25 ms at D1 to
 8.15 ms. The two gathers still took 40.21 ms.
+
+### D4. Combine the four attention projections for 512 rows
+
+On the first layer, four calls and a concatenation took 35.17 ms
+scaled to 52 layers. A single call took 12.05 ms. All output bytes
+matched on all ranks for 512 rows. When applied at every padded size,
+this change passed pp512 at 1118.99 tok/s and the 31-token input.
+It changed 142,576 of 404,224 head bytes on the 33-token input.
+That run stopped there.
+
+The revised path uses the 2304-column Q, K, V, gate matrix only
+for 512 rows. At other sizes the runner slices the tiled BFP8
+weight to recover the original four projection shapes. The joined
+matrix replaces the four ordinary weights, keeping their total size.
+The packed decode weight is unchanged. This requires the TP4 fast
+attention path with ordinary prompt weights. Dense reader and fast
+linear layouts keep their original calls. Set
+`STRATA_GLIM_PREFILL_QKVG=0` before loading to disable this change.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D4 | 1121.41 | 1091.93 | 1048.24 | 51.56 |
+
+Median seconds were 0.456567, 3.751172 and 15.629946. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+All 52 layers used the joined weight. On piece 31 the projection
+interval fell from 34.17 to 11.31 ms. Preparation, including the
+two output slices, went from 3.02 to 3.48 ms.

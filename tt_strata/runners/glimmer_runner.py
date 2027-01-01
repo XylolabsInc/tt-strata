@@ -259,19 +259,32 @@ class BlackholeGlimmerAttention:
         wv = store.get_layer(lid, "self_attn.v_proj.weight")
         wo = store.get_layer(lid, "self_attn.o_proj.weight")
 
-        self.w_q = tp4.sharded_col_matrix(dev, wq, attn_fmt, chips)
-        self.w_g = tp4.sharded_col_matrix(dev, wg, attn_fmt, chips)
-        if chips > 1:
-            k_ranks = [wk[s0 * self.D : s1 * self.D].contiguous() for s0, s1 in kv_slices]
-            v_ranks = [wv[s0 * self.D : s1 * self.D].contiguous() for s0, s1 in kv_slices]
-            self.w_k = tp4.sharded_col_ranks(dev, k_ranks, attn_fmt, chips)
-            self.w_v = tp4.sharded_col_ranks(dev, v_ranks, attn_fmt, chips)
-        else:
-            self.w_k = tp4.replicated_matrix(dev, wk, attn_fmt, 1)
-            self.w_v = tp4.replicated_matrix(dev, wv, attn_fmt, 1)
-        self.w_o = tp4.sharded_row_matrix(dev, wo, attn_fmt, chips)
         fits = (chips, self.H, self.H_loc, self.local_kv_heads, self.D, attn_fmt) == (4, 6656, 8, 1, 128, "bfp8")
         self.attn_fast = _glim("ATTN_FAST", chips) and fits
+        qkvg = _qkvg_ranks(wq, wk, wv, wg, chips, kv_slices, self.D) if self.attn_fast else None
+        self.prompt_qkvg = None
+        # Decode already has a separate packed projection on this path. Use
+        # the space of the four ordinary matrices for one tiled prompt matrix.
+        if (self.attn_fast and not tp4._use_dr()
+                and tp4._fl_layout(dev, self.q_loc, self.H, attn_fmt) is None
+                and tp4._fl_layout(dev, self.local_kv_heads * self.D, self.H, attn_fmt) is None
+                and os.environ.get("STRATA_GLIM_PREFILL", "1") == "1"
+                and os.environ.get("STRATA_GLIM_PREFILL_QKVG", "1") == "1"):
+            self.prompt_qkvg = tp4.sharded_col_ranks(
+                dev, qkvg, attn_fmt, chips, force_stock=True,
+            )
+        else:
+            self.w_q = tp4.sharded_col_matrix(dev, wq, attn_fmt, chips)
+            self.w_g = tp4.sharded_col_matrix(dev, wg, attn_fmt, chips)
+            if chips > 1:
+                k_ranks = [wk[s0 * self.D : s1 * self.D].contiguous() for s0, s1 in kv_slices]
+                v_ranks = [wv[s0 * self.D : s1 * self.D].contiguous() for s0, s1 in kv_slices]
+                self.w_k = tp4.sharded_col_ranks(dev, k_ranks, attn_fmt, chips)
+                self.w_v = tp4.sharded_col_ranks(dev, v_ranks, attn_fmt, chips)
+            else:
+                self.w_k = tp4.replicated_matrix(dev, wk, attn_fmt, 1)
+                self.w_v = tp4.replicated_matrix(dev, wv, attn_fmt, 1)
+        self.w_o = tp4.sharded_row_matrix(dev, wo, attn_fmt, chips)
         if not fits and os.environ.get("STRATA_GLIM_ATTN_FAST") == "1":
             raise ValueError("STRATA_GLIM_ATTN_FAST requires Glimmer BFP8 TP4 attention")
         if _explicit_glim("PREP_ONE") and not self.attn_fast:
@@ -282,7 +295,7 @@ class BlackholeGlimmerAttention:
 
             self.gated_join = gated_join
             self.w_qkvg = tp4.sharded_col_ranks(
-                dev, _qkvg_ranks(wq, wk, wv, wg, chips, kv_slices, self.D), attn_fmt, chips, force_fl=True,
+                dev, qkvg, attn_fmt, chips, force_fl=True,
             )
             self.w_o_fast = tp4.sharded_row_matrix(dev, wo, attn_fmt, chips, force_fl=True, tight=True)
             if not all(isinstance(w, tp4._FLWeight) for w in (self.w_qkvg, self.w_o_fast)):
@@ -311,21 +324,50 @@ class BlackholeGlimmerAttention:
         ttnn.deallocate(x_l1)
         return _to_mc_consume(y, mc)
 
+    def _prompt_projections(self, x, fid):
+        import ttnn
+        from . import bh_tp4_ops as tp4
+
+        w = self.prompt_qkvg
+        rows = int(x.shape[-2])
+        q, kv = self.q_loc, self.local_kv_heads * self.D
+        width = q + 2 * kv
+        if w is not None and rows == 512:
+            path_in_use("STRATA_GLIM_PREFILL_QKVG")
+            raw = tp4.local_linear(x, w, fid)
+            qkv = ttnn.slice(raw, [0, 0, 0, 0], [1, 1, rows, width])
+            gate = ttnn.slice(raw, [0, 0, 0, width], [1, 1, rows, width + q])
+            ttnn.deallocate(raw)
+            return qkv, gate
+
+        if w is not None:
+            # At 128 rows the wider matmul changes the result. Recover the
+            # original four shapes with whole-tile slices of the BFP8 matrix.
+            def part(start, end):
+                weight = ttnn.slice(w, [0, start], [self.H, end])
+                result = tp4.local_linear(x, weight, fid)
+                ttnn.deallocate(weight)
+                return result
+
+            query, gate = part(0, q), part(width, width + q)
+            key, value = part(q, q + kv), part(q + kv, width)
+        else:
+            query = tp4.local_linear(x, self.w_q, fid)
+            gate = tp4.local_linear(x, self.w_g, fid)
+            key = tp4.local_linear(x, self.w_k, fid)
+            value = tp4.local_linear(x, self.w_v, fid)
+        qkv = ttnn.concat([query, key, value], dim=3)
+        for t in (query, key, value):
+            ttnn.deallocate(t)
+        return qkv, gate
+
     def prefill(self, x, cos, sin, pos_start: int = 0):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
         fid = ops.fidelity_for(self.fmt)
-        q_flat = tp4.local_linear(x, self.w_q, fid)
-        g_flat = tp4.local_linear(x, self.w_g, fid)
-        k_flat = tp4.local_linear(x, self.w_k, fid)
-        v_flat = tp4.local_linear(x, self.w_v, fid)
-        qkv = ttnn.concat([q_flat, k_flat, v_flat], dim=3)
-        ttnn.deallocate(q_flat)
-        ttnn.deallocate(k_flat)
-        ttnn.deallocate(v_flat)
-
+        qkv, g_flat = self._prompt_projections(x, fid)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
             num_heads=self.H_loc,

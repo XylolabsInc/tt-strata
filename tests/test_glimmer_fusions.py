@@ -111,3 +111,87 @@ def test_fused_paths_default_on_four_chips(monkeypatch):
         assert _glim(name, 4) and not _glim(name, 1)
         monkeypatch.setenv("STRATA_GLIM_" + name, "0")
         assert not _glim(name, 4)
+
+
+@pytest.mark.parametrize("switch", [
+    None, "STRATA_GLIM_PREFILL", "STRATA_GLIM_PREFILL_QKVG", "STRATA_GLIM_ATTN_FAST",
+    "STRATA_FAST_LINEAR", "STRATA_DENSE_READER", "STRATA_FL_MODE",
+])
+def test_glimmer_prompt_weight_dispatch(monkeypatch, switch):
+    torch = pytest.importorskip("torch")
+    from tt_strata.runners import glimmer_runner as runner, bh_tp4_ops as tp
+
+    for name in ("STRATA_GLIM_PREFILL", "STRATA_GLIM_PREFILL_QKVG", "STRATA_GLIM_ATTN_FAST",
+                 "STRATA_FAST_LINEAR", "STRATA_DENSE_READER", "STRATA_GLIM_PREP_ONE"):
+        monkeypatch.delenv(name, raising=False)
+    if switch:
+        monkeypatch.setenv(switch, "0" if switch.startswith("STRATA_GLIM") else "1")
+
+    monkeypatch.setenv("STRATA_FL_MODE", "opt")
+    if switch == "STRATA_FL_MODE":
+        monkeypatch.setenv("STRATA_FAST_LINEAR", "1")
+        monkeypatch.setenv("STRATA_FL_MODE", "all")
+        monkeypatch.setattr(tp, "_fl_layout", lambda *args: "packed")
+
+    class Packed:
+        pass
+
+    monkeypatch.setattr(tp, "_FLWeight", Packed)
+    monkeypatch.setattr(runner._paths, "ensure_kernels_on_path", lambda *args: None)
+    monkeypatch.setitem(sys.modules, "prep", SimpleNamespace(gated_join=None))
+    monkeypatch.setitem(sys.modules, "tensix_runner.kv", SimpleNamespace(PagedKV=lambda *a: None))
+    monkeypatch.setattr(tp, "sharded_col_matrix", lambda *a: "separate")
+    monkeypatch.setattr(tp, "sharded_row_matrix", lambda *a, **kw: Packed() if kw else "o")
+    uploads = []
+
+    def upload(dev, ranks, fmt, chips, **kw):
+        uploads.append((ranks, kw))
+        return Packed() if kw.get("force_fl") else "ordinary"
+
+    monkeypatch.setattr(tp, "sharded_col_ranks", upload)
+    store = SimpleNamespace(
+        cfg=dict(hidden_size=6656, num_attention_heads=32, num_key_value_heads=2),
+        get_layer=lambda *a: torch.zeros(4096, 1, dtype=torch.bfloat16),
+    )
+    attn = runner.BlackholeGlimmerAttention(None, 4, store, 0, max_seq=4096)
+    if switch in (None, "STRATA_FAST_LINEAR"):
+        assert attn.prompt_qkvg == "ordinary" and not hasattr(attn, "w_q")
+        assert [kw for _, kw in uploads] == [dict(force_stock=True), dict(force_fl=True)]
+        assert uploads[0][0] is uploads[1][0]
+    else:
+        assert attn.prompt_qkvg is None and attn.w_q == attn.w_g == "separate"
+        assert attn.w_k == attn.w_v == "ordinary"
+    if attn.attn_fast:
+        assert isinstance(attn.w_qkvg, Packed)
+
+
+@pytest.mark.parametrize("rows", [32, 128, 512, 1024])
+def test_prompt_matmul_widths_and_order(monkeypatch, rows):
+    torch = pytest.importorskip("torch")
+    from tt_strata.runners import glimmer_runner as runner, bh_tp4_ops as tp
+
+    def slice_tensor(x, start, end):
+        return x[tuple(slice(i, j) for i, j in zip(start, end))]
+
+    widths = []
+
+    def linear(x, w, fid):
+        widths.append(w.shape[-1])
+        return w.view(1, 1, 1, -1).expand(1, 1, rows, -1)
+
+    tt = SimpleNamespace(slice=slice_tensor, concat=torch.cat, deallocate=lambda _: None)
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(tp, "local_linear", linear)
+    monkeypatch.setattr(runner, "path_in_use", lambda _: None)
+    joined = torch.arange(2304).view(1, -1)
+    attn = SimpleNamespace(prompt_qkvg=joined, q_loc=1024, local_kv_heads=1, D=128, H=1)
+    x = torch.empty(1, 1, rows, 1)
+    project = runner.BlackholeGlimmerAttention._prompt_projections
+    qkv, gate = project(attn, x, "hifi4")
+    assert widths == ([2304] if rows == 512 else [1024, 1024, 128, 128])
+    widths.clear()
+    attn.prompt_qkvg = None
+    attn.w_q, attn.w_k, attn.w_v, attn.w_g = joined.split([1024, 128, 128, 1024], dim=-1)
+    ref_qkv, ref_gate = project(attn, x, "hifi4")
+    assert widths == [1024, 1024, 128, 128]
+    assert torch.equal(qkv, ref_qkv) and torch.equal(gate, ref_gate)
