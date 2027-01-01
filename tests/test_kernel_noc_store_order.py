@@ -178,7 +178,7 @@ EXCEPTIONS = {
     )),),
     "glimmer_reduce.cpp": ((PACKER, ("noc_async_write_page(i+t,y,get_read_ptr(result)+t*bytes)",)),),
     "glimmer_projection.cpp": ((PACKER, (
-        "noc_async_write_page((expert*16+r+t)*40+col,y,get_read_ptr(cb_out)+t*bf)",
+        "noc_async_write_page((expert*16+first_row(bank)+r+t)*40+col,y,get_read_ptr(cb_out)+t*bf)",
         "noc_async_write_page(page,y,get_read_ptr(cb_out)+t*out_bytes)",
     )),),
     "bh_glimmer_norm_data.cpp": (

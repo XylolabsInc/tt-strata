@@ -197,6 +197,25 @@ def test_reduction_stripes():
     assert sorted(seen) == list(range(16 * 4 * 208))
 
 
+@pytest.mark.parametrize("local", [(0, 1, 2, 3), (1, 5, 9, 13), (0, 7, 10, 15)])
+def test_paired_bank_stripes(local):
+    # Invert the native gate/up rotation. A worker owns half the rows of
+    # two adjacent banks. Every output tile must have exactly one writer.
+    gu, down = [], []
+    for worker in range(8):
+        for row in range(worker % 2 * 8, worker % 2 * 8 + 8):
+            for bank in (worker & ~1, worker | 1):
+                for j in range(10):
+                    for expert in (j // 5 * 2, j // 5 * 2 + 1):
+                        col = (bank - local[expert]) % 8 * 5 + j % 5
+                        gu.append((expert * 16 + row) * 40 + col)
+                for j in range(13):
+                    for t in range(2):
+                        down.append(row * 208 + bank * 26 + j * 2 + t)
+    assert sorted(gu) == list(range(4 * 16 * 40))
+    assert sorted(down) == list(range(16 * 208))
+
+
 def test_prompt_reduce_dispatch(monkeypatch):
     import tt_strata.kernels as kernels
 

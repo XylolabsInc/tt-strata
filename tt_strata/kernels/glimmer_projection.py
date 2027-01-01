@@ -22,22 +22,22 @@ def project(x, pack, *, down):
         ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
     )
     # One interleaved L1 copy feeds the workers. Each GU worker uses an input
-    # tile for the two columns of a pair in each of two local experts.
+    # tile for the two columns of a pair in each of two local experts and two banks.
     tiles = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
     ra, wa = _accessor_args(tiles), _accessor_args(out, ids, tiles)
     fidelity = sm._moe_fidelity()
     key = (id(dev), down, ra, wa, str(fidelity))
     if key not in _PROGRAMS:
         work = sm._place_cores(dev, 8, 13 if down else 10)
-        cols = 2 if down else 4
+        cols = 4 if down else 8
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
         cbs = [
             _cb(cores, 0, ttnn.bfloat16, 2048, 2 * 4 * 16),
             _cb(cores, 7, ttnn.bfloat16, 2048, 2 * 4 * 16),
             _cb(cores, 1, ttnn.bfloat4_b, 576, cols * 16),
-            _cb(cores, 2, ttnn.bfloat16, 2048, 2 if down else 16),
+            _cb(cores, 2, ttnn.bfloat16, 2048, 4 if down else 32),
             _cb(cores, 3, ttnn.bfloat16, 2048, cols * 16),
-            _cb(cores, 4, ttnn.float32, 4096, cols * 16),
+            _cb(cores, 4, ttnn.float32, 4096, cols * 8),
             _cb(cores, 5, ttnn.uint32, 4096, 1),
             _cb(cores, 16, dtype, page, 8),
         ]

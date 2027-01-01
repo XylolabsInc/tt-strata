@@ -556,3 +556,45 @@ The last piece took 374.80 ms, including 69.17 ms for gate/up,
 for attention including KV fill. The projection measurement and
 trace finished before a separate RMSNorm test failed to start
 because of a variable name in the test harness.
+
+### D6. Reuse each input over adjacent banks
+
+Each pair of workers covers two adjacent banks, with one worker
+taking the first eight tile rows and its partner the last eight.
+This halves each worker's X traffic. Each now reads and unpacks
+twice as many weight columns. Accumulator storage is unchanged.
+The gate/up writer undoes the pack's expert-dependent bank rotation.
+Down still folds the same four experts in order.
+
+In the D5 first-layer test, gate/up fell from 72.57 to 47.16 ms
+and down from 59.82 to 35.99 ms, scaled to 52 calls. Both results
+matched bit for bit on all four ranks.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D6 | 1917.62 | 1840.16 | 1718.48 | 51.62 |
+
+Median seconds were 0.266998, 2.225893 and 9.534000. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+Piece 31 took 323.35 ms. Norms and residuals took 98.25 ms,
+gate/up and down 76.14 ms, and the two all-gathers 37.71 ms.
+Global attention including KV fill grew from 1.15 ms on piece zero
+to 44.15 ms on piece 31. Window attention held at 20.52 ms.
+
+### D7. Query chunks in paged attention
+
+At position 3584 we compared the first sliding and global calls on
+the same queries. Each trial repeated the identical KV write. K
+chunks stayed at 32, exact exponential mode stayed on, and each time
+is the median per call over three batches of 20. Counts are changed
+BF16 elements across the four ranks relative to 32-row queries.
+
+| Query rows | Sliding ms | Changed | Global ms | Changed |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 0.52404 | 0 | 0.82300 | 0 |
+| 64 | 0.87683 | 47028 | 1.39366 | 25100 |
+| 128 | 1.57125 | 71235 | 2.50587 | 38218 |
+
+Both larger sizes changed values on all ranks and slowed both paths.
+We stopped them at the attention comparison. The D6 full-run numbers
+and checks apply unchanged.

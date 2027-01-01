@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2027 Jiyong Youn (hletrd), Xylolabs Inc.
 // A worker keeps its output stripe in FP32 L1 across 16-tile K panels.
-// Both input halves use the same scaled weights. The half-panel boundary
+// Both input groups use the same scaled weights. The group boundary
 // only affects reads, never the K order or the L1 accumulation cadence.
 #include <cstdint>
 
 constexpr uint32_t cb_x = 0, cb_level = 1, cb_scale = 2, cb_weight = 3;
 constexpr uint32_t cb_acc = 4, cb_ids = 5, cb_local = 6, cb_second = 7, cb_out = 16;
 #ifdef GLIMMER_DOWN
-constexpr uint32_t kt = 40, bank_cols = 26, slots = 1, rounds = 4;
+constexpr uint32_t kt = 40, bank_cols = 26, slots = 2, rounds = 4;
 #else
-constexpr uint32_t kt = 208, bank_cols = 10, slots = 2, rounds = 1;
+constexpr uint32_t kt = 208, bank_cols = 10, slots = 4, rounds = 1;
 #endif
 constexpr uint32_t k_tiles(uint32_t q) { return kt - q < 16 ? kt - q : 16; }
 constexpr uint32_t scale_passes = (kt + 63) / 64;
 constexpr uint32_t scales = slots * 2 * scale_passes;
 constexpr uint32_t stripe = 16 * 2, panel = 4 * 16;
+// Two workers cover the same column pairs in adjacent banks. One
+// computes the first eight tile rows, the other the remaining eight.
+constexpr uint32_t rows = 8;
+constexpr uint32_t slot_bank(uint32_t bank, uint32_t i) { return (bank & ~1u) + (i & 1); }
+constexpr uint32_t first_row(uint32_t bank) { return (bank & 1) * rows; }
 constexpr uint32_t bf = 2048;
 
 #if defined(GLIMMER_READER) || defined(GLIMMER_WRITER)
@@ -24,17 +29,15 @@ constexpr uint32_t bf = 2048;
 // The two NoCs deliver alternating groups of four tile rows.
 template <uint32_t cb, typename T>
 inline void read_input(const T& x, uint32_t base_row, uint32_t q) {
-    for (uint32_t half = 0; half < 16; half += 8) {
-        cb_reserve_back(cb, panel);
-        const uint32_t dst = get_write_ptr(cb);
-        for (uint32_t r = 0; r < 4; ++r) {
-            for (uint32_t k = 0; k < k_tiles(q); ++k) {
-                noc_async_read_page((base_row + half + r) * kt + q + k, x, dst + (r * 16 + k) * bf);
-            }
+    cb_reserve_back(cb, panel);
+    const uint32_t dst = get_write_ptr(cb);
+    for (uint32_t r = 0; r < 4; ++r) {
+        for (uint32_t k = 0; k < k_tiles(q); ++k) {
+            noc_async_read_page((base_row + r) * kt + q + k, x, dst + (r * 16 + k) * bf);
         }
-        noc_async_read_barrier();
-        cb_push_back(cb, panel);
     }
+    noc_async_read_barrier();
+    cb_push_back(cb, panel);
 }
 #endif
 
@@ -76,11 +79,11 @@ void kernel_main() {
     for (uint32_t round = 0; round < rounds; ++round) {
         const uint32_t pair = rounds == 4 ? j : j % 5;
         const uint32_t expert = rounds == 4 ? round : (j / 5) * 2;
-        const uint32_t base_row = round * 16;
+        const uint32_t base_row = round * 16 + first_row(bank);
         constexpr uint32_t stride = bank_cols * kt * (576 + 32);
         cb_reserve_back(cb_scale, scales);
         for (uint32_t i = 0; i < slots; ++i) {
-            read_scales(bank, w + (expert + i) * stride + bank_cols * kt * 576, pair,
+            read_scales(slot_bank(bank, i), w + (expert + i / 2) * stride + bank_cols * kt * 576, pair,
                         get_write_ptr(cb_scale) + i * scale_passes * 2 * bf);
         }
         noc_async_read_barrier();
@@ -91,7 +94,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < slots; ++i) {
                 for (uint32_t c = 0; c < 2; ++c) {
                     const uint32_t page = (pair * 2 + c) * kt + q;
-                    fetch(bank, w + (expert + i) * stride + page * 576,
+                    fetch(slot_bank(bank, i), w + (expert + i / 2) * stride + page * 576,
                           get_write_ptr(cb_level) + (i * 2 + c) * 16 * 576, k_tiles(q) * 576);
                 }
             }
@@ -109,19 +112,22 @@ void kernel_main() {
     constexpr auto id_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
     constexpr auto x_args = TensorAccessorArgs<id_args.next_compile_time_args_offset()>();
     const auto x = TensorAccessor(x_args, get_arg_val<uint32_t>(4), bf);
+    const uint32_t bank = get_arg_val<uint32_t>(2), j = get_arg_val<uint32_t>(3);
     for (uint32_t round = 0; round < rounds; ++round) {
         for (uint32_t q = 0; q < kt; q += 16) {
-            read_input<cb_second>(x, round * 16 + 4, q);
+            read_input<cb_second>(x, round * 16 + first_row(bank) + 4, q);
         }
     }
     constexpr uint32_t out_bytes = rounds == 4 ? 4096 : bf;
     const auto y = TensorAccessor(args, get_arg_val<uint32_t>(0), out_bytes);
-    const uint32_t bank = get_arg_val<uint32_t>(2), j = get_arg_val<uint32_t>(3);
+
 #ifdef GLIMMER_DOWN
     for (uint32_t first = 0; first < stripe; first += 4) {
         cb_wait_front(cb_out, 4);
         for (uint32_t t = 0; t < 4; ++t) {
-            const uint32_t page = (first + t) / 2 * 208 + bank * 26 + j * 2 + (t % 2);
+            const uint32_t row = first_row(bank) + (first + t) / 2 % rows;
+            const uint32_t b = slot_bank(bank, first / (rows * 2));
+            const uint32_t page = row * 208 + b * 26 + j * 2 + (t % 2);
             noc_async_write_page(page, y, get_read_ptr(cb_out) + t * out_bytes);
         }
         noc_async_write_barrier();
@@ -135,14 +141,14 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     for (uint32_t i = 0; i < slots; ++i) {
-        const uint32_t expert = (j / 5) * 2 + i;
+        const uint32_t expert = (j / 5) * 2 + i / 2;
         const uint32_t eid = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(ptr)[expert];
         // GU rotates pairs by global expert id before placing them in banks.
-        const uint32_t col = ((bank + 8 - eid % 8) % 8) * 5 + j % 5;
-        for (uint32_t r = 0; r < 16; r += 4) {
+        const uint32_t col = ((slot_bank(bank, i) + 8 - eid % 8) % 8) * 5 + j % 5;
+        for (uint32_t r = 0; r < rows; r += 4) {
             cb_wait_front(cb_out, 4);
             for (uint32_t t = 0; t < 4; ++t) {
-                noc_async_write_page((expert * 16 + r + t) * 40 + col, y, get_read_ptr(cb_out) + t * bf);
+                noc_async_write_page((expert * 16 + first_row(bank) + r + t) * 40 + col, y, get_read_ptr(cb_out) + t * bf);
             }
             noc_async_write_barrier();
             cb_pop_front(cb_out, 4);
@@ -186,14 +192,14 @@ ALWI void dequant(uint32_t q) {
 
 ALWI void project_stripe() {
     cb_wait_front(cb_scale, scales);
-    cb_reserve_back(cb_acc, slots * stripe);
+    cb_reserve_back(cb_acc, slots * rows * 2);
     for (uint32_t q = 0; q < kt; q += 16) {
         dequant(q);
         reconfig_data_format(cb_weight, cb_x);
         pack_reconfig_data_format(cb_acc);
         sm_ops::mm_init_short(cb_x, cb_weight, 2, 4, 16);
         cb_wait_front(cb_weight, slots * 32);
-        for (uint32_t half = 0; half < 16; half += 4) {
+        for (uint32_t half = 0; half < rows; half += 4) {
             const uint32_t src = (half & 4) ? cb_second : cb_x;
             cb_wait_front(src, panel);
             for (uint32_t i = 0; i < slots; ++i) {
@@ -205,7 +211,7 @@ ALWI void project_stripe() {
                 tile_regs_wait();
                 pack_reconfig_l1_acc(q != 0);
                 for (uint32_t t = 0; t < 8; ++t) {
-                    pack_tile<true>(t, cb_acc, i * stripe + half * 2 + t);
+                    pack_tile<true>(t, cb_acc, (i * rows + half) * 2 + t);
                 }
                 pack_reconfig_l1_acc(0);
                 tile_regs_release();
@@ -215,7 +221,7 @@ ALWI void project_stripe() {
         cb_pop_front(cb_weight, slots * 32);
     }
     cb_pop_front(cb_scale, scales);
-    cb_push_back(cb_acc, slots * stripe);
+    cb_push_back(cb_acc, slots * rows * 2);
 }
 
 #ifdef GLIMMER_DOWN
@@ -278,8 +284,8 @@ void kernel_main() {
     reconfig_data_format_srca(cb_acc);
     pack_reconfig_data_format(cb_out);
     sm_ops::copy_init(cb_acc);
-    cb_wait_front(cb_acc, slots * stripe);
-    for (uint32_t r = 0; r < slots * 16; r += 4) {
+    cb_wait_front(cb_acc, slots * rows * 2);
+    for (uint32_t r = 0; r < slots * rows; r += 4) {
         cb_reserve_back(cb_out, 4);
         tile_regs_acquire();
         for (uint32_t t = 0; t < 8; ++t) copy_tile(cb_acc, r * 2 + t, t);
@@ -293,7 +299,7 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(cb_out, 4);
     }
-    cb_pop_front(cb_acc, slots * stripe);
+    cb_pop_front(cb_acc, slots * rows * 2);
 }
 #endif
 #endif
