@@ -6,7 +6,7 @@
 #include <cstdint>
 
 constexpr uint32_t cb_x = 0, cb_level = 1, cb_scale = 2, cb_weight = 3;
-constexpr uint32_t cb_acc = 4, cb_ids = 5, cb_local = 6, cb_out = 16;
+constexpr uint32_t cb_acc = 4, cb_ids = 5, cb_local = 6, cb_second = 7, cb_out = 16;
 #ifdef GLIMMER_DOWN
 constexpr uint32_t kt = 40, bank_cols = 26, slots = 1, rounds = 4;
 #else
@@ -15,11 +15,30 @@ constexpr uint32_t kt = 208, bank_cols = 10, slots = 2, rounds = 1;
 constexpr uint32_t k_tiles(uint32_t q) { return kt - q < 16 ? kt - q : 16; }
 constexpr uint32_t scale_passes = (kt + 63) / 64;
 constexpr uint32_t scales = slots * 2 * scale_passes;
-constexpr uint32_t stripe = 16 * 2, panel = 8 * 16;
+constexpr uint32_t stripe = 16 * 2, panel = 4 * 16;
 constexpr uint32_t bf = 2048;
 
-#if defined(GLIMMER_READER)
+#if defined(GLIMMER_READER) || defined(GLIMMER_WRITER)
 #include "api/dataflow/dataflow_api.h"
+
+// The two NoCs deliver alternating groups of four tile rows.
+template <uint32_t cb, typename T>
+inline void read_input(const T& x, uint32_t base_row, uint32_t q) {
+    for (uint32_t half = 0; half < 16; half += 8) {
+        cb_reserve_back(cb, panel);
+        const uint32_t dst = get_write_ptr(cb);
+        for (uint32_t r = 0; r < 4; ++r) {
+            for (uint32_t k = 0; k < k_tiles(q); ++k) {
+                noc_async_read_page((base_row + half + r) * kt + q + k, x, dst + (r * 16 + k) * bf);
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb, panel);
+    }
+}
+#endif
+
+#if defined(GLIMMER_READER)
 
 inline void fetch(uint32_t bank, uint32_t src, uint32_t dst, uint32_t bytes) {
     noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, bytes, noc_index, bank & 3u);
@@ -78,26 +97,23 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(cb_level, slots * 32);
-            for (uint32_t half = 0; half < 16; half += 8) {
-                cb_reserve_back(cb_x, panel);
-                const uint32_t dst = get_write_ptr(cb_x);
-                for (uint32_t r = 0; r < 8; ++r) {
-                    for (uint32_t k = 0; k < k_tiles(q); ++k) {
-                        noc_async_read_page((base_row + half + r) * kt + q + k, x, dst + (r * 16 + k) * bf);
-                    }
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_x, panel);
-            }
+            read_input<cb_x>(x, base_row, q);
         }
     }
 }
 
 #elif defined(GLIMMER_WRITER)
-#include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
     constexpr auto args = TensorAccessorArgs<0>();
+    constexpr auto id_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
+    constexpr auto x_args = TensorAccessorArgs<id_args.next_compile_time_args_offset()>();
+    const auto x = TensorAccessor(x_args, get_arg_val<uint32_t>(4), bf);
+    for (uint32_t round = 0; round < rounds; ++round) {
+        for (uint32_t q = 0; q < kt; q += 16) {
+            read_input<cb_second>(x, round * 16 + 4, q);
+        }
+    }
     constexpr uint32_t out_bytes = rounds == 4 ? 4096 : bf;
     const auto y = TensorAccessor(args, get_arg_val<uint32_t>(0), out_bytes);
     const uint32_t bank = get_arg_val<uint32_t>(2), j = get_arg_val<uint32_t>(3);
@@ -112,7 +128,6 @@ void kernel_main() {
         cb_pop_front(cb_out, 4);
     }
 #else
-    constexpr auto id_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
     const auto ids = TensorAccessor(id_args, get_arg_val<uint32_t>(1), 64u);
     cb_reserve_back(cb_ids, 1);
     const uint32_t ptr = get_write_ptr(cb_ids);
@@ -178,25 +193,24 @@ ALWI void project_stripe() {
         pack_reconfig_data_format(cb_acc);
         sm_ops::mm_init_short(cb_x, cb_weight, 2, 4, 16);
         cb_wait_front(cb_weight, slots * 32);
-        for (uint32_t half = 0; half < 16; half += 8) {
-            cb_wait_front(cb_x, panel);
+        for (uint32_t half = 0; half < 16; half += 4) {
+            const uint32_t src = (half & 4) ? cb_second : cb_x;
+            cb_wait_front(src, panel);
             for (uint32_t i = 0; i < slots; ++i) {
-                for (uint32_t r = 0; r < 8; r += 4) {
-                    tile_regs_acquire();
-                    for (uint32_t k = 0; k < k_tiles(q); ++k) {
-                        matmul_block(cb_x, cb_weight, r * 16 + k, i * 32 + k * 2, 0, 0, 2, 4, 16);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_l1_acc(q != 0);
-                    for (uint32_t t = 0; t < 8; ++t) {
-                        pack_tile<true>(t, cb_acc, i * stripe + (half + r) * 2 + t);
-                    }
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < k_tiles(q); ++k) {
+                    matmul_block(src, cb_weight, k, i * 32 + k * 2, 0, 0, 2, 4, 16);
                 }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_l1_acc(q != 0);
+                for (uint32_t t = 0; t < 8; ++t) {
+                    pack_tile<true>(t, cb_acc, i * stripe + half * 2 + t);
+                }
+                pack_reconfig_l1_acc(0);
+                tile_regs_release();
             }
-            cb_pop_front(cb_x, panel);
+            cb_pop_front(src, panel);
         }
         cb_pop_front(cb_weight, slots * 32);
     }

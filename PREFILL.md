@@ -519,3 +519,40 @@ heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
 All 52 layers used the joined weight. On piece 31 the projection
 interval fell from 34.17 to 11.31 ms. Preparation, including the
 two output slices, went from 3.02 to 3.48 ms.
+
+### D5. Split input reads across both on-chip networks
+
+We timed three batches of 20 fenced first-layer calls, scaling the
+median per call to 52 layers. Two diagnostic switches reduced the
+work. One ran just the first K tile of each panel. The other stopped
+fetching X after initializing both input buffers, then reused their
+contents. The three rows with reduced work intentionally give invalid
+outputs. They isolate costs and never supplied a layer result.
+
+| Work per call | Gate/up ms | Down ms |
+| --- | ---: | ---: |
+| D4 | 152.25 | 115.75 |
+| One K tile, all X reads | 145.03 | 113.06 |
+| All K tiles, first X reads only | 47.84 | 30.93 |
+| One K tile, first X reads only | 22.63 | 22.72 |
+| All work with both networks | 72.06 | 58.86 |
+
+The individual costs overlap. Removing most of the matmul saved
+little while the input reads remained. The new schedule has the
+reader and writer each fetch alternate groups of four tile rows
+into their own double buffers. The writer drains the output after
+its final read. The compute kernel consumes groups in their original
+order. The L1 space for X stays at 512 KiB per worker. Both projections
+matched D4 on every BF16 output on all ranks in the first-layer test.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D5 | 1606.90 | 1556.41 | 1467.54 | 51.58 |
+
+Median seconds were 0.318625, 2.631692 and 11.164296. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+The last piece took 374.80 ms, including 69.17 ms for gate/up,
+57.24 ms for down, 98.07 ms for norms and residuals, and 64.39 ms
+for attention including KV fill. The projection measurement and
+trace finished before a separate RMSNorm test failed to start
+because of a variable name in the test harness.

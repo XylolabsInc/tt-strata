@@ -24,7 +24,7 @@ def project(x, pack, *, down):
     # One interleaved L1 copy feeds the workers. Each GU worker uses an input
     # tile for the two columns of a pair in each of two local experts.
     tiles = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
-    ra, wa = _accessor_args(tiles), _accessor_args(out, ids)
+    ra, wa = _accessor_args(tiles), _accessor_args(out, ids, tiles)
     fidelity = sm._moe_fidelity()
     key = (id(dev), down, ra, wa, str(fidelity))
     if key not in _PROGRAMS:
@@ -32,7 +32,8 @@ def project(x, pack, *, down):
         cols = 2 if down else 4
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
         cbs = [
-            _cb(cores, 0, ttnn.bfloat16, 2048, 2 * 8 * 16),  # two half panels
+            _cb(cores, 0, ttnn.bfloat16, 2048, 2 * 4 * 16),
+            _cb(cores, 7, ttnn.bfloat16, 2048, 2 * 4 * 16),
             _cb(cores, 1, ttnn.bfloat4_b, 576, cols * 16),
             _cb(cores, 2, ttnn.bfloat16, 2048, 2 if down else 16),
             _cb(cores, 3, ttnn.bfloat16, 2048, cols * 16),
@@ -68,7 +69,7 @@ def project(x, pack, *, down):
     src, w, dst, local = (a.buffer_address() for a in (tiles, weights, out, ids))
     for c, bank, j in work:
         rd[c.x][c.y] = [src, w, bank, j]
-        wr[c.x][c.y] = [dst, local, bank, j]
+        wr[c.x][c.y] = [dst, local, bank, j, src]
     ttnn.generic_op([tiles, weights, ids, out], prog)
     ttnn.deallocate(tiles)
     if down:

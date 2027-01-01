@@ -71,11 +71,11 @@ POLICY = CPP / "strata_cb_order.h"
 # Keep the ordered publication and any producer prerequisite together.
 GUARDED_FRAGMENTS = {
     "glimmer_reduce.cpp": ("noc_async_read_barrier(); cb_push_back(gathered, 4 * stripe);",),
-    # All three producer buffers are filled exclusively by NoC reads.
+    # Both input buffers use the same read barrier in read_input<cb>.
     "glimmer_projection.cpp": (
         "noc_async_read_barrier(); cb_push_back(cb_scale, scales);",
         "noc_async_read_barrier(); cb_push_back(cb_level, slots * 32);",
-        "noc_async_read_barrier(); cb_push_back(cb_x, panel);",
+        "noc_async_read_barrier(); cb_push_back(cb, panel);",
     ),
     "bh_head_rms_reader.cpp": (
         """
