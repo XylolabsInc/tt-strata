@@ -73,7 +73,7 @@ TT-QuietBox 2, four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABR
 | hydra-1-flash | 321B | S2_K, S3_K, calibrated | 30.41 | 210.9 | 27.73 | 27.34 | 195.1 | 7.04 |
 | NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K, S3_K, calibrated, split over the chips | 31.32 | 202.6 | 25.31 | 19.92 | 189.8 | 7.50 |
 | INTELLECT-4 | 284B | S2_K, S3_K, calibrated | 29.24 | 274.2 | 21.09 | - | 182.5 | 8.65 |
-| Muse-Glimmer-1.5-30B | 30B | dense, S3_K, calibrated | 10.18 | 203.6 | 51.51 | - | 228.3 | 4.43 |
+| Muse-Glimmer-1.5-30B | 30B | dense, S3_K, calibrated | 10.29 | 203.6 | 51.54 | - | 220.2 | 4.27 |
 
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
 DeepSeek can record again as the compressed cache grows during a long answer. Use `--no-trace` for eager decode.
