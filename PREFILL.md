@@ -425,3 +425,33 @@ The sliding layers took 20.32, 20.25, 20.25 and 20.25 ms on pieces
 still at 43.62 ms. The shorter table saved 1.642 s on pp16384.
 The measured SDPA program uses 32-row Q and K chunks on an 11 × 10
 grid with exact exponential mode and one K split.
+
+### D2. Projection schedules and RMSNorm placement, 2027-01-02
+
+The two projection kernels were the largest remaining intervals. We
+tested changes on the same first-layer inputs and compared every BF16
+output on all four ranks. Times below are the median of three batches
+of 16 fenced calls, divided by 16 and multiplied by 52. They include
+host dispatch. Each row after the first builds on the preceding row,
+except the last, which starts from the third.
+
+| Schedule | Gate/up ms | Down ms |
+| --- | ---: | ---: |
+| C2 | 153.10 | 116.21 |
+| Double buffer levels and stagger input reads | 153.57 | 116.54 |
+| Set L1 accumulation once per panel | 154.86 | 116.65 |
+| Unroll the K loop | 154.16 | 116.06 |
+| Overlap packing with a second 2 × 2 destination block | 153.20 | 116.04 |
+
+All outputs matched. None reached the 2% improvement threshold used
+for this experiment. The same test over 32 calls to input RMSNorm gave
+23.94 ms with ordinary placement, 27.61 ms with input and output in
+L1 and 27.71 ms with just output in L1. Both alternatives matched.
+We kept the D1 settings and repeated the full run.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D2, unchanged D1 settings | 1022.57 | 999.92 | 961.25 | 51.57 |
+
+Median seconds were 0.500697, 4.096312 and 17.044482. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
