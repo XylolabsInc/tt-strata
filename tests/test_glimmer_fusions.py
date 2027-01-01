@@ -156,7 +156,7 @@ def test_glimmer_prompt_weight_dispatch(monkeypatch, switch):
     attn = runner.BlackholeGlimmerAttention(None, 4, store, 0, max_seq=4096)
     if switch in (None, "STRATA_FAST_LINEAR"):
         assert attn.prompt_qkvg == "ordinary" and not hasattr(attn, "w_q")
-        assert [kw for _, kw in uploads] == [dict(force_stock=True), dict(force_fl=True)]
+        assert [kw for _, kw in uploads] == [{"force_stock": True}, {"force_fl": True, "tight": True}]
         assert uploads[0][0] is uploads[1][0]
     else:
         assert attn.prompt_qkvg is None and attn.w_q == attn.w_g == "separate"

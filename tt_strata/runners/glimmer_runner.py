@@ -295,7 +295,7 @@ class BlackholeGlimmerAttention:
 
             self.gated_join = gated_join
             self.w_qkvg = tp4.sharded_col_ranks(
-                dev, qkvg, attn_fmt, chips, force_fl=True,
+                dev, qkvg, attn_fmt, chips, force_fl=True, tight=True,
             )
             self.w_o_fast = tp4.sharded_row_matrix(dev, wo, attn_fmt, chips, force_fl=True, tight=True)
             if not all(isinstance(w, tp4._FLWeight) for w in (self.w_qkvg, self.w_o_fast)):
@@ -435,7 +435,9 @@ class BlackholeGlimmerAttention:
             raise ValueError("STRATA_GLIM_PREP_ONE requires ATTN_FAST on Glimmer TP4")
         one = False
         if fast:
-            raw = tp4.local_linear(x1, self.w_qkvg, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            # One worker per subblock on each of eight banks. QKVG has
+            # nine single-tile blocks and the output has 13 two-tile blocks.
+            raw = tp4.local_linear(x1, self.w_qkvg, fid, mc=ttnn.L1_MEMORY_CONFIG, cpb=9)
             qkv_width = self.q_loc + 2 * self.local_kv_heads * self.D
             if want_one:
                 from tt_strata.kernels import bh_glimmer_decode
@@ -492,7 +494,7 @@ class BlackholeGlimmerAttention:
             )
             ttnn.deallocate(a)
             ttnn.deallocate(raw)
-            packed = tp4.local_linear_packed(ops.rows(gated, 1), self.w_o_fast, fid)
+            packed = tp4.local_linear_packed(ops.rows(gated, 1), self.w_o_fast, fid, cpb=13)
             ttnn.deallocate(gated)
             path_in_use("STRATA_GLIM_ATTN_FAST")
             if defer_reduce:

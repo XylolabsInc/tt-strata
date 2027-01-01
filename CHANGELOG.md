@@ -3,6 +3,13 @@
 
 # Changelog
 
+## v0.1.14
+
+- Speed up Muse-Glimmer-1.5-30B decode on four Blackhole chips. Gate and up
+  projections reuse the input within each local expert, attention projections
+  distribute their output tiles over all eight DRAM banks, and the down
+  projection reads weights and activations over separate NoCs.
+
 ## v0.1.13
 
 - Enable the guarded Muse-Glimmer-1.5-30B prefill paths on four Blackhole

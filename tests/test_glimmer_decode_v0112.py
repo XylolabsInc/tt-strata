@@ -187,6 +187,28 @@ def test_defaults_and_opt_out(glim_env):
         assert runner._explicit_glim(opt) is True
 
 
+def test_decode_projection_banks(glim_env, monkeypatch):
+    tp = glim_env.tp4
+    fl = NS(dev_mod=NS(resolve_banks=lambda *args: 8), matmul=MagicMock())
+    monkeypatch.setattr(tp, "_get_fl", lambda: fl)
+    dev = glim_env.dev
+    assert tp._fl_layout(dev, 2304, 6656, "bfp8", force=True) == (8, 2, 5)
+    for n, k, block, workers in ((2304, 6656, 1, 9), (6656, 1024, 2, 13)):
+        layout = tp._fl_layout(dev, n, k, "bfp8", force=True, tight=True)
+        assert layout == (8, block, workers)
+        assert 8 * workers * block * 32 == n
+        w = tp._FLWeight({"bank_nsb": workers}, k, n, "bfp8")
+        fn = tp.local_linear if n == 2304 else tp.local_linear_packed
+        x = glim_env.row(k, "l1")
+        fn(x, w, cpb=workers)
+        assert fl.matmul.call_args.kwargs["cpb"] == workers
+        with patch.dict(os.environ, STRATA_FL_CPB2="1"):
+            fn(x, w, cpb=workers)
+            assert fl.matmul.call_args.kwargs["cpb"] == 2
+        fn(x, w)
+        assert "cpb" not in fl.matmul.call_args.kwargs
+
+
 def test_prep_one_default_and_fallbacks(glim_env):
     raw = glim_env.row(2304, "l1")
 
@@ -213,10 +235,15 @@ def test_prep_one_default_and_fallbacks(glim_env):
 
     # Default ON on 4 chips uses prep_one.
     layer = make_layer()
-    with patch.object(glim_env.tp4, "local_linear", return_value=raw), patch.object(glim_env.tp4, "local_linear_packed"):
+    with (
+        patch.object(glim_env.tp4, "local_linear", return_value=raw) as project,
+        patch.object(glim_env.tp4, "local_linear_packed") as output,
+    ):
         glim_env.runner.BlackholeGlimmerAttention.decode(
             layer, None, None, None, None, {"heads": "shard"}, defer_reduce=True,
         )
+    assert project.call_args.kwargs["cpb"] == 9
+    assert output.call_args.kwargs["cpb"] == 13
     assert layer.gated_join.call_args.args[1] is raw
     assert layer.gated_join.call_args.kwargs["gate_offset"] == 40
     out = (layer.kv.attend.call_args.args[0], *layer.kv.update.call_args.args[:2])
@@ -356,6 +383,25 @@ def test_down_pack_kernel_and_runner_fallbacks(glim_env):
         tiles.extend(range(start, start + count))
     assert sorted(tiles) == list(range(208))
 
+    # Local, double-buffered native down can fetch columns in the writer.
+    # The other schedules still use the reader for the weights.
+    with patch.object(sm, "_place_cores", return_value=workers):
+        for packed, prefetch in ((True, True), (False, True), (True, False), (True, True)):
+            sm.down(x, {**pack, "glimmer_down_pack": packed, "glimmer_prefetch": prefetch}, x, 4)
+    dual, unpacked, single, reused = glim_env.programs[-4:]
+    assert reused is dual
+    assert _pages(dual)[5] == 4 * 48
+    assert isinstance(dual.kernels[0].config, _WriterConfig)
+    assert isinstance(dual.kernels[1].config, _ReaderConfig)
+    flag = "#define STRATA_GLIM_DUAL_NOC 1"
+    assert all(flag in kernel.kernel_source for kernel in dual.kernels[:2])
+    assert flag not in dual.kernels[2].kernel_source
+    for fallback in (on, unpacked, single):
+        assert _pages(fallback)[5] == 64
+        assert flag not in fallback.kernels[1].kernel_source
+        assert isinstance(fallback.kernels[0].config, _ReaderConfig)
+        assert isinstance(fallback.kernels[1].config, _WriterConfig)
+
     # Runner forward_row: default ON with defer_reduce skips pack_decode_row.
     x_row = glim_env.row(6656, "dram")
     p = dict(
@@ -400,6 +446,38 @@ def test_down_pack_kernel_and_runner_fallbacks(glim_env):
         os.environ["STRATA_GLIM_DOWN_PACK"] = "1"
         with pytest.raises(ValueError, match="native Glimmer"):
             fn(layer, x_row, defer_reduce=True)
+
+
+def test_gu_stream_keeps_local_experts_within_one_bank(glim_env):
+    sm = glim_env.sm
+    x = glim_env.row(6656, "l1")
+    ids = glim_env.row(32, "l1")
+    pack = {
+        "H": 6656, "I": 1280, "banks": 8, "chips": 4, "gu_ps": 2, "gt": 2, "gu": x, "gu_meta": x,
+        "routed_codecs": (sm.CODEC_S3K,), "local_ids": ids,
+        "glimmer_gu_native": True, "gu_spread": True, "glimmer_gu_stream": True,
+    }
+    for routes in (x, ids, x):
+        sm.gate_up(x, pack, routes, x, 4, exp_cpb=10)
+    general, local, again = glim_env.programs
+    assert general is again and local is not general
+    assert len(general.kernels[0].core_ranges) == 110
+    for kernel in local.kernels[:2]:
+        assignments = sorted(args[-3] for col in kernel.runtime_args.values() for args in col.values())
+        assert assignments == list(range(96))
+        for col in kernel.runtime_args.values():
+            for args in col.values():
+                bank, worker, count, _ = args[-4:]
+                assert count == 96
+                first, end = worker * 160 // count, (worker + 1) * 160 // count
+                assert first // 5 == (end - 1) // 5
+                assert bank == first // 20
+                assert 1 <= end - first <= 2
+
+    # A smaller grid must keep its own worker count even with local IDs.
+    with patch.object(glim_env.dev, "compute_with_storage_grid_size", return_value=NS(x=10, y=9)):
+        sm.gate_up(x, pack, ids, x, 4, exp_cpb=10)
+    assert len(glim_env.programs[-1].kernels[0].core_ranges) == 90
 
 
 def test_gu_stream_kernel_and_runner_fallbacks(glim_env):

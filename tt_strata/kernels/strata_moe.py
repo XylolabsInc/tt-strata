@@ -1217,6 +1217,11 @@ def gate_up(
         return h
 
     if spread:
+        # Four local Glimmer experts have five pairs per bank each. Three
+        # workers split each group 1/2/2. No worker reloads X for a second
+        # expert or crosses a bank boundary, and the peak stays two pairs.
+        if stream and k == 4 and ids is P.get("local_ids") and workers >= 96:
+            workers = 96
         work = [(c, b, i, workers) for i, (c, b) in enumerate(_place_spread(dev, banks, workers))]
     else:
         work = [(c, b, *divmod(j, exp_cpb)) for c, b, j in _place_cores(dev, banks, total_cpb)]
@@ -1255,7 +1260,7 @@ def gate_up(
         defs = ("STRATA_GLIM_NATIVE 1", f"STRATA_GLIM_GU_READS {reads}")
         if stream:
             defs += ("STRATA_GLIM_GU_STREAM 1",)
-            key = (*key, "glimmer_native", reads, "stream")
+            key = (*key, "glimmer_native", reads, "stream", workers)
         else:
             key = (*key, "glimmer_native", reads)
 
@@ -1801,8 +1806,11 @@ def down(
         key = (*key, ("dn_split", split_plan["sig"], codec_mask))
     if pair_codes:
         key = (*key, "pair_dn_codes")
+    # Two columns per worker, each with 40 native tiles. The weight
+    # producer publishes three 16-page groups per column in one transfer.
+    dual = packed and k == 4 and cpb == 13 and prefetch
     if native:
-        key = (*key, "glimmer_native")
+        key = (*key, "glimmer_native", dual)
     if packed:
         key = (*key, "glimmer_down_pack")
     if prefetch:
@@ -1835,7 +1843,7 @@ def down(
                 _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_pages),
                 _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w_pages),
                 _cb(cores, 4, ttnn.uint32, U32_TILE, 12 if pair_codes else 6 * depth),
-                _cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, 64) if native else
+                _cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, 4 * 48 if dual else 64) if native else
                 _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
                 _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm * depth),
                 _cb(cores, 7, ttnn.float32, FP32_TILE, nc_lcm),
@@ -1952,6 +1960,10 @@ def down(
                 reader_defs += _DN_READ_BACKS
                 writer_defs += (*_DN_READ_BACKS, "STRATA_GLIM_DOWN_PACK 1")
 
+            if dual:
+                reader_defs += ("STRATA_GLIM_DUAL_NOC 1",)
+                writer_defs += ("STRATA_GLIM_DUAL_NOC 1",)
+
             def dn_source(role, defines):
                 source = _source("strata_moe_dn.cpp", role, experimental=bool(native or pair_codes))
                 return _prepend_defines(source, defines)
@@ -1964,7 +1976,7 @@ def down(
                         core_ranges=cores,
                         compile_time_args=ct_r,
                         runtime_args=rd,
-                        config=ttnn.ReaderConfigDescriptor(),
+                        config=ttnn.WriterConfigDescriptor() if dual else ttnn.ReaderConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=dn_source("STRATA_DN_WRITER", writer_defs),
@@ -1972,7 +1984,7 @@ def down(
                         core_ranges=cores,
                         compile_time_args=ct_w,
                         runtime_args=wr,
-                        config=ttnn.WriterConfigDescriptor(),
+                        config=ttnn.ReaderConfigDescriptor() if dual else ttnn.WriterConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=mckp_dispatch.compute_source(

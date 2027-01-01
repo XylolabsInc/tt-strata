@@ -63,6 +63,10 @@ constexpr bool dn_routed(uint32_t c) {
 #include "strata_store_done.h"
 #endif
 
+#if defined(STRATA_GLIM_DUAL_NOC) && defined(STRATA_DN_WRITER)
+#include "glimmer_weight_stream.h"
+#endif
+
 namespace smdn {
 
 inline uint32_t row_off(uint32_t r) {
@@ -733,6 +737,7 @@ void kernel_main() {
 #endif
 #if defined(STRATA_GLIM_NATIVE)
                 if (codec == CODEC_S2K || codec == CODEC_S3K) {
+#if !defined(STRATA_GLIM_DUAL_NOC)
                     static_assert(IT == 40 && GT == 2);
                     for (uint32_t c = 0; c < ncols; ++c) {
                         for (uint32_t k = 0; k < IT; k += 16u) {
@@ -746,6 +751,7 @@ void kernel_main() {
                             cb_push_back(cb_wu, 16);
                         }
                     }
+#endif
                 } else
 #endif
                 if (codec == CODEC_S2K) {
@@ -952,6 +958,22 @@ void kernel_main() {
         smdn::init_s15_5trit_lut(lut243);
     }
 
+#if defined(STRATA_GLIM_DUAL_NOC)
+    // Stream whole native columns on the bank-facing NoC while the
+    // reader fetches X and scales. Compute pops 16, 16, 16 pages and
+    // uses just the first eight pages of the last group.
+    static_assert(IT == 40 && K == 4);
+    GlimmerWeights<48> weights;
+    for (uint32_t s = 0; s < K; ++s) {
+        if (s_codec[s] == CODEC_SKIP) continue;
+        for (uint32_t c = 0; c < ncols; ++c) {
+            const uint32_t src = dn_addr + s_woff[s] + (col_in_bank + c) * IT * BFP4_TB;
+            smdn::read_dram_chunked(bank, src, weights.begin(), IT * BFP4_TB, vc);
+            weights.end();
+        }
+    }
+    weights.finish();
+#else
     const uint32_t w4b_base = get_write_ptr(cb_w4b);
     const uint32_t w4b_lim = w4b_base + W2_PAGES * BFP4_TB;
     const uint32_t ntiles = KW * ncols;
@@ -1073,6 +1095,7 @@ void kernel_main() {
         }
     }
 
+#endif
 #if defined(STRATA_DN_SPLIT)
     if (split_cnt > 1u) {
         const uint32_t sem_addr = get_semaphore(0);

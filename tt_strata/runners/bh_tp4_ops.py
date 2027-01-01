@@ -124,6 +124,9 @@ def _fl_layout(dev, n_loc: int, k_loc: int, fmt: str, *, glu: bool = False, forc
         if not tight:
             path_in_use("STRATA_FL_TIGHT")
         sbw = 2
+    if tight and not glu and nt_per_bank % 2:
+        # A single-tile subblock keeps odd-width banks equally loaded.
+        sbw = 1
     bank_nsb = math.ceil(nt_per_bank / sbw)
     return banks, sbw, bank_nsb
 
@@ -567,7 +570,9 @@ def sharded_row_matrix(dev, w: torch.Tensor, fmt: str, chips: int, *, force_fl: 
     )
 
 
-def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32: bool = False, glu_act: int = 0):
+def local_linear(
+    x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32: bool = False, glu_act: int = 0, cpb=None,
+):
     """Local per-chip matmul using Wave-4 fast_linear, dense_reader, or stock decode_program."""
     import ttnn
     from tensix_runner import ops
@@ -580,7 +585,7 @@ def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32
             use_fid = "hifi3"
         elif m_rows == 1 and w.fmt == "bfp8" and (not out32) and os.environ.get("STRATA_BFP8_LOFI", "0") == "1":
             use_fid = "lofi"
-        extra_kw = {}
+        extra_kw = {"cpb": cpb} if m_rows == 1 and cpb else {}
         if m_rows == 1 and os.environ.get("STRATA_FL_CPB2", "0") == "1" and w.packed["bank_nsb"] >= 2:
             extra_kw["cpb"] = 2
         elif w.fmt == "bfp4" and w.k >= 4096 and w.n >= 8192:
@@ -638,7 +643,7 @@ def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32
     return y
 
 
-def local_linear_packed(x, w, fidelity: str = "hifi4"):
+def local_linear_packed(x, w, fidelity: str = "hifi4", *, cpb=None):
     """Single-row local matmul returning packed [1,1,32,ceil(nt_out/32)*32] BF16 TILE in L1.
 
     Uses fast_linear.matmul(..., dense_out=True) when w is _FLWeight (0 extra launches);
@@ -655,7 +660,7 @@ def local_linear_packed(x, w, fidelity: str = "hifi4"):
             use_fid = "hifi3"
         elif w.fmt == "bfp8" and os.environ.get("STRATA_BFP8_LOFI", "0") == "1":
             use_fid = "lofi"
-        extra_kw = {}
+        extra_kw = {"cpb": cpb} if cpb else {}
         if os.environ.get("STRATA_FL_CPB2", "0") == "1" and w.packed["bank_nsb"] >= 2:
             extra_kw["cpb"] = 2
         elif w.fmt == "bfp4" and w.k >= 4096 and w.n >= 8192:
@@ -881,13 +886,18 @@ def replicated_fl_router_matrix(dev, w: torch.Tensor, chips: int, *, fmt: str = 
     return _pack_fl_ranks(dev, [w_bf16], fmt=fmt, chips=chips, replicated=True, sharded_col=False, force=True)
 
 
-def sharded_col_ranks(dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *, force_stock: bool = False, force_fl: bool = False):
+def sharded_col_ranks(
+    dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *,
+    force_stock: bool = False, force_fl: bool = False, tight: bool = False,
+):
     """Upload per-rank column-parallel weights [out_loc, in] (one per chip) cleanly."""
     import ttnn
     from tensix_runner import weights as tr_weights
     assert len(w_ranks) == max(chips, 1)
     if (not force_stock) and (force_fl or _use_fl()):
-        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=(chips > 1), force=force_fl)
+        flw = _pack_fl_ranks(
+            dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=(chips > 1), force=force_fl, tight=tight,
+        )
         if flw is not None:
             return flw
     if chips <= 1:
