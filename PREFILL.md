@@ -1,0 +1,245 @@
+# Muse-Glimmer-1.5-30B prefill on four Blackhole chips
+
+## Where one pp512 prompt spends its time
+
+**Gate/up and local scatter consume 76.9% of pp512.** On tt-strata v0.1.12
+(`73e1a9d`), they take 1,931.33 ms of a 2,511.17 ms prompt. The 104 large
+all-gathers take 37.34 ms. Scatter runs within each chip.
+
+The table follows one warm prompt from the internal cache reset through
+reading the first token. Each layer stage sums 52 occurrences. The device
+column averages four concurrent rank timelines. The fenced column is a
+separate run that waits for all chips after each stage.
+
+| Stage | Device ms | Share | Fenced ms |
+| --- | ---: | ---: | ---: |
+| Reset KV caches | 5.12 | 0.20% | 5.10 |
+| Embedding, normalization, RoPE inputs and expert IDs | 0.89 | 0.04% | 0.87 |
+| Input RMSNorm | 23.43 | 0.93% | 40.89 |
+| Q, attention gate, K, V projections | 34.11 | 1.36% | 46.01 |
+| Split heads, normalize Q and K, apply RoPE where used | 3.00 | 0.12% | 18.16 |
+| Write KV and run causal SDPA | 3.96 | 0.16% | 9.14 |
+| Join heads and apply sigmoid gate | 1.02 | 0.04% | 4.72 |
+| Attention output projection | 5.18 | 0.21% | 9.16 |
+| Attention all-gather | 18.22 | 0.73% | 23.11 |
+| Slice and add the four partials | 15.09 | 0.60% | 18.07 |
+| Post-attention RMSNorm, residual and pre-FFN RMSNorm | 48.36 | 1.93% | 68.55 |
+| Build local expert buckets | 23.75 | 0.95% | 28.46 |
+| Hadamard transform of hidden rows | 19.41 | 0.77% | 22.46 |
+| **Gate/up and SwiGLU** | **1,072.72** | **42.72%** | 1,122.11 |
+| Hadamard transform of intermediate rows | 93.71 | 3.73% | 98.20 |
+| Down projection | 223.56 | 8.90% | 284.29 |
+| **Local weighted scatter-add** | **858.61** | **34.19%** | 878.00 |
+| FFN all-gather | 19.12 | 0.76% | 25.89 |
+| Slice and add the four partials | 15.18 | 0.60% | 19.86 |
+| Post-FFN RMSNorm and residual | 25.59 | 1.02% | 47.56 |
+| Select last row, final norm, LM head, global pick and token read | 1.18 | 0.05% | 2.64 |
+| **Total** | **2,511.17** | **100%** | **2,773.26** |
+
+The device run is the middle of three by elapsed time (2,510.87 to 2,511.51 ms)
+with a 4,096-position cache. At each of 1,098 boundaries a queued TT-NN
+program recorded a 64-bit timestamp on one core per rank. The probe read
+the buffers after the prompt. Each rank's interval fractions are scaled to
+that run's wall time (about 1.349 GHz implied). This counts queue gaps and
+marker costs. Back-to-back markers took about 9.2 µs each. The warm median
+without markers in that process was 2,515.22 ms. The small difference is
+within 0.2%. Times are rounded independently.
+
+The fenced run sums host monotonic intervals between completed mesh
+synchronizations. Its uninstrumented median was 2,512.97 ms. Fencing added
+about 260 ms and affected short stages disproportionately. Both methods
+exclude the extra reset before the timer. The two runs agree on the three
+largest stages and their order.
+
+## How many rows run together
+
+[The runner](tt_strata/runners/glimmer_runner.py#L979) processes a full piece
+through all 52 layers before starting the next. At the default
+[piece size](tt_strata/runners/prompt_pieces.py#L50), the three lengths take
+1, 8 and 32 passes. The first piece attends to its own KV and subsequent
+pieces use the paged cache. Only the last real row goes through the LM head.
+Raising the piece size alone would send pieces above 512 through
+[the row loop](tt_strata/runners/glimmer_runner.py#L595).
+
+* **Attention.** Each rank submitted one 512-row tensor per projection in each
+  layer. Q and gate each produced 1,024 columns, K and V each produced 128,
+  and the output projection mapped 1,024 to 6,656. All 260 calls used
+  `ttnn.linear`. Those are the operation shapes. They do not specify how
+  many rows each TT-NN worker held at once.
+* **FFN.** Every token uses all 16 virtual experts with unit weights. Rank
+  `r` owns experts `r, r+4, r+8, r+12`. An untimed read of all 208
+  rank-layer headers and their active descriptors found the same layout
+  everywhere. Each expert had 16 consecutive groups of 32 tokens, in order.
+  Every rank had 64 full buckets, or 2,048 token-expert rows per layer.
+  The [capacity formula](tt_strata/format/mckp_metadata.py#L19) reserves 272
+  buckets. The intermediate [Hadamard transform](tt_strata/kernels/strata_moe_prefill.py#L1012)
+  covers all 8,704 reserved rows. Gate/up, down and scatter loop over the
+  64 active buckets.
+* **Gate/up.** Each [worker](tt_strata/kernels/cpp/strata_moe_gu_mckp_batch.cpp#L238)
+  computes one 32-row tile per pass over its weights. It stages the input
+  in two 16-row halves. Eight banks each split five pairs of output tiles
+  between two workers (three and two pairs). Four independent bucket
+  positions per split give 64 workers and up to 128 distinct rows in flight.
+  Each worker visits 16 buckets at stride four. Across workers the same
+  expert's weights are read and unpacked 16 times per piece.
+* **Down.** Each [column worker](tt_strata/kernels/cpp/strata_moe_dn_mckp_batch.cpp#L208)
+  visits all 64 buckets in order, 32 rows at a time. Across eight banks,
+  48 workers take three output tiles each and 32 take two each.
+* **Scatter.** The [BRISC loop](tt_strata/kernels/cpp/bh_moe_scatter.cpp#L117)
+  divides 208 output tile columns among 110 workers. Each walks the buckets,
+  looks up the token for each row and accumulates four contributions per
+  element in FP32. It rounds to BF16 once, with ties to even.
+
+## Where the chips wait
+
+Each layer needs a complete sum after the attention output projection and
+again after local FFN scatter, before the respective post-norm and residual.
+[The reduction](tt_strata/kernels/strata_moe.py#L2583) gathers four BF16
+partials in DRAM, then slices and adds them locally in the order
+`(0 + 1) + (2 + 3)`. The single-row shortcut does not apply.
+
+The trace counted 104 gathers from `[512, 6656]` to `[512, 26624]`. Each rank
+supplies 6.5 MiB and receives 19.5 MiB of logical remote payload per gather,
+or 2,028 MiB per prompt. This excludes protocol and forwarding overhead.
+The head adds one small gather of 32 × 16 uint32 values per rank before
+the device picks the token. The host reads that ID.
+
+For each gather, the probe measures how long each rank worked since
+the previous large gather completed (since input preparation for the
+first). The longest duration minus the shortest estimates arrival skew
+without comparing absolute clocks across chips.
+
+| Gather | Mean time per call | Median arrival spread | 95th percentile | Median spread through completion |
+| --- | ---: | ---: | ---: | ---: |
+| After attention | 350 µs | 7.6 µs | 15.1 µs | 14.0 µs |
+| After FFN | 368 µs | 61.1 µs | 123.7 µs | 20.9 µs |
+
+For 39 of 52 FFN gathers, the rank with the shortest preceding interval
+spent the longest in the gather. Across 52 layers the sum of the maximum
+minus mean pre-gather durations was 2.04 ms for FFN and 0.20 ms for
+attention. The previous gather can finish at slightly different times.
+These are imbalance estimates. The 37.34 ms includes transfer, protocol,
+dispatch and waiting together. The counters cannot isolate idle time.
+The following 30.27 ms of slicing and addition is local work.
+
+## Warm throughput
+
+| Tokens | Pieces | Median seconds | Tokens/s | First ID |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 1 | 2.513734 | 203.68 | 26 |
+| 4,096 | 8 | 20.209645 | 202.68 | 11670 |
+| 16,384 | 32 | 83.001122 | 197.39 | 1063 |
+
+Each row uses the same 16,384-position cache and three warm calls with the
+release prompt prefix, no special tokens, S3_K experts, BFP8 attention and
+LM head, and TT-NN 0.83.0. Input SHA-256 is
+`ea0089b4d953abec92e40ec72cf0f78c01a68353a34cffedf7929d4639d91ba5`.
+Loading, tokenization, compilation and decoding are outside the timer.
+The 4,096-position release run measured 2.5143 s and the installed bundle
+measured 2.5148 s. Both round to 203.6 tok/s. The release decode result
+was 51.51 tok/s.
+
+In separate untimed calls the device returned the full last-row head.
+The BF16 bytes before softcap matched across both cache sizes for pp512
+and across the repeats bracketing both profiling runs. The comparison includes
+202,048 vocabulary entries and 64 padding entries. The timed path uses
+on-device top-1. No host model computation is needed.
+
+## Two changes for review
+
+Together the two probes raised pp512 to **394.88 tok/s** and pp16384 to
+**371.35 tok/s** with byte-identical last-row logits on these inputs.
+The [combined results](#combined-result-and-limits) show the remaining
+gap to 3,000 tok/s.
+
+### 1. Replace local scatter with four ordered slices
+
+The measured layout makes every local expert output a contiguous
+512 × 6,656 block. For this pack and full pieces, read the first four
+blocks in bucket order, cast each to FP32 on device, add them left to
+right and cast the result to BF16 once. Keep the subsequent four-chip
+sum unchanged. This removes the per-element token lookup and multiply
+by one from the [general scatter](tt_strata/kernels/strata_moe_prefill.py#L487).
+
+This change alone measured **1,688.21 ms, or 303.28 tok/s** at pp512.
+That saves 825.53 ms against the length baseline, close to the 858.61 ms
+spent in scatter. An untimed comparison ran both local reductions on
+the same inputs. Every BF16 output byte matched before the gather on
+each of 52 layers × 4 ranks. The last-row head also matched.
+The existing `STRATA_MATMUL_SCATTER=1` option changed the pp512 head both
+with and without the worker changes below. Those variants were excluded.
+
+In the runner, select the ordered sum only when the pack and constant
+routes guarantee this layout. Use the original scatter for other cases,
+including partial pieces until they have their own equality checks.
+Derive the offsets from the known layout at scheduling time. Reading
+bucket headers back in the hot path would introduce a host wait.
+
+### 2. Spread the projections across more workers, then reuse weights across rows
+
+Gate/up and down together took 1,296.28 ms. A probe changed only the work
+assignment on the observed 11 × 10 grid. It timed three calls per setting
+in varying order after warm-up.
+
+| pp512 assignment | Median ms | Saved vs same-process stock | Tokens/s |
+| --- | ---: | ---: | ---: |
+| Stock | 2,513.99 | 0.00 ms | 203.66 |
+| Gate/up only | 2,181.88 | 332.11 ms | 234.66 |
+| Down only | 2,464.28 | 49.70 ms | 207.77 |
+| Both | 2,131.24 | 382.74 ms | 240.24 |
+
+Gate/up used six bucket positions per split instead of four, for 96 workers
+and at most 11 buckets per worker. Down used 13 workers per bank, each
+with exactly two output tiles, for 104 workers. These changes kept the
+original tile arithmetic. Both together saved 3.10 s at pp4096 and
+12.40 s at pp16384. All three full BF16 head comparisons passed.
+Limit this schedule to compatible packs and grids. Keep the existing
+assignment for smaller grids, other codecs and decode.
+
+The remaining opportunity is to unpack a weight block once and feed it
+to several 32-row tiles of the same expert. Start with two tiles and
+measure four if L1 allows. Stream K in the existing order, retaining
+separate FP32 accumulators per tile. Preserve scale application, the
+intermediate BF16 boundaries, SwiGLU and the final eight K tiles of down.
+Keep enough independent output columns busy while increasing row reuse.
+
+With two tiles the number of passes over each expert's weights falls from 16 to 8.
+If half of the original 1,296.28 ms scales with unpack count, two-way
+reuse saves about 324 ms and four-way reuse saves about 486 ms against
+stock. These are sensitivity estimates. The fraction spent unpacking
+still needs measurement. They overlap the worker-count gains and cannot
+be added to them.
+
+### Combined result and limits
+
+These are measurements of the two small probes together, using the same
+three-run protocol as the length baseline. No weight-reuse kernel was
+implemented. The release runner and its defaults are unchanged.
+
+| Prompt | Stock tok/s | Projections only tok/s | Both tok/s | Both seconds | Saved seconds | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| pp512 | 203.68 | 240.24 | **394.88** | 1.296603 | 1.217 | 1.94× |
+| pp4096 | 202.68 | 239.34 | **390.74** | 10.482593 | 9.727 | 1.93× |
+| pp16384 | 197.39 | 232.06 | **371.35** | 44.119919 | 38.881 | 1.88× |
+
+At each length, the saved 404,224 bytes of the final BF16 head matched
+the unmodified runner byte for byte for both the projection-only and
+combined probes. All timed calls returned the same first IDs as stock.
+This covers three prefixes of one input. Before making either change
+a default, require the same equality on independent prompts, padded tails,
+piece boundaries and decode after prefill. Check KV contents and confirm
+decode throughput separately.
+
+**The two changes alone cannot deliver several thousand tokens/s at the
+measured cost of the other stages.** At 3,000 tok/s the budget is 170.67 ms
+per 512 tokens, 1.365 s for pp4096 and 5.461 s for pp16384. Even removing
+all 1,296.28 ms of FFN projections and 858.61 ms of scatter from the original
+pp512 trace would leave 356.28 ms, or about 1,437 tok/s. That is a ceiling
+with the other stages held fixed. It already exceeds the time budget by
+185.62 ms before any projection work. The intermediate transform alone
+takes 93.71 ms, and the two sets of gathers and their local sums take
+67.61 ms. Long prompts also pay for attention to earlier pieces.
+
+The review decision is whether to integrate the two measured paths under
+the stated guards and evaluate block reuse. The timing estimates for a
+new kernel should be revisited against a fresh stage trace after that.
