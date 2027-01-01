@@ -319,8 +319,8 @@ with 68 trace replays.
 ### B. Full buckets and tiled Hadamard transforms
 
 For 32, 128 and 512 padded rows, the exact counts are 4, 16 and 64
-buckets per rank. The loader retains the four checked expert IDs
-for each rank. The runner skips route uploads and the bucketing program.
+buckets per rank. The loader retains the four expert IDs
+belonging to each rank. The runner skips route uploads and the bucketing program.
 Each layer caches a header and descriptors by padded length. The
 descriptors contain the global IDs and ascending token indices, including
 padding. No device count readback is needed.

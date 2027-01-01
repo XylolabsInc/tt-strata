@@ -35,7 +35,7 @@ The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning 
 sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.1.12 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.13 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --torch-backend cpu -e ".[quant]"
@@ -77,6 +77,25 @@ TT-QuietBox 2, four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABR
 
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
 DeepSeek can record again as the compressed cache grows during a long answer. Use `--no-trace` for eager decode.
+
+### Muse-Glimmer v0.1.13
+
+On the four-chip S3_K store, D12 raised prefill at 512 tokens from 203.68 to
+2,598.13 tok/s. It measured 2,469.08 tok/s at 4,096 tokens and 2,252.97 tok/s
+at 16,384 tokens. See [PREFILL.md](PREFILL.md) for the path guards and the
+development measurements. Set `STRATA_GLIM_PREFILL=0` before loading to restore
+the previous prefill path.
+
+The installed v0.1.13 bundle used 16,896 cache positions and allocated 10.75 GiB
+per chip on TT-QuietBox 2. Power is the sum across four chips.
+
+| Phase | tok/s | W | J/token |
+|---|---:|---:|---:|
+| Prefill 512 | 2,603.83 | 396.5 | 0.152 |
+| Prefill 4,096 | 2,471.01 | 346.8 | 0.140 |
+| Prefill 16,384 | 2,255.16 | 345.3 | 0.153 |
+| Traced decode after 512 | 51.52 | 226.8 | 4.40 |
+| Traced decode after 4,096 | 50.81 | 222.1 | 4.37 |
 
 ### Fast expert unpack
 
