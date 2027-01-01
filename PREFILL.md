@@ -598,3 +598,52 @@ BF16 elements across the four ranks relative to 32-row queries.
 Both larger sizes changed values on all ranks and slowed both paths.
 We stopped them at the attention comparison. The D6 full-run numbers
 and checks apply unchanged.
+
+### D8. Full-width FP32 RMSNorm
+
+The four weighted norms per layer ran the FP32 fallback. For 6656
+columns, the native path wanted 1,802,240 bytes of L1 against
+1,307,904 available. The fallback chose 4096 columns for staging the
+scale vector. It still sums squares over the entire row in FP32.
+
+The [kernel](tt_strata/kernels/cpp/glimmer_norm.cpp) keeps each
+worker's rows in L1. In each of 32 lanes it squares the first value
+and accumulates the remaining 207 squares in tile order. It then
+reduces the lanes, divides by 6656, adds the layer epsilon and
+computes the reciprocal square root. The writer replicates the
+inverse as FP32 bits to avoid truncation. The kernel multiplies by
+the inverse, multiplies by the learned scale and converts to BF16.
+
+We first expanded each 6656-element BF16 scale to a tile of 32 rows,
+costing an extra 84.5 MiB per rank over 208 norms. We timed the four
+calls in the first layer separately in three batches of 20, then
+scaled the medians to 52 layers. The counts cover all four calls
+on each rank.
+
+| Rows per worker | Workers | Total ms | Changed BF16 values per rank |
+| --- | ---: | ---: | ---: |
+| D6 fallback | | 99.18 | 0 |
+| 32 | 16 | 42.84 | 0 |
+| 16 | 32 | 33.91 | 0 |
+| 8 | 64 | 41.29 | 16 |
+
+The 8-row schedule failed the arithmetic check. We ran the full
+suite with the fastest exact schedule.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D8, expanded scale | 2458.03 | 2339.41 | 2144.36 | 51.60 |
+
+Median seconds were 0.208297, 1.750868 and 7.640497. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+The three intervals containing norms and residuals on piece 31
+fell from 98.25 to 38.38 ms.
+
+Reading the original row-major scale sticks and broadcasting their
+contents inside the kernel took 35.16 ms. It changed 6,767,943
+BF16 elements per rank over the four comparisons, so we discarded
+this version. We keep the expanded scales only for the batch runner
+with 512-row capacity on the TP4 Blackhole path that needs the FP32
+fallback. Set `STRATA_GLIM_PREFILL_NORM=0` before loading to skip
+the extra allocation. Smaller pieces and decode use the original
+weights.

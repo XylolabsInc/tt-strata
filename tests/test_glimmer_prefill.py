@@ -247,3 +247,38 @@ def test_prompt_reduce_dispatch(monkeypatch):
         assert gp.reduce_prompt(x, 4) == "fallback"
         monkeypatch.delenv(env)
     assert not freed
+
+
+def test_norm_requires_ordered_fp32_fallback(monkeypatch):
+    from tt_strata.kernels import glimmer_norm
+
+    for switch in ("STRATA_GLIM_PREFILL", "STRATA_GLIM_PREFILL_NORM"):
+        monkeypatch.delenv(switch, raising=False)
+    grid = SimpleNamespace(x=11, y=10)
+    l1 = SimpleNamespace(arch="blackhole", physical=1307904, ordinary=1000000)
+    dev = SimpleNamespace(compute_with_storage_grid_size=lambda: grid)
+    shape = (1, 1, 512, 6656)
+    x = SimpleNamespace(shape=shape, padded_shape=shape, dtype="bf", layout="tile", device=lambda: dev,
+                        is_sharded=lambda: False)
+    tt = SimpleNamespace(bfloat16="bf", TILE_LAYOUT="tile")
+    ops = SimpleNamespace(program_l1=lambda d: l1, _norm_bytes=lambda w, g: 1802240,
+                          _block_columns=lambda x, g, m: 4096)
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setitem(sys.modules, "tensix_runner", SimpleNamespace(ops=ops))
+    assert glimmer_norm.can_use(x, 4)
+    assert not glimmer_norm.can_use(x, 1)
+    for obj, key, value in [
+        (x, "shape", (1, 1, 128, 6656)), (x, "padded_shape", (1, 1, 544, 6656)),
+        (x, "layout", "rm"), (x, "dtype", "fp32"), (x, "is_sharded", lambda: True),
+        (grid, "x", 7), (grid, "y", 3), (l1, "arch", "wormhole_b0"), (l1, "ordinary", 500000),
+        (l1, "physical", 1802240), (ops, "_block_columns", lambda x, g, m: 64),
+    ]:
+        with monkeypatch.context() as change:
+            change.setattr(obj, key, value)
+            assert not glimmer_norm.can_use(x, 4)
+    for switch in ("STRATA_GLIM_PREFILL", "STRATA_GLIM_PREFILL_NORM"):
+        with monkeypatch.context() as change:
+            change.setenv(switch, "0")
+            assert not glimmer_norm.can_use(x, 4)
+    del ops._block_columns
+    assert not glimmer_norm.can_use(x, 4)

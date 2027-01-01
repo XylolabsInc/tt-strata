@@ -826,6 +826,10 @@ class GlimmerStrataHost:
             dev, w_pad, chips, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mc=ttnn.L1_MEMORY_CONFIG
         )
 
+        from tt_strata.kernels import glimmer_norm
+
+        prompt_tiles = (self.H == 6656 and prefill_mode == "batch" and max_seq >= 512
+                        and glimmer_norm.enabled(dev, chips))
         self.layers = []
         for l in range(self.n_layers):
             layer = {}
@@ -837,6 +841,9 @@ class GlimmerStrataHost:
             ):
                 gamma = store.get_layer(l, key)
                 layer[name] = ops.norm_weight(dev, gamma, offset=1.0)
+                if prompt_tiles:
+                    scale = (gamma.float() + 1.0).to(torch.bfloat16).reshape(1, 1, 1, self.H)
+                    layer[name + "_prompt"] = _to_dev_rep(dev, scale.expand(1, 1, TILE, self.H).contiguous(), chips)
                 if fused_norm and (name != "in_norm" or l > 0):
                     if norm_tiles:
                         layer[name + "_slot"] = len(norm_cpu_parts)
@@ -1040,6 +1047,7 @@ class GlimmerStrataHost:
     def _prefill_piece(self, ids: list[int], start: int, t_pad: int):
         """Run one piece of a prompt through the layers. The caches carry over to the next piece."""
         import ttnn
+        from tt_strata.kernels import glimmer_norm
         from . import bh_tp4_ops as tp4
 
         h = self._embed_normed(ids, pad_to_tile=True, rows=t_pad)
@@ -1056,21 +1064,24 @@ class GlimmerStrataHost:
             ids_rm = _to_dev_rep(self.dev, ids_t.to(torch.uint16), self.chips, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT)
             w_rm = _to_dev_rep(self.dev, w_t, self.chips, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
+        prompt_tiles = bool(self.layers and "in_norm_prompt" in self.layers[0]) and glimmer_norm.can_use(h, self.chips)
+        norm = glimmer_norm.rms_norm if prompt_tiles else tp4.fast_rms_norm
+        suffix = "_prompt" if prompt_tiles else ""
         for lay in self.layers:
-            xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
+            xn = norm(h, lay["in_norm" + suffix], self.eps)
             ao = lay["attn"].prefill(xn, cos_p, sin_p, start)
             ttnn.deallocate(xn)
-            an = tp4.fast_rms_norm(ao, lay["post_attn_norm"], self.post_eps)
+            an = norm(ao, lay["post_attn_norm" + suffix], self.post_eps)
             ttnn.deallocate(ao)
             h2 = ttnn.add(h, an)
             ttnn.deallocate(h)
             ttnn.deallocate(an)
             h = h2
 
-            xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
+            xm = norm(h, lay["pre_ffn_norm" + suffix], self.eps)
             mo = lay["mlp"].forward_seq(xm, t_pad, ids_rm=ids_rm, w_rm=w_rm, unit_routes=constant)
             ttnn.deallocate(xm)
-            mn = tp4.fast_rms_norm(mo, lay["post_ffn_norm"], self.post_eps)
+            mn = norm(mo, lay["post_ffn_norm" + suffix], self.post_eps)
             ttnn.deallocate(mo)
             h2 = ttnn.add(h, mn)
             ttnn.deallocate(h)

@@ -40,6 +40,7 @@ PACKER_FILES = {
     "trit_dn.cpp",
 }
 PACKER_ROLES = {
+    "glimmer_norm.cpp": ("GLIMMER_COMPUTE",),
     "glimmer_reduce.cpp": ("GLIMMER_COMPUTE",),
     "glimmer_projection.cpp": ("GLIMMER_COMPUTE",),
     "bh_ds_fused_attn.cpp": ("STRATA_DS_ATTN_COMPUTE",),
@@ -70,6 +71,11 @@ POLICY = CPP / "strata_cb_order.h"
 
 # Keep the ordered publication and any producer prerequisite together.
 GUARDED_FRAGMENTS = {
+    "glimmer_norm.cpp": (
+        "noc_async_read_barrier(); cb_push_back(x, 16);",
+        "noc_async_read_barrier(); cb_push_back(gamma_cb, 16);",
+        "strata::store_done(dst + 511); cb_push_back(expanded, 1);",
+    ),
     "glimmer_reduce.cpp": ("noc_async_read_barrier(); cb_push_back(gathered, 4 * stripe);",),
     # Both input buffers use the same read barrier in read_input<cb>.
     "glimmer_projection.cpp": (
