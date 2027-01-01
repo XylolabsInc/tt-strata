@@ -183,11 +183,15 @@ def _glim(option: str, chips: int) -> bool:
     return os.environ.get("STRATA_GLIM_" + option, GLIMMER_DECODE_DEFAULT if chips == 4 else "0") == "1"
 
 
-def _pack_norm_weight(dev, weight, chips, *, offset):
+def _pack_norm_weight_cpu(weight, *, offset):
     gamma = (weight.float().reshape(-1) + offset).to(torch.bfloat16)
     padded = torch.nn.functional.pad(gamma, (0, -gamma.numel() % (TILE * TILE)))
     tiles = padded.reshape(-1, TILE, TILE).transpose(0, 1)
-    return _to_dev_rep(dev, tiles.reshape(1, 1, TILE, -1).contiguous(), chips)
+    return tiles.reshape(1, 1, TILE, -1).contiguous()
+
+
+def _pack_norm_weight(dev, weight, chips, *, offset):
+    return _to_dev_rep(dev, _pack_norm_weight_cpu(weight, offset=offset), chips)
 
 
 def _qkvg_ranks(wq, wk, wv, wg, chips, kv_slices, head_dim):
@@ -581,6 +585,7 @@ class BlackholeGlimmerStrataMLP:
 
 class GlimmerStrataHost:
     fused_norm = False  # set from STRATA_GLIM_* in __init__
+    norm_tiles = False  # set from STRATA_GLIM_* in __init__
 
     @checks_uploads
     def __init__(
@@ -627,6 +632,9 @@ class GlimmerStrataHost:
         fused_norm = self.fused_norm = _glim("TP4_POST_PRE", chips)
         if fused_norm and (chips != 4 or self.H != 6656 or self.n_layers == 0):
             raise ValueError("STRATA_GLIM_TP4_POST_PRE requires a Glimmer TP4 mesh with hidden size 6656")
+        from tt_strata.kernels import bh_fast_aux as fa
+        norm_tiles = self.norm_tiles = fused_norm and _glim("NORM_TILES", chips) and fa.can_use_norm_tiles(dev, self.H)
+        norm_cpu_parts: list[torch.Tensor] = []
 
         t0 = time.perf_counter()
         self.embed_w = ttnn.as_tensor(
@@ -639,7 +647,10 @@ class GlimmerStrataHost:
         )
         final_norm = store.get_global("norm.weight")
         self.final_norm_w = ops.norm_weight(dev, final_norm, offset=0.0)
-        if fused_norm:
+        if norm_tiles:
+            self.final_norm_slot = len(norm_cpu_parts)
+            norm_cpu_parts.append(_pack_norm_weight_cpu(final_norm, offset=0.0))
+        elif fused_norm:
             self.final_norm_packed = _pack_norm_weight(dev, final_norm, chips, offset=0.0)
         lm_w = store.get_global("lm_head.weight")
         align_v = TILE * max(chips, 1)
@@ -696,7 +707,11 @@ class GlimmerStrataHost:
                 gamma = store.get_layer(l, key)
                 layer[name] = ops.norm_weight(dev, gamma, offset=1.0)
                 if fused_norm and (name != "in_norm" or l > 0):
-                    layer[name + "_packed"] = _pack_norm_weight(dev, gamma, chips, offset=1.0)
+                    if norm_tiles:
+                        layer[name + "_slot"] = len(norm_cpu_parts)
+                        norm_cpu_parts.append(_pack_norm_weight_cpu(gamma, offset=1.0))
+                    else:
+                        layer[name + "_packed"] = _pack_norm_weight(dev, gamma, chips, offset=1.0)
             layer.update({
                 "attn": BlackholeGlimmerAttention(
                     dev, chips, store, l, max_seq=max_seq, attn_fmt=attn_fmt,
@@ -708,6 +723,10 @@ class GlimmerStrataHost:
             self.layers.append(layer)
             if (l + 1) % 13 == 0 or l == self.n_layers - 1:
                 print(f"[glimmer_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
+        if norm_tiles:
+            self.norm_bank = _to_dev_rep(
+                dev, torch.cat(norm_cpu_parts, dim=-1).contiguous(), chips, mc=ttnn.L1_MEMORY_CONFIG
+            )
 
     def reset_states(self) -> None:
         # Reset and prefill overwrite the KV caches at the addresses used by the trace.
@@ -1020,21 +1039,28 @@ class GlimmerStrataHost:
 
         def finish_half(partial, residual, post_w, next_w):
             gathered = sm.all_gather_mesh(partial, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
-            result = fa.reduce4_post_pre_rmsnorm(gathered, residual, post_w, next_w, self.H, self.post_eps, self.eps)
+            if self.norm_tiles:
+                result = fa.reduce4_post_pre_rmsnorm_tiles(
+                    gathered, residual, self.norm_bank, post_w, next_w, self.H, self.post_eps, self.eps
+                )
+                path_in_use("STRATA_GLIM_NORM_TILES")
+            else:
+                result = fa.reduce4_post_pre_rmsnorm(gathered, residual, post_w, next_w, self.H, self.post_eps, self.eps)
             ttnn.deallocate(gathered)
             ttnn.deallocate(residual)
             path_in_use("STRATA_GLIM_TP4_POST_PRE")
             return result
 
+        sfx = "_slot" if self.norm_tiles else "_packed"
+        final_w = self.final_norm_slot if self.norm_tiles else self.final_norm_packed
         for index, layer in enumerate(self.layers):
             partial = layer["attn"].decode(x, pos, cos, sin, self.mcs, defer_reduce=True)
             ttnn.deallocate(x)
-            residual, x = finish_half(partial, residual, layer["post_attn_norm_packed"], layer["pre_ffn_norm_packed"])
+            residual, x = finish_half(partial, residual, layer["post_attn_norm" + sfx], layer["pre_ffn_norm" + sfx])
             partial = layer["mlp"].forward_row(x, defer_reduce=True)
             ttnn.deallocate(x)
-            next_w = (self.layers[index + 1]["in_norm_packed"] if index + 1 < len(self.layers)
-                      else self.final_norm_packed)
-            residual, x = finish_half(partial, residual, layer["post_ffn_norm_packed"], next_w)
+            next_w = (self.layers[index + 1]["in_norm" + sfx] if index + 1 < len(self.layers) else final_w)
+            residual, x = finish_half(partial, residual, layer["post_ffn_norm" + sfx], next_w)
         ttnn.deallocate(residual)
         return x
 

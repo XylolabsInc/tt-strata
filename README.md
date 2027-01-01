@@ -35,7 +35,7 @@ The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning 
 sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.1.10 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.11 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --torch-backend cpu -e ".[quant]"
@@ -104,6 +104,7 @@ These options shorten a decode step. The output tokens stay the same unless the 
 | `STRATA_Q38_PP_GDN`, `STRATA_Q38_PP_L1`, `STRATA_TILE_FWHT` | speed up prompt processing | Qwen3.8-Flash-Next |
 | `STRATA_GLIM_GU_NATIVE`, `STRATA_GLIM_DN_NATIVE` | keep a second BFP4 copy of expert codes; some tokens can change; set both to `0` before loading to skip it | Muse-Glimmer-1.5-30B |
 | `STRATA_GLIM_ATTN_FAST`, `STRATA_GLIM_TP4_POST_PRE` | one fast product for the attention projections and one program for two RMSNorms; rounds differently, so some tokens can change | Muse-Glimmer-1.5-30B |
+| `STRATA_GLIM_NORM_TILES` | seven-core RMSNorms with their weights in L1; rounds differently, so some tokens can change | Muse-Glimmer-1.5-30B |
 | `STRATA_GLIM_PACK`, `STRATA_GLIM_POST`, `STRATA_GLIM_SPREAD`, `STRATA_GLIM_GU_PAIR`, `STRATA_GLIM_PREFETCH`, `STRATA_GLIM_DOWN13` | pack and spread expert work, pair and prefetch reads, and shorten down projection and postprocessing | Muse-Glimmer-1.5-30B |
 | `STRATA_I4_FAST` | fuses stream mixing, sink attention, compression and routing; rounds differently, so some tokens change | INTELLECT-4 |
 | `STRATA_GU_SPREAD` | spreads the gate and up products of all experts over every worker core | Ling-3.2-flash, DeepSeek-V4.1-Flash |

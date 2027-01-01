@@ -361,6 +361,12 @@ EXCEPTIONS = {
             "cb_push_back(cb_y23,2*np)",
             "cb_push_back(cb_post,np)",
             "cb_push_back(cb_pre,1)",
+            # The tile-owned program: one page per core, pushed after its NoC reads and the read barrier.
+            "cb_push_back(cb_y01,2)",
+            "cb_push_back(cb_res,1)",
+            "cb_push_back(cb_y23,2)",
+            "cb_push_back(cb_post,1)",
+            "cb_push_back(cb_pre,1)",
         )),
     ),
     "bh_nemo_rms_reader.cpp": ((NOC, ("cb_push_back(0,6)", "cb_push_back(1,1)")),),

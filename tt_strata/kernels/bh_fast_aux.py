@@ -1004,6 +1004,115 @@ def reduce4_post_pre_rmsnorm(y_all, residual, post_w, next_w, width: int, post_e
     return x_new, h_next
 
 
+def _norm_tile_peer_xy(dev, coords):
+    try:
+        translated = [dev.worker_core_from_logical_core(c) for c in coords]
+    except RuntimeError as exc:
+        if "returned value that differs from reference" not in str(exc):
+            raise
+        return None
+    return tuple((int(nc.x) << 16) | int(nc.y) for nc in translated)
+
+
+def can_use_norm_tiles(dev, width: int) -> bool:
+    kt = width // TILE
+    np = (kt + TILE - 1) // TILE
+    if width <= 0 or width % TILE or np > 32:
+        return False
+    coords = _grid_coords(dev, np)
+    return _norm_tile_peer_xy(dev, coords) is not None
+
+
+def reduce4_post_pre_rmsnorm_tiles(
+    y_all, residual, norm_bank, post_slot: int, next_slot: int, width: int, post_eps: float, next_eps: float,
+):
+    """Tile-owned NP-core reduce4 + post-RMSNorm + residual add + next RMSNorm reading weights from norm_bank."""
+    import ttnn
+
+    dev = y_all.device()
+    mc = ttnn.L1_MEMORY_CONFIG
+    kt = width // TILE
+    np = (kt + TILE - 1) // TILE
+    packed_shape = (1, 1, TILE, np * TILE)
+    if (
+        width <= 0 or width % TILE or np > 32
+        or tuple(y_all.shape) != (1, 1, TILE, 4 * np * TILE)
+        or y_all.memory_config() != mc or residual.memory_config() != mc
+        or tuple(residual.shape) != packed_shape
+        or tuple(norm_bank.shape)[:-1] != (1, 1, TILE)
+        or int(norm_bank.shape[-1]) % (np * TILE) != 0
+        or post_slot < 0 or next_slot < 0
+        or (post_slot + 1) * np * TILE > int(norm_bank.shape[-1])
+        or (next_slot + 1) * np * TILE > int(norm_bank.shape[-1])
+        or any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded()
+               for t in (y_all, residual, norm_bank))
+    ):
+        raise ValueError("Expected four packed BF16 L1 partials, a packed L1 residual and a packed norm bank")
+
+    coords = _grid_coords(dev, np)
+    peer_xy = _norm_tile_peer_xy(dev, coords)
+    if peer_xy is None:
+        raise RuntimeError("reduce4_post_pre_rmsnorm_tiles requires uniform worker coordinates across the mesh")
+
+    x_new = ttnn.allocate_tensor_on_device(ttnn.Shape(list(packed_shape)), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    h_next = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, width]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    args = (y_all, residual, norm_bank, x_new, h_next)
+    key = ("reduce4_post_pre_rmsnorm_tiles", _dev_key(dev), width, peer_xy, *(str(t.memory_config()) for t in args))
+    prog = _PROGRAMS.get(key)
+    if prog is None:
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
+        mail_bytes = ((2 * np * 64) + 63) & ~63
+        cbs = [
+            *[_cb(cr, cb, ttnn.bfloat16, BF_TILE, pages) for cb, pages in (
+                (0, 2), (1, 2), (2, 1), (3, 1), (4, 1), (5, 1),
+                (6, 1), (7, 1), (16, 1), (17, 1), (18, 16),
+            )],
+            *[_cb(cr, cb, ttnn.float32, FP32_TILE, 1) for cb in (8, 9, 10, 11, 12, 13, 14)],
+            _cb(cr, 15, ttnn.uint8, mail_bytes, 1),
+        ]
+        semaphores = [
+            ttnn.SemaphoreDescriptor(id=0, core_type=ttnn.CoreType.WORKER, core_ranges=cr, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_type=ttnn.CoreType.WORKER, core_ranges=cr, initial_value=0),
+        ]
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=False,
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[10] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        ccfg.unpack_to_dest_mode = modes
+        kernels = []
+        for role, tensors, config in (
+            ("GLIMMER_NORM_TILES_READER", (y_all, residual), ttnn.ReaderConfigDescriptor()),
+            ("GLIMMER_NORM_TILES_WRITER", (y_all, norm_bank, x_new, h_next), ttnn.WriterConfigDescriptor()),
+        ):
+            ct = [kt, np]
+            for tensor in tensors:
+                ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+            kernels.append(ttnn.KernelDescriptor(
+                kernel_source=load_cpp("bh_glimmer_norm_data.cpp", role),
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=cr, compile_time_args=ct, runtime_args=ttnn.RuntimeArgs(), config=config,
+            ))
+        kernels.append(ttnn.KernelDescriptor(
+            kernel_source=load_cpp("bh_glimmer_norm_compute.cpp", "GLIMMER_NORM_TILES_COMPUTE"),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=cr, compile_time_args=[np], runtime_args=ttnn.RuntimeArgs(), config=ccfg,
+        ))
+        prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+        _PROGRAMS[key] = prog
+
+    ya, xa, nb, ox, oh = (t.buffer_address() for t in args)
+    post_base, next_base = post_slot * np, next_slot * np
+    scalars = [_bits(post_eps), _bits(next_eps), _bits(1.0 / width)]
+    rd, wr, compute = (kernel.runtime_args for kernel in prog.kernels)
+    for p, c in enumerate(coords):
+        rd[c.x][c.y] = [ya, xa, p, *peer_xy]
+        wr[c.x][c.y] = [ya, nb, ox, oh, p, post_base, next_base]
+        compute[c.x][c.y] = scalars
+    ttnn.generic_op(list(args), prog)
+    return x_new, h_next
+
+
 def reduce_add_rmsnorm(
     y_in,
     x_res,

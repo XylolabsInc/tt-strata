@@ -3,6 +3,17 @@
 
 # Changelog
 
+## v0.1.11
+
+- Decode Muse-Glimmer-1.5-30B on four Blackhole chips at 38.5 tokens per
+  second, up from 35.4 (the runner's bench mode, 128 tokens after a
+  512-token prompt). The two RMSNorms after attention and after the expert
+  layer now run on seven cores that each own one 32-tile group, with the
+  norm weights kept in L1. Mean KL of the decode steps against the original
+  model is 0.059 over 25 texts, against 0.062 for the previous path over the
+  same texts. Logits round differently, so greedy tokens can change. Set
+  `STRATA_GLIM_NORM_TILES=0` to go back.
+
 ## v0.1.10
 
 - Decode Muse-Glimmer-1.5-30B on four Blackhole chips at 35.4 tokens per

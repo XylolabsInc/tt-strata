@@ -177,7 +177,17 @@ EXCEPTIONS = {
         "noc_async_write(stage+768,tile+768,1280)",
     )),),
     "bh_glimmer_norm_data.cpp": (
-        (PACKER, ("noc_async_write_page(first/32u,x,get_read_ptr(cb_out_x))",)),
+        (PACKER, (
+            "noc_async_write_page(first/32u,x,get_read_ptr(cb_out_x))",
+            "noc_async_write(ssq_ptr,get_noc_addr(xy>>16,xy&0xFFFFu,dst_addr),mail_slot_bytes)",
+            "noc_async_write_page(my_p,x,get_read_ptr(cb_out_x))",
+        )),
+        ("A completed NoC write barrier has already ordered the transfer.", (
+            "noc_semaphore_inc(get_noc_addr(xy>>16,xy&0xFFFFu,sem_addr),1u)",
+        )),
+        ("A local semaphore reset after the wait; the store_done after it orders the reset.", (
+            "noc_semaphore_set(sem,0u)",
+        )),
     ),
     "bh_nemo_wide_writer.cpp": ((PACKER, ("noc_async_write(src,dst,32)", "noc_async_write(src+512,dst+512,32)")),),
     "bh_dn_reduce_writer.cpp": ((PACKER, ("noc_async_write_page(col,y,get_read_ptr(16))",)),),
