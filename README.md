@@ -64,7 +64,9 @@ Changes per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Results
 
-TT-QuietBox 2, four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, tt-strata v0.1.7, traced decode, one user, MTP off, host CPU boost off, 30 December 2026. The prompt has 512 tokens of English prose. Decode generates 128 tokens near the start of the context (d0) or behind position 4,096 (d4096). Power and energy come from the chips' `hwmon` sensors, summed over all four and read at 4 Hz. All rows ran with the v0.1.7 decode defaults, except Muse-Glimmer-1.5-30B: tt-strata v0.1.13 with its defaults, 2 January 2027, 512-token prompt, same sensors.
+TT-QuietBox 2 with four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, one user, MTP off and host CPU boost off. Chip power is summed over all four `hwmon` sensors at 4 Hz.
+
+The first five rows use tt-strata v0.1.7 on 30 December 2026. The prompt has 512 tokens of English prose. Decode generates 128 tokens near the start of the context (d0) or behind position 4,096 (d4096). The Muse-Glimmer-1.5-30B row uses the installed v0.1.14 bundle on 2 January 2027. Its decode rates time 127 replays after trace capture.
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | W | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
@@ -73,27 +75,29 @@ TT-QuietBox 2, four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABR
 | hydra-1-flash | 321B | S2_K, S3_K, calibrated | 30.41 | 210.9 | 27.73 | 27.34 | 195.1 | 7.04 |
 | NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K, S3_K, calibrated, split over the chips | 31.32 | 202.6 | 25.31 | 19.92 | 189.8 | 7.50 |
 | INTELLECT-4 | 284B | S2_K, S3_K, calibrated | 29.24 | 274.2 | 21.09 | - | 182.5 | 8.65 |
-| Muse-Glimmer-1.5-30B | 30B | dense, S3_K, calibrated | 10.75 | 2,603.8 | 51.52 | - | 226.8 | 4.40 |
+| Muse-Glimmer-1.5-30B | 30B | dense, S3_K, calibrated | 10.67 | 2,602.9 | 54.80 | 53.34 | 229.7 | 4.19 |
 
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
 DeepSeek can record again as the compressed cache grows during a long answer. Use `--no-trace` for eager decode.
 
-### Muse-Glimmer v0.1.13
+### Muse-Glimmer v0.1.14
 
-On the four-chip S3_K store, prompt processing at 512 tokens went from
-203.6 tok/s with v0.1.12 to 2,603.83 tok/s. Set `STRATA_GLIM_PREFILL=0` before
-loading to use the previous prefill path.
+The installed bundle generated 54.80 tok/s after a 512-token prompt and
+53.34 tok/s after 4,096 tokens, up from 51.52 and 50.81 tok/s in
+v0.1.13. It allocated 10.67 GiB per chip with 16,896 cache positions on
+TT-QuietBox 2. Power is summed across all four chips.
 
-The installed v0.1.13 bundle used 16,896 cache positions and allocated 10.75 GiB
-per chip on TT-QuietBox 2. Power is the sum across four chips.
+| Phase | tok/s | W (4 chips) | J/token |
+| --- | ---: | ---: | ---: |
+| Prefill 512 | 2,602.93 | 325.5 | 0.125 |
+| Prefill 4,096 | 2,470.32 | 348.9 | 0.141 |
+| Prefill 16,384 | 2,254.74 | 346.0 | 0.153 |
+| Traced decode after 512 | 54.80 | 229.7 | 4.19 |
+| Traced decode after 4,096 | 53.34 | 233.0 | 4.37 |
 
-| Phase | tok/s | W | J/token |
-|---|---:|---:|---:|
-| Prefill 512 | 2,603.83 | 396.5 | 0.152 |
-| Prefill 4,096 | 2,471.01 | 346.8 | 0.140 |
-| Prefill 16,384 | 2,255.16 | 345.3 | 0.153 |
-| Traced decode after 512 | 51.52 | 226.8 | 4.40 |
-| Traced decode after 4,096 | 50.81 | 222.1 | 4.37 |
+Last-row logits and KV checksums matched v0.1.13 at the 512-, 4,096- and
+16,384-token boundaries, including padded tails. Eager decode and trace replays
+also matched.
 
 ### Fast expert unpack
 

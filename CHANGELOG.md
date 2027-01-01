@@ -9,6 +9,12 @@
   projections reuse the input within each local expert, attention projections
   distribute their output tiles over all eight DRAM banks, and the down
   projection reads weights and activations over separate NoCs.
+- The installed bundle generated 54.80 tok/s after 512 prompt tokens and
+  53.34 tok/s after 4,096, up from 51.52 and 50.81 tok/s in v0.1.13.
+  Prefill ran at 2,602.93, 2,470.32 and 2,254.74 tok/s at 512, 4,096 and
+  16,384 tokens. It allocated 10.67 GiB per chip with 16,896 cache positions.
+- The two installed bundles matched last-row logits, KV checksums, eager decode
+  logits, trace replay logits and greedy token IDs through 16,385 prompt tokens.
 
 ## v0.1.13
 
