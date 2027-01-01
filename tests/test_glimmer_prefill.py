@@ -13,12 +13,13 @@ from tt_strata.kernels import glimmer_prefill as gp
 def pack():
     return dict(
         H=6656, I=1280, E=16, E_loc=4, chips=4, banks=8, gu_ps=2, dn_cpb=10, inv_sxd_unit=True,
-        local_ids=object(), bank_cols=[(26 * i, 26) for i in range(8)], act_mode="swiglu", routed_codecs={3},
+        local_ids=object(), local_experts=tuple(tuple(range(i, 16, 4)) for i in range(4)),
+        bank_cols=[(26 * i, 26) for i in range(8)], act_mode="swiglu", routed_codecs={3},
     )
 
 
 @pytest.mark.parametrize("change", [
-    dict(local_ids=None), dict(E_loc=5), dict(E=17), dict(chips=1), dict(sharding="tp4_i"),
+    dict(local_ids=None), dict(local_experts=None), dict(E_loc=5), dict(E=17), dict(chips=1), dict(sharding="tp4_i"),
     dict(mckp_decode_only=1), dict(gt=4), dict(group_size=32), dict(routed_codecs={2, 3}),
     dict(gu_ps=3), dict(dn_cpb=9), dict(bank_cols=[(0, 208)]), dict(inv_sxd_unit=False),
     dict(act_mode="clamped_relu2"), dict(is_bfp4_only=True), dict(H=4096), dict(I=1536),
@@ -61,3 +62,16 @@ def test_order_and_bf16_boundaries(monkeypatch):
     out = gp.ordered_sum(x.reshape(1, 1, 4, 5), 1).flatten()
     expected = torch.tensor([1, 1, 1 + 2**-6, 0., 2**-133], dtype=torch.bfloat16)
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("rows", [32, 128, 512])
+def test_full_buckets(rows):
+    experts = pack()["local_experts"]
+    hdr, desc = gp._descriptors(experts, rows)
+    count = rows // 8
+    assert hdr.flatten().tolist() == [count, rows, count] + [0] * 29
+    assert desc.shape == (4, 1, count, 64)
+    for rank, local in enumerate(experts):
+        expected = [[eid, 32] + [0] * 30 + list(range(i, i + 32))
+                    for eid in local for i in range(0, rows, 32)]
+        assert desc[rank, 0].tolist() == expected

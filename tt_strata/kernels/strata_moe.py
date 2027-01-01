@@ -2919,7 +2919,7 @@ def pack_layer_from_mixed_store(
                 native = glimmer_codes.upload(device, glimmer_native, gu_arr, gum_arr, dn_arr, dnm_arr)
             if glimmer_local:
                 try:
-                    native["local_ids"] = glimmer_codes.local_ids(device, gum_arr, dnm_arr)
+                    native.update(glimmer_codes.local_plan(device, gum_arr, dnm_arr))
                 except ValueError:
                     if glimmer_local_strict:
                         raise
@@ -3209,7 +3209,7 @@ def pack_layer_from_mixed_store(
             native = glimmer_codes.upload(device, glimmer_native, gu_stack, gum_stack, dn_stack, dnm_stack)
         if glimmer_local:
             try:
-                native["local_ids"] = glimmer_codes.local_ids(device, gum_stack, dnm_stack)
+                native.update(glimmer_codes.local_plan(device, gum_stack, dnm_stack))
             except ValueError:
                 if glimmer_local_strict:
                     raise

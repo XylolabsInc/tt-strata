@@ -15,6 +15,7 @@ def eligible(pack, rows, grid):
         rows in (32, 128, 512)
         and grid.x * grid.y >= 104
         and pack.get("local_ids") is not None
+        and pack.get("local_experts") is not None
         and pack.get("sharding", "ep") == "ep"
         and not pack.get("mckp_decode_only")
         and not pack.get("is_bfp4_only")
@@ -53,12 +54,50 @@ def ordered_sum(y, rows):
     return out
 
 
-def forward(x, pack, ids, weights, h128):
+def _descriptors(experts, rows):
+    """Specialize bh_moe_bucket's two counting passes for full unit routes."""
+    import torch
+
+    count = 4 * (rows // 32)
+    header = torch.zeros(1, 1, 1, 32, dtype=torch.int32)
+    header[..., :3] = torch.tensor([count, rows, count])
+    desc = torch.zeros(4, 4, rows // 32, 64, dtype=torch.int32)
+    desc[..., 0] = torch.tensor(experts).unsqueeze(-1)
+    desc[..., 1] = 32
+    desc[..., 32:] = torch.arange(rows).view(-1, 32)
+    return header.to(torch.uint32), desc.view(4, 1, count, 64).to(torch.uint16)
+
+
+def _buckets(device, experts, rows):
+    import ttnn
+
+    header, desc = _descriptors(experts, rows)
+    config = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return (
+        ttnn.from_torch(header, dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(device), **config),
+        ttnn.from_torch(desc, dtype=ttnn.uint16, mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0), **config),
+    )
+
+
+def forward(x, pack, buckets, h128):
+    import ttnn
     from . import strata_moe as sm, strata_moe_prefill as batch
 
     path_in_use("STRATA_GLIM_PREFILL")
-    # S3_K has whole banks. Reslice a prefill-only view, leaving decode alone.
-    prompt = dict(pack, dn_cpb=13, core_slices=sm._dn_core_slices(pack["bank_cols"], 13))
-    return batch.moe_prefill_mckp_ep(
-        x, prompt, ids, weights, T=int(x.shape[-2]), k=16, h128=h128, gu_exp_cpb=6, local_sum=ordered_sum,
+    rows = int(x.shape[-2])
+    count = 4 * (rows // 32)
+    if rows not in buckets:
+        buckets[rows] = _buckets(x.device(), pack["local_experts"], rows)
+    hdr, desc = buckets[rows]
+    xrot = batch._fwht128_batched_tile(x, h128, rows_pad=rows, dim=6656, tile_view=True)
+    h = batch._gate_up_mckp_batch(xrot, pack, hdr, desc, max_buckets=count, exp_cpb=6)
+    ttnn.deallocate(xrot)
+    hrot = batch._fwht128_batched_tile(
+        h, h128, rows_pad=4 * rows, dim=1280, tile_view=True, tiled_output=True, deallocate_input=True,
     )
+    prompt = dict(pack, dn_cpb=13, core_slices=sm._dn_core_slices(pack["bank_cols"], 13))
+    y = batch._down_mckp_batch(hrot, prompt, hdr, desc, max_buckets=count)
+    ttnn.deallocate(hrot)
+    local = ordered_sum(y, rows)
+    ttnn.deallocate(y)
+    return sm.reduce_sum_mesh(local, 4)

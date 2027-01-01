@@ -100,14 +100,16 @@ def _local_ids(gu_meta, dn_meta):
     return ids
 
 
-def local_ids(device, gu_meta, dn_meta):
+def local_plan(device, gu_meta, dn_meta):
     import torch
     import ttnn
 
-    return ttnn.from_torch(
-        torch.from_numpy(_local_ids(gu_meta, dn_meta)), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT,
+    ids = _local_ids(gu_meta, dn_meta)
+    device_ids = ttnn.from_torch(
+        torch.from_numpy(ids), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device, memory_config=ttnn.L1_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0),
     )
+    return dict(local_ids=device_ids, local_experts=tuple(map(tuple, ids[:, 0, 0, :4].tolist())))
 
 
 def upload(device, parts, gu, gum, dn, dnm):

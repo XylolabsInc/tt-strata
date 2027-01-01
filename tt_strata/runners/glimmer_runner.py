@@ -488,6 +488,7 @@ class BlackholeGlimmerStrataMLP:
         self.ids_const = ids_const
         self.w_const = w_const
         self.prefill_mode = prefill_mode
+        self._prompt_buckets = {}
         self.E = int(store.meta["E_virtual"])
         self.H = int(store.meta["H"])
         self.I_v = int(store.meta["I_virtual"])
@@ -592,18 +593,23 @@ class BlackholeGlimmerStrataMLP:
             return sm.reduce_sum_mesh(out, self.chips, memory_config=ttnn.DRAM_MEMORY_CONFIG, pack_row=True)
         return out
 
+    def constant_routes(self, rows):
+        from tt_strata.kernels import glimmer_prefill
+
+        return (self.prefill_mode == "batch" and self.E == 16
+                and glimmer_prefill.eligible(self.P, rows, self.dev.compute_with_storage_grid_size()))
+
     def forward_seq(self, x, real_n: int, ids_rm=None, w_rm=None, *, unit_routes=False):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
         from tt_strata.kernels import strata_moe_prefill as smp
 
         t_pad = int(x.shape[-2])
-        if self.prefill_mode == "batch" and real_n <= 512 and ids_rm is not None and w_rm is not None:
+        if unit_routes and real_n == t_pad and self.constant_routes(t_pad):
             from tt_strata.kernels import glimmer_prefill
 
-            if (unit_routes and self.E == 16 and real_n == t_pad
-                    and glimmer_prefill.eligible(self.P, t_pad, self.dev.compute_with_storage_grid_size())):
-                return glimmer_prefill.forward(x, self.P, ids_rm, w_rm, self.h128)
+            return glimmer_prefill.forward(x, self.P, self._prompt_buckets, self.h128)
+        if self.prefill_mode == "batch" and real_n <= 512 and ids_rm is not None and w_rm is not None:
             return smp.moe_prefill_mckp_ep(
                 x,
                 self.P,
@@ -990,7 +996,8 @@ class GlimmerStrataHost:
         cos_p, sin_p = prefill_rope(self.rope, start, t_pad)
 
         ids_rm = w_rm = None
-        if self.prefill_mode == "batch":
+        constant = self.E_v == 16 and all(lay["mlp"].constant_routes(t_pad) for lay in self.layers)
+        if self.prefill_mode == "batch" and not constant:
             # Every row uses all of the virtual experts, the padded ones too, so that no shape depends on the prompt.
             ids_t = torch.full((1, 1, t_pad, 32), 0xFFFF, dtype=torch.int32)
             ids_t[0, 0, :, : self.E_v] = torch.arange(self.E_v, dtype=torch.int32)
@@ -1011,7 +1018,7 @@ class GlimmerStrataHost:
             h = h2
 
             xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
-            mo = lay["mlp"].forward_seq(xm, t_pad, ids_rm=ids_rm, w_rm=w_rm, unit_routes=self.E_v == 16)
+            mo = lay["mlp"].forward_seq(xm, t_pad, ids_rm=ids_rm, w_rm=w_rm, unit_routes=constant)
             ttnn.deallocate(xm)
             mn = tp4.fast_rms_norm(mo, lay["post_ffn_norm"], self.post_eps)
             ttnn.deallocate(mo)

@@ -306,3 +306,28 @@ top-1 call after the raw head took 2.122331 s. The other two took
 warmup. All three release and 12 independent heads matched byte for
 byte. All 12 KV hashes, 22 decode heads and 70 greedy IDs matched,
 with 68 trace replays.
+
+### B. Full buckets and tiled Hadamard transforms
+
+For 32, 128 and 512 padded rows, the exact counts are 4, 16 and 64
+buckets per rank. The loader retains the four validated expert IDs
+for each rank. The runner skips route uploads and the bucketing program.
+Each layer caches a header and descriptors by padded length. The
+descriptors contain the global IDs and ascending token indices, including
+padding. No device count readback is needed.
+
+The [tiled view](tt_strata/kernels/strata_moe_prefill.py) groups four
+consecutive tiles for each 128-wide transform. It keeps the HiFi4
+matmul and its inverse view. The intermediate transform now covers
+2,048 rows at pp512, down from 8,704. The original gate/up reader still
+needs row-major input at this step.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| B | 431.98 | 427.63 | 404.62 | 51.51 |
+
+Median seconds were 1.185249, 9.578443 and 40.492746. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+The measured pp512 saving over A was 115.84 ms. B and both steps of
+C ran consecutively on one load. Each step used a fresh trace and
+added 68 replays to the process counter.
