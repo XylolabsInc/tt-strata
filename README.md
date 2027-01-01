@@ -80,11 +80,9 @@ DeepSeek can record again as the compressed cache grows during a long answer. Us
 
 ### Muse-Glimmer v0.1.13
 
-On the four-chip S3_K store, D12 raised prefill at 512 tokens from 203.68 to
-2,598.13 tok/s. It measured 2,469.08 tok/s at 4,096 tokens and 2,252.97 tok/s
-at 16,384 tokens. See [PREFILL.md](PREFILL.md) for the path guards and the
-development measurements. Set `STRATA_GLIM_PREFILL=0` before loading to restore
-the previous prefill path.
+On the four-chip S3_K store, prompt processing at 512 tokens went from
+203.6 tok/s with v0.1.12 to 2,603.83 tok/s. Set `STRATA_GLIM_PREFILL=0` before
+loading to use the previous prefill path.
 
 The installed v0.1.13 bundle used 16,896 cache positions and allocated 10.75 GiB
 per chip on TT-QuietBox 2. Power is the sum across four chips.

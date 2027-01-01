@@ -9,9 +9,8 @@
   chips. They reuse expert routing and projection weights, fuse the local
   down-projection sum, bound sliding-window cache reads, and use batched
   attention projections, full-width RMSNorm and grouped Hadamard transforms.
-  The D12 runner measured 2,598.13 tok/s for pp512, 2,469.08 tok/s for pp4096
-  and 2,252.97 tok/s for pp16384. Set `STRATA_GLIM_PREFILL=0` before loading
-  to restore the previous prefill path.
+  Set `STRATA_GLIM_PREFILL=0` before loading to use the previous prefill
+  path.
 - The installed v0.1.13 bundle measured 2,603.83, 2,471.01 and 2,255.16 tok/s
   at those prompt lengths. Traced decode after 512 tokens measured 51.52 tok/s,
   and the benchmark allocated 10.75 GiB per chip with a 16,896-position cache.
