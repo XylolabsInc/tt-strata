@@ -89,8 +89,15 @@ def forward(x, pack, buckets, h128):
     if rows not in buckets:
         buckets[rows] = _buckets(x.device(), pack["local_experts"], rows)
     hdr, desc = buckets[rows]
-    xrot = batch._fwht128_batched_tile(x, h128, rows_pad=rows, dim=6656, tile_view=True)
-    h = batch._gate_up_mckp_batch(xrot, pack, hdr, desc, max_buckets=count, exp_cpb=6)
+    reuse = (rows == 512 and pack.get("native_gu") is not None
+             and os.environ.get("STRATA_GLIM_PREFILL_GU", "1") == "1")
+    xrot = batch._fwht128_batched_tile(x, h128, rows_pad=rows, dim=6656, tile_view=True, tiled_output=reuse)
+    if reuse:
+        from .glimmer_projection import project
+
+        h = project(xrot, pack)
+    else:
+        h = batch._gate_up_mckp_batch(xrot, pack, hdr, desc, max_buckets=count, exp_cpb=6)
     ttnn.deallocate(xrot)
     hrot = batch._fwht128_batched_tile(
         h, h128, rows_pad=4 * rows, dim=1280, tile_view=True, tiled_output=True, deallocate_input=True,

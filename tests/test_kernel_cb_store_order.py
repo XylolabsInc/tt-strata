@@ -40,6 +40,7 @@ PACKER_FILES = {
     "trit_dn.cpp",
 }
 PACKER_ROLES = {
+    "glimmer_projection.cpp": ("GLIMMER_COMPUTE",),
     "bh_ds_fused_attn.cpp": ("STRATA_DS_ATTN_COMPUTE",),
     "strata_moe_dn_mckp_split_batch.cpp": ("STRATA_BMDNS_COMPUTE",),
     "bh_glm53_mhc_collapse.cpp": ("MHC_COL_COMPUTE",),
@@ -68,6 +69,12 @@ POLICY = CPP / "strata_cb_order.h"
 
 # Keep the ordered publication and any producer prerequisite together.
 GUARDED_FRAGMENTS = {
+    # All three producer buffers are filled exclusively by NoC reads.
+    "glimmer_projection.cpp": (
+        "noc_async_read_barrier(); cb_push_back(cb_scale, scales);",
+        "noc_async_read_barrier(); cb_push_back(cb_level, slots * 32);",
+        "noc_async_read_barrier(); cb_push_back(cb_x, panel);",
+    ),
     "bh_head_rms_reader.cpp": (
         """
         strata::store_done(ones + 511);

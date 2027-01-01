@@ -176,6 +176,9 @@ EXCEPTIONS = {
         "noc_async_write(stage+256,tile+256,256)",
         "noc_async_write(stage+768,tile+768,1280)",
     )),),
+    "glimmer_projection.cpp": ((PACKER, (
+        "noc_async_write_page((expert*16+r+t)*40+col,y,get_read_ptr(cb_out)+t*bf)",
+    )),),
     "bh_glimmer_norm_data.cpp": (
         (PACKER, (
             "noc_async_write_page(first/32u,x,get_read_ptr(cb_out_x))",

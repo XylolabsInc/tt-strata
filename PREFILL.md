@@ -331,3 +331,28 @@ heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
 The measured pp512 saving over A was 115.84 ms. B and both steps of
 C ran consecutively on one load. Each step used a fresh trace and
 added 68 replays to the process counter.
+
+### C1. Gate/up weight reuse with tiled X
+
+The [projection](tt_strata/kernels/cpp/glimmer_projection.cpp) consumes
+the native image already resident for decode. The BFP4 levels represent
+the S3_K integers exactly. The BF16 scales are unchanged. The transform
+output stays tiled and one interleaved L1 copy feeds 80 workers. Each
+worker owns a pair in two local experts. It streams 16 K tiles at a
+time, scales them once into BF16 and reuses them across all 16 row
+tiles. Two eight-row-tile input buffers overlap reads and compute.
+The four output columns stay in FP32 L1 across panels. The writer
+undoes the pair rotation using the global expert ID from the pack.
+
+Only 512-row pieces with a native gate/up image use this kernel.
+`STRATA_GLIM_PREFILL_GU=0` selects the B reader. This is a joint
+measurement of input layout, weight representation and reuse. It
+cannot apportion the gain between the three.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| C1 | 865.17 | 845.02 | 759.99 | 51.54 |
+
+Median seconds were 0.591790, 4.847237 and 21.558133. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched. The
+pp512 saving over B was 593.46 ms.
