@@ -455,3 +455,30 @@ We kept the D1 settings and repeated the full run.
 
 Median seconds were 0.500697, 4.096312 and 17.044482. All 15 prefill
 heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+
+### D3. Reduce gathered slices in L1
+
+The [reduction kernel](tt_strata/kernels/cpp/glimmer_reduce.cpp) reads
+the existing four-rank gather in stripes of eight tiles. A stripe
+fits within one 208-tile row. Each of the 104 workers packs both
+pair sums to BF16 in L1, adds the two rounded results and writes
+the BF16 sum. This replaces four slices and three adds after each
+gather. The gather itself is unchanged. Other shapes, native
+all-reduce overrides and `STRATA_GLIM_PREFILL_REDUCE=0` use the
+ordinary reduction.
+
+The control in this process measured 1023.00, 1000.02 and 960.50
+tok/s with 51.67 tok/s decode and full parity. A first attempt to
+combine attention weights had been guarded on the fast linear switch.
+The bundle enables that switch but its layout policy declines these
+widths. The combined path never ran in that process. The control was
+another measurement of D1.
+
+| Step | pp512 tok/s | pp4096 tok/s | pp16384 tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| D3 | 1066.16 | 1042.40 | 1001.81 | 51.59 |
+
+Median seconds were 0.480230, 3.929394 and 16.354457. All 15 prefill
+heads, 12 KV hashes, 22 decode heads and 70 greedy IDs matched.
+On piece 31 both reductions together fell from 30.25 ms at D1 to
+8.15 ms. The two gathers still took 40.21 ms.

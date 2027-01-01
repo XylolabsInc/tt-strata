@@ -373,6 +373,10 @@ class BlackholeGlimmerAttention:
 
         y_part = tp4.local_linear(gated, self.w_o, fid)
         ttnn.deallocate(gated)
+        if self.chips == 4:
+            from tt_strata.kernels.glimmer_prefill import reduce_prompt
+
+            return reduce_prompt(y_part, self.chips)
         return tp4.reduce_sum_mesh(y_part, self.chips) if self.chips > 1 else y_part
 
     def decode(self, x_row, cur_pos_i32, cos_dec, sin_dec, mcs: dict, *, defer_reduce: bool = False):

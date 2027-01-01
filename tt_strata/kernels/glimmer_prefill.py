@@ -113,4 +113,77 @@ def forward(x, pack, buckets, h128):
         local = ordered_sum(y, rows)
         ttnn.deallocate(y)
     ttnn.deallocate(hrot)
-    return sm.reduce_sum_mesh(local, 4)
+    return reduce_prompt(local, 4)
+
+
+_REDUCTIONS = {}
+
+
+def _reduce_gathered(x):
+    """Add the four gathered BF16 rank slices without materializing DRAM partials."""
+    import ttnn
+    from . import strata_moe as sm
+    from ._source import load_cpp
+    from .strata_moe_prefill import _accessor_args, _cb
+
+    dev = x.device()
+    y = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 512, 6656]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
+    )
+    ra, wa = _accessor_args(x), _accessor_args(y)
+    key = id(dev), ra, wa
+    if key not in _REDUCTIONS:
+        workers = [c for c, _, _ in sm._place_cores(dev, 8, 13)]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers])
+
+        def kernel(role, args, config):
+            return ttnn.KernelDescriptor(
+                kernel_source=load_cpp("glimmer_reduce.cpp", "GLIMMER_" + role),
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=cores, compile_time_args=list(args), runtime_args=ttnn.RuntimeArgs(), config=config,
+            )
+
+        program = ttnn.ProgramDescriptor(
+            kernels=[
+                kernel("READER", ra, ttnn.ReaderConfigDescriptor()),
+                kernel("WRITER", wa, ttnn.WriterConfigDescriptor()),
+                kernel("COMPUTE", [], ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                    fp32_dest_acc_en=False, dst_full_sync_en=False,
+                )),
+            ],
+            semaphores=[], cbs=[_cb(cores, cb, ttnn.bfloat16, 2048, n) for cb, n in ((0, 64), (1, 16), (16, 16))],
+        )
+        _REDUCTIONS[key] = program, workers
+    program, workers = _REDUCTIONS[key]
+    rd, wr = program.kernels[0].runtime_args, program.kernels[1].runtime_args
+    src, dst = x.buffer_address(), y.buffer_address()
+    for i, c in enumerate(workers):
+        rd[c.x][c.y] = [src, i * 32]
+        wr[c.x][c.y] = [dst, i * 32]
+    ttnn.generic_op([x, y], program)
+    return y
+
+
+def reduce_prompt(x, chips):
+    import ttnn
+    from . import strata_moe as sm
+
+    if (chips != 4 or tuple(x.shape) != (1, 1, 512, 6656)
+            or os.environ.get("STRATA_GLIM_PREFILL", "1") != "1"
+            or os.environ.get("STRATA_GLIM_PREFILL_REDUCE", "1") != "1"
+            or os.environ.get("STRATA_NATIVE_ALL_REDUCE") == "1"
+            or os.environ.get("STRATA_CCL_MODE", "").strip().lower() in ("native", "native_ring")
+            or x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT):
+        return sm.reduce_sum_mesh(x, chips)
+    grid = x.device().compute_with_storage_grid_size()
+    if grid.x * grid.y < 104:
+        return sm.reduce_sum_mesh(x, chips)
+    from . import ccl
+
+    path_in_use("STRATA_GLIM_PREFILL_REDUCE")
+    all_ranks = ccl.all_gather(x, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(x)
+    out = _reduce_gathered(all_ranks)
+    ttnn.deallocate(all_ranks)
+    return out

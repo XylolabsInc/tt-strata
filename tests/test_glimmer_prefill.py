@@ -134,6 +134,7 @@ def test_projection_dispatch(monkeypatch, rows, native_gu, native_dn):
     monkeypatch.setattr(kernels, "strata_moe_prefill", ops, raising=False)
     monkeypatch.setattr(gp, "_buckets", lambda *a: (object(), object()))
     monkeypatch.setattr(gp, "ordered_sum", fold)
+    monkeypatch.setattr(gp, "reduce_prompt", sm.reduce_sum_mesh)
     monkeypatch.setattr(glimmer_projection, "project", project)
     assert gp.forward(source, p, buckets, object()) == ("local", 4)
     assert steps == ["reuse" if gu else "gu"] + (["fused"] if dn else ["down", "fold"])
@@ -181,3 +182,49 @@ def test_window_read_view_keeps_global_writes(monkeypatch, pos, rows):
         keys = torch.arange(pos + i - 2047, pos + i + 1)
         relative = keys - (pos - offset.item())
         assert torch.equal(view[0, relative // block] * block + relative % block, keys)
+
+
+def test_reduction_stripes():
+    # Each worker owns 32 consecutive tile pages. A stripe never crosses a row.
+    seen = []
+    for worker in range(104):
+        for i in range(worker * 32, (worker + 1) * 32, 8):
+            for rank in range(4):
+                src = ((i // 208) * 4 + rank) * 208 + i % 208
+                for t in range(8):
+                    assert divmod(src + t, 832) == ((i + t) // 208, 208 * rank + (i + t) % 208)
+                    seen.append(src + t)
+    assert sorted(seen) == list(range(16 * 4 * 208))
+
+
+def test_prompt_reduce_dispatch(monkeypatch):
+    import tt_strata.kernels as kernels
+
+    grid = SimpleNamespace(x=11, y=10)
+    x = SimpleNamespace(
+        dtype="bf", layout="tile", shape=(1, 1, 512, 6656),
+        device=lambda: SimpleNamespace(compute_with_storage_grid_size=lambda: grid),
+    )
+    freed = []
+    tt = SimpleNamespace(bfloat16="bf", TILE_LAYOUT="tile", DRAM_MEMORY_CONFIG="dram", deallocate=freed.append)
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    sm = SimpleNamespace(reduce_sum_mesh=lambda x, chips: "fallback")
+    ccl = SimpleNamespace(all_gather=lambda a, **kw: (a is x, kw))
+    monkeypatch.setattr(kernels, "strata_moe", sm, raising=False)
+    monkeypatch.setattr(kernels, "ccl", ccl, raising=False)
+    monkeypatch.setattr(gp, "_reduce_gathered", lambda y: "sum")
+    for env in ("STRATA_GLIM_PREFILL", "STRATA_GLIM_PREFILL_REDUCE", "STRATA_CCL_MODE", "STRATA_NATIVE_ALL_REDUCE"):
+        monkeypatch.delenv(env, raising=False)
+    assert gp.reduce_prompt(x, 4) == "sum"
+    assert freed == [x, (True, dict(dim=3, memory_config="dram"))]
+    freed.clear()
+    assert gp.reduce_prompt(x, 2) == "fallback"
+    grid.y = 9
+    assert gp.reduce_prompt(x, 4) == "fallback"
+    grid.y = 10
+    for env, value in [("STRATA_GLIM_PREFILL", "0"), ("STRATA_GLIM_PREFILL_REDUCE", "0"),
+                       ("STRATA_CCL_MODE", "native_ring"), ("STRATA_NATIVE_ALL_REDUCE", "1")]:
+        monkeypatch.setenv(env, value)
+        assert gp.reduce_prompt(x, 4) == "fallback"
+        monkeypatch.delenv(env)
+    assert not freed
