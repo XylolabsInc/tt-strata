@@ -298,6 +298,11 @@ void kernel_main() {
     noc_async_read_page(post_base + my_p, norm, get_write_ptr(cb_post));
     noc_async_read_page(next_base + my_p, norm, get_write_ptr(cb_pre));
 
+#if defined(STRATA_GLIM_NORM_ONES)
+    noc_async_read_page(get_arg_val<uint32_t>(7) + my_p, norm, get_write_ptr(cb_one));
+    noc_async_read_barrier();
+    cb_push_back(cb_one, 1);
+#else
     auto* ones = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
     for (uint32_t i = 0; i < tile_bytes / sizeof(uint32_t); ++i) {
         ones[i] = 0x3f803f80u;
@@ -305,6 +310,7 @@ void kernel_main() {
     strata::store_done(ones + tile_bytes / sizeof(uint32_t) - 1);
     cb_push_back(cb_one, 1);
     noc_async_read_barrier();
+#endif
     cb_push_back(cb_y23, 2);
     cb_push_back(cb_post, 1);
     cb_push_back(cb_pre, 1);
@@ -318,7 +324,9 @@ void kernel_main() {
 
     noc_async_read_barrier();
     cb_wait_front(cb_out_h, 1);
+#if !defined(STRATA_GLIM_NORM_DMA)
     invalidate_l1_cache();
+#endif
     const uint32_t packed = get_read_ptr(cb_out_h);
     for (uint32_t base = 0; base < count; base += stg_tiles) {
         const uint32_t batch = (count - base < stg_tiles) ? (count - base) : stg_tiles;
@@ -326,6 +334,11 @@ void kernel_main() {
             const uint32_t i = base + j;
             const uint32_t offset = (i >> 4) * 2u * face_bytes + (i & 15u) * face_row_bytes;
             const uint32_t tile = staging + j * tile_bytes;
+#if defined(STRATA_GLIM_NORM_DMA)
+            const uint64_t src = get_noc_addr(packed + offset);
+            noc_async_read(src, tile, face_row_bytes);
+            noc_async_read(src + face_bytes, tile + face_bytes, face_row_bytes);
+#else
             const auto* src_l = reinterpret_cast<const tt_l1_ptr uint32_t*>(packed + offset);
             const auto* src_r = reinterpret_cast<const tt_l1_ptr uint32_t*>(packed + offset + face_bytes);
             auto* dst_l = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile);
@@ -337,7 +350,14 @@ void kernel_main() {
             }
             strata::store_done(dst_r + face_row_bytes / sizeof(uint32_t) - 1);
             noc_async_write_page(first + i, h, tile);
+#endif
         }
+#if defined(STRATA_GLIM_NORM_DMA)
+        noc_async_read_barrier();
+        for (uint32_t j = 0; j < batch; ++j) {
+            noc_async_write_page(first + base + j, h, staging + j * tile_bytes);
+        }
+#endif
         noc_async_write_barrier();
     }
     cb_pop_front(cb_out_x, 1);

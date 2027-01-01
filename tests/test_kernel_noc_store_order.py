@@ -182,6 +182,9 @@ EXCEPTIONS = {
             "noc_async_write(ssq_ptr,get_noc_addr(xy>>16,xy&0xFFFFu,dst_addr),mail_slot_bytes)",
             "noc_async_write_page(my_p,x,get_read_ptr(cb_out_x))",
         )),
+        (NOC_READ, (
+            "noc_async_write_page(first+base+j,h,staging+j*tile_bytes)",
+        )),
         ("A completed NoC write barrier has already ordered the transfer.", (
             "noc_semaphore_inc(get_noc_addr(xy>>16,xy&0xFFFFu,sem_addr),1u)",
         )),

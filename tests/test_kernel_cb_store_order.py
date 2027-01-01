@@ -364,6 +364,7 @@ EXCEPTIONS = {
             # The tile-owned program: one page per core, pushed after its NoC reads and the read barrier.
             "cb_push_back(cb_y01,2)",
             "cb_push_back(cb_res,1)",
+            "cb_push_back(cb_one,1)",
             "cb_push_back(cb_y23,2)",
             "cb_push_back(cb_post,1)",
             "cb_push_back(cb_pre,1)",
@@ -530,6 +531,11 @@ EXCEPTIONS = {
             "cb_push_back(0,count)",
         )),
     ),
+    "glimmer_weight_stream.h": (
+        (NOC, (
+            "cb_push_back(cb_wu,Slot)",
+        )),
+    ),
     "q8_embedding.cpp": (
         ("The producer consumes its own scratch credit and no other core observes it.", (
             "cb_push_back(0,1)",
@@ -585,6 +591,8 @@ EXCEPTIONS = {
     ),
     "strata_moe_gu.cpp": (
         (NOC, (
+            "cb_push_back(cb_xs,KT_PER_PASS)",
+            "cb_push_back(cb_s,NC)",
             "cb_push_back(cb_wu,16u*batch)",
             "cb_push_back(cb_code,3)",
             "cb_push_back(cb_code,6)",

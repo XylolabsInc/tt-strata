@@ -73,7 +73,7 @@ def load_cpp(name: str, role_define: str | None = None, *, experimental: bool = 
         txt = cpp_path(name, experimental=experimental).read_text()
         overrides = _cb_overrides(txt)
         for header in (
-            "strata_compat.h", "dense_ops.h", "q8_embedding.h", "strata_gu_tail.h",
+            "strata_compat.h", "dense_ops.h", "q8_embedding.h", "strata_gu_tail.h", "glimmer_weight_stream.h",
             "strata_store_done.h", "strata_cb_order.h", "bh_mhc_fixed.h",
         ):
             include = f'#include "{header}"'

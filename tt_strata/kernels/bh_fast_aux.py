@@ -1025,6 +1025,7 @@ def can_use_norm_tiles(dev, width: int) -> bool:
 
 def reduce4_post_pre_rmsnorm_tiles(
     y_all, residual, norm_bank, post_slot: int, next_slot: int, width: int, post_eps: float, next_eps: float,
+    *, dma: bool = False, ones_slot: int | None = None,
 ):
     """Tile-owned NP-core reduce4 + post-RMSNorm + residual add + next RMSNorm reading weights from norm_bank."""
     import ttnn
@@ -1054,10 +1055,15 @@ def reduce4_post_pre_rmsnorm_tiles(
     if peer_xy is None:
         raise RuntimeError("reduce4_post_pre_rmsnorm_tiles requires uniform worker coordinates across the mesh")
 
+    if ones_slot is not None and not 0 <= ones_slot < int(norm_bank.shape[-1]) // (np * TILE):
+        raise ValueError("Invalid all-ones slot in the Glimmer norm bank")
+
     x_new = ttnn.allocate_tensor_on_device(ttnn.Shape(list(packed_shape)), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     h_next = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, width]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     args = (y_all, residual, norm_bank, x_new, h_next)
     key = ("reduce4_post_pre_rmsnorm_tiles", _dev_key(dev), width, peer_xy, *(str(t.memory_config()) for t in args))
+    if dma or ones_slot is not None:
+        key = (*key, bool(dma), ones_slot is not None)
     prog = _PROGRAMS.get(key)
     if prog is None:
         cr = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
@@ -1081,6 +1087,11 @@ def reduce4_post_pre_rmsnorm_tiles(
         modes[10] = ttnn.UnpackToDestMode.UnpackToDestFp32
         ccfg.unpack_to_dest_mode = modes
         kernels = []
+        defines = ""
+        if ones_slot is not None:
+            defines += "#define STRATA_GLIM_NORM_ONES 1\n"
+        if dma:
+            defines += "#define STRATA_GLIM_NORM_DMA 1\n"
         for role, tensors, config in (
             ("GLIMMER_NORM_TILES_READER", (y_all, residual), ttnn.ReaderConfigDescriptor()),
             ("GLIMMER_NORM_TILES_WRITER", (y_all, norm_bank, x_new, h_next), ttnn.WriterConfigDescriptor()),
@@ -1089,7 +1100,7 @@ def reduce4_post_pre_rmsnorm_tiles(
             for tensor in tensors:
                 ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
             kernels.append(ttnn.KernelDescriptor(
-                kernel_source=load_cpp("bh_glimmer_norm_data.cpp", role),
+                kernel_source=defines + load_cpp("bh_glimmer_norm_data.cpp", role),
                 source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cr, compile_time_args=ct, runtime_args=ttnn.RuntimeArgs(), config=config,
             ))
@@ -1107,7 +1118,10 @@ def reduce4_post_pre_rmsnorm_tiles(
     rd, wr, compute = (kernel.runtime_args for kernel in prog.kernels)
     for p, c in enumerate(coords):
         rd[c.x][c.y] = [ya, xa, p, *peer_xy]
-        wr[c.x][c.y] = [ya, nb, ox, oh, p, post_base, next_base]
+        writer_args = [ya, nb, ox, oh, p, post_base, next_base]
+        if ones_slot is not None:
+            writer_args.append(ones_slot * np)
+        wr[c.x][c.y] = writer_args
         compute[c.x][c.y] = scalars
     ttnn.generic_op(list(args), prog)
     return x_new, h_next

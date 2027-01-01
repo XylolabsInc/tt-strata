@@ -183,6 +183,10 @@ def _glim(option: str, chips: int) -> bool:
     return os.environ.get("STRATA_GLIM_" + option, GLIMMER_DECODE_DEFAULT if chips == 4 else "0") == "1"
 
 
+def _explicit_glim(option: str) -> bool:
+    return os.environ.get("STRATA_GLIM_" + option) == "1"
+
+
 def _pack_norm_weight_cpu(weight, *, offset):
     gamma = (weight.float().reshape(-1) + offset).to(torch.bfloat16)
     padded = torch.nn.functional.pad(gamma, (0, -gamma.numel() % (TILE * TILE)))
@@ -270,6 +274,8 @@ class BlackholeGlimmerAttention:
         self.attn_fast = _glim("ATTN_FAST", chips) and fits
         if not fits and os.environ.get("STRATA_GLIM_ATTN_FAST") == "1":
             raise ValueError("STRATA_GLIM_ATTN_FAST requires Glimmer BFP8 TP4 attention")
+        if _explicit_glim("PREP_ONE") and not self.attn_fast:
+            raise ValueError("STRATA_GLIM_PREP_ONE requires ATTN_FAST on Glimmer TP4")
         if self.attn_fast:
             _paths.ensure_kernels_on_path("attention")
             from prep import gated_join
@@ -374,10 +380,23 @@ class BlackholeGlimmerAttention:
         fid = ops.fidelity_for(self.fmt)
         x1 = ops.rows(x_row, 1)
         fast = self.attn_fast
+        want_one = _glim("PREP_ONE", self.chips)
+        if want_one and not fast and _explicit_glim("PREP_ONE"):
+            raise ValueError("STRATA_GLIM_PREP_ONE requires ATTN_FAST on Glimmer TP4")
+        one = False
         if fast:
             raw = tp4.local_linear(x1, self.w_qkvg, fid, mc=ttnn.L1_MEMORY_CONFIG)
             qkv_width = self.q_loc + 2 * self.local_kv_heads * self.D
-            qkv = ttnn.slice(raw, [0, 0, 0, 0], [1, 1, 1, qkv_width], memory_config=ttnn.L1_MEMORY_CONFIG)
+            if want_one:
+                from tt_strata.kernels import bh_glimmer_decode
+
+                if bh_glimmer_decode.can_prep_one(raw):
+                    q, k, v = bh_glimmer_decode.prep_one(raw, self.eps, mcs["heads"])
+                    one = True
+                elif _explicit_glim("PREP_ONE"):
+                    bh_glimmer_decode.prep_one(raw, self.eps, mcs["heads"])
+            if not one:
+                qkv = ttnn.slice(raw, [0, 0, 0, 0], [1, 1, 1, qkv_width], memory_config=ttnn.L1_MEMORY_CONFIG)
         else:
             q_flat = tp4.local_linear(x1, self.w_q, fid, mc=ttnn.L1_MEMORY_CONFIG)
             g_flat = tp4.local_linear(x1, self.w_g, fid, mc=ttnn.L1_MEMORY_CONFIG)
@@ -388,18 +407,19 @@ class BlackholeGlimmerAttention:
             ttnn.deallocate(k_flat)
             ttnn.deallocate(v_flat)
 
-        w_tot = int(qkv.shape[-1])
-        qkv = ttnn.reshape(qkv, (1, 1, 1, w_tot), (1, 1, TILE, w_tot))
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
-            qkv,
-            num_heads=self.H_loc,
-            num_kv_heads=self.local_kv_heads,
-            memory_config=mcs["heads"],
-        )
-        ttnn.deallocate(qkv)
+        if not one:
+            w_tot = int(qkv.shape[-1])
+            qkv = ttnn.reshape(qkv, (1, 1, 1, w_tot), (1, 1, TILE, w_tot))
+            q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
+                qkv,
+                num_heads=self.H_loc,
+                num_kv_heads=self.local_kv_heads,
+                memory_config=mcs["heads"],
+            )
+            ttnn.deallocate(qkv)
 
-        q = self._head_norm(q, True)
-        k = self._head_norm(k, True)
+            q = self._head_norm(q, True)
+            k = self._head_norm(k, True)
         if self.use_rope:
             q_r = ttnn.experimental.rotary_embedding_hf(q, cos_dec, sin_dec, is_decode_mode=True)
             ttnn.deallocate(q)
@@ -471,6 +491,8 @@ class BlackholeGlimmerStrataMLP:
         self.E = int(store.meta["E_virtual"])
         self.H = int(store.meta["H"])
         self.I_v = int(store.meta["I_virtual"])
+        want_local = _glim("LOCAL_EXPERTS", chips)
+        local_strict = _explicit_glim("LOCAL_EXPERTS")
         self.P = sm.pack_layer_from_mixed_store(
             dev,
             store.expert_prefix(lid),
@@ -480,10 +502,12 @@ class BlackholeGlimmerStrataMLP:
             chips=chips,
             act_mode="swiglu",
             alloc_inv_sxd=False,
+            glimmer_local=want_local,
+            glimmer_local_strict=local_strict,
             glimmer_native=tuple(part for part in ("gu", "dn") if _glim(part.upper() + "_NATIVE", chips)),
         )
 
-    def forward_row(self, x_row, *, defer_reduce: bool = False):
+    def forward_row(self, x_row, *, defer_reduce: bool = False, decode_h128=None):
         import ttnn
         from tt_strata.kernels import strata_moe as sm
 
@@ -494,7 +518,26 @@ class BlackholeGlimmerStrataMLP:
                 for key in (part, part + "_meta"):
                     pack[key] = self.P["native_" + key]
                 pack[f"glimmer_{part}_native"] = True
-        if _glim("GU_PAIR", self.chips) and pack.get("glimmer_gu_native"):
+        want_local = _glim("LOCAL_EXPERTS", self.chips)
+        local_only = want_local and self.chips == 4 and "local_ids" in pack and bool(pack.get("inv_sxd_unit"))
+        if want_local and not local_only and _explicit_glim("LOCAL_EXPERTS"):
+            raise ValueError("STRATA_GLIM_LOCAL_EXPERTS requires the unit-scale Glimmer EP4 pack at load time")
+        k_run = 4 if local_only else self.E
+        if _glim("GU_STREAM", self.chips):
+            grid = self.dev.compute_with_storage_grid_size()
+            gu_stream_ok = (
+                bool(pack.get("glimmer_gu_native"))
+                and (self.H, pack.get("I", getattr(self, "I_v", None)), pack.get("banks"),
+                     int(pack.get("gt", 2)), self.chips) == (6656, 1280, 8, 2, 4)
+                and k_run in (4, 16)
+                and int(grid.x) * int(grid.y) >= 80
+                and int(pack.get("gu_ps", 0)) >= 2
+            )
+            if gu_stream_ok:
+                pack["glimmer_gu_stream"] = True
+            elif _explicit_glim("GU_STREAM"):
+                raise ValueError("STRATA_GLIM_GU_STREAM needs native Glimmer EP4 G64, >=80 workers and >=2 GU splits")
+        if _glim("GU_PAIR", self.chips) and pack.get("glimmer_gu_native") and not pack.get("glimmer_gu_stream"):
             pack["glimmer_gu_pair"] = True
         if _glim("SPREAD", self.chips):
             pack["gu_spread"] = True
@@ -507,17 +550,38 @@ class BlackholeGlimmerStrataMLP:
         if _glim("PREFETCH", self.chips):
             pack["glimmer_prefetch"] = True
         packed = self.chips == 4 and _glim("PACK", self.chips)
+        if _glim("DOWN_PACK", self.chips):
+            if not defer_reduce:
+                if _explicit_glim("DOWN_PACK"):
+                    raise ValueError("STRATA_GLIM_DOWN_PACK requires TP4_POST_PRE")
+            else:
+                down_pack_ok = (
+                    bool(pack.get("glimmer_dn_native"))
+                    and not sm._uses_trits(pack, "dn")
+                    and int(pack.get("gt", 2)) == 2
+                    and k_run in (4, 16)
+                    and (self.H, pack.get("I", getattr(self, "I_v", None)), pack.get("banks"), self.chips)
+                    == (6656, 1280, 8, 4)
+                )
+                if down_pack_ok:
+                    pack["glimmer_down_pack"] = True
+                elif _explicit_glim("DOWN_PACK"):
+                    raise ValueError("STRATA_GLIM_DOWN_PACK requires native Glimmer EP4 G64 down")
         out = sm.moe_layer_ep(
             x_row,
             pack,
-            self.ids_const,
+            pack["local_ids"] if local_only else self.ids_const,
             self.w_const,
-            self.E,
-            self.h128,
+            k_run,
+            self.h128 if decode_h128 is None else decode_h128,
             act_mode="swiglu",
             reduce=not (packed or defer_reduce),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        if local_only:
+            path_in_use("STRATA_GLIM_LOCAL_EXPERTS")
+        if pack.get("glimmer_down_pack"):
+            return out
         if defer_reduce:
             from tt_strata.kernels import bh_fast_aux as fa
 
@@ -586,6 +650,8 @@ class BlackholeGlimmerStrataMLP:
 class GlimmerStrataHost:
     fused_norm = False  # set from STRATA_GLIM_* in __init__
     norm_tiles = False  # set from STRATA_GLIM_* in __init__
+    h128_l1 = None
+    ones_slot = None
 
     @checks_uploads
     def __init__(
@@ -634,6 +700,8 @@ class GlimmerStrataHost:
             raise ValueError("STRATA_GLIM_TP4_POST_PRE requires a Glimmer TP4 mesh with hidden size 6656")
         from tt_strata.kernels import bh_fast_aux as fa
         norm_tiles = self.norm_tiles = fused_norm and _glim("NORM_TILES", chips) and fa.can_use_norm_tiles(dev, self.H)
+        if not norm_tiles and any(_explicit_glim(name) for name in ("NORM_DMA", "NORM_ONES")):
+            raise ValueError("STRATA_GLIM_NORM_DMA and STRATA_GLIM_NORM_ONES require the seven-core NORM_TILES path")
         norm_cpu_parts: list[torch.Tensor] = []
 
         t0 = time.perf_counter()
@@ -683,6 +751,8 @@ class GlimmerStrataHost:
         self.mcs = {"heads": heads_mc, "sdpa_out": sdpa_out_mc, "rope": heads_mc}
 
         self.h128 = sm.fwht128_matrix(dev)
+        if _glim("H128_L1", chips):
+            self.h128_l1 = ttnn.to_memory_config(self.h128, ttnn.L1_MEMORY_CONFIG)
         self.E_v = int(store.meta["E_virtual"])
         ids_pad = torch.full((1, 1, 1, 32), 0xFFFF, dtype=torch.int32)
         ids_pad[0, 0, 0, : self.E_v] = torch.arange(self.E_v, dtype=torch.int32)
@@ -724,6 +794,9 @@ class GlimmerStrataHost:
             if (l + 1) % 13 == 0 or l == self.n_layers - 1:
                 print(f"[glimmer_strata] Loaded L{l+1:02d}/{self.n_layers} ({time.perf_counter()-t0:.1f}s)", flush=True)
         if norm_tiles:
+            if _glim("NORM_ONES", chips):
+                self.ones_slot = len(norm_cpu_parts)
+                norm_cpu_parts.append(torch.ones_like(norm_cpu_parts[0]))
             self.norm_bank = _to_dev_rep(
                 dev, torch.cat(norm_cpu_parts, dim=-1).contiguous(), chips, mc=ttnn.L1_MEMORY_CONFIG
             )
@@ -760,7 +833,17 @@ class GlimmerStrataHost:
             e4 = ttnn.reshape(e, (1, 1, t_pad, self.H))
         else:
             e4 = ttnn.reshape(e, (1, 1, rows, self.H), (1, 1, t_pad, self.H))
-        out = ops.rms_norm(e4, None, self.eps)
+        if rows == 1 and t_pad == TILE and _glim("EMB_RMS", self.chips):
+            if self.chips == 4 and self.H == 6656:
+                from tt_strata.kernels import bh_glimmer_decode
+
+                out = bh_glimmer_decode.embedding_rms(e4, self.eps, strict=_explicit_glim("EMB_RMS"))
+            elif _explicit_glim("EMB_RMS"):
+                raise ValueError("STRATA_GLIM_EMB_RMS requires Glimmer TP4")
+            else:
+                out = ops.rms_norm(e4, None, self.eps)
+        else:
+            out = ops.rms_norm(e4, None, self.eps)
         ttnn.deallocate(e4)
         return out
 
@@ -1008,8 +1091,13 @@ class GlimmerStrataHost:
             ttnn.deallocate(norm)
             return result
 
+        want_h128_l1 = _glim("H128_L1", self.chips)
+        use_h128_l1 = want_h128_l1 and getattr(self, "h128_l1", None) is not None
+        if want_h128_l1 and not use_h128_l1 and _explicit_glim("H128_L1"):
+            raise ValueError("STRATA_GLIM_H128_L1 requires loading with STRATA_GLIM_H128_L1 enabled")
+        decode_h128 = self.h128_l1 if use_h128_l1 else self.h128
         if self.fused_norm:
-            h = self._decode_fused_norm(h, cur_pos_i32, cos_dec, sin_dec)
+            h = self._decode_fused_norm(h, cur_pos_i32, cos_dec, sin_dec, decode_h128)
         else:
             for lay in self.layers:
                 xn = tp4.fast_rms_norm(h, lay["in_norm"], self.eps)
@@ -1018,31 +1106,56 @@ class GlimmerStrataHost:
                 h = post(ao, lay["post_attn_norm"], h)
 
                 xm = tp4.fast_rms_norm(h, lay["pre_ffn_norm"], self.eps)
-                mo = lay["mlp"].forward_row(xm)
+                mo = lay["mlp"].forward_row(xm, decode_h128=decode_h128)
                 ttnn.deallocate(xm)
                 h = post(mo, lay["post_ffn_norm"], h)
 
+        if use_h128_l1:
+            path_in_use("STRATA_GLIM_H128_L1")
         if consume_pos:
             ttnn.deallocate(cur_pos_i32)
         ttnn.deallocate(cos_dec)
         ttnn.deallocate(sin_dec)
         return h
 
-    def _decode_fused_norm(self, h, pos, cos, sin):
+    def _decode_fused_norm(self, h, pos, cos, sin, decode_h128=None):
         import ttnn
         from tt_strata.kernels import bh_fast_aux as fa, strata_moe as sm
         from . import bh_tp4_ops as tp4
 
+        if decode_h128 is None:
+            decode_h128 = self.h128
         residual = fa.pack_decode_row(h)
         x = tp4.fast_rms_norm(h, self.layers[0]["in_norm"], self.eps)
         ttnn.deallocate(h)
+
+        want_dma = _glim("NORM_DMA", self.chips)
+        want_ones = _glim("NORM_ONES", self.chips)
+        if not self.norm_tiles:
+            if want_dma and _explicit_glim("NORM_DMA"):
+                raise ValueError("STRATA_GLIM_NORM_DMA requires the seven-core NORM_TILES path")
+            if want_ones and _explicit_glim("NORM_ONES"):
+                raise ValueError("STRATA_GLIM_NORM_ONES requires the seven-core NORM_TILES path")
+            dma = False
+            ones = None
+        else:
+            dma = want_dma
+            ones_slot = getattr(self, "ones_slot", None)
+            if want_ones and ones_slot is None and _explicit_glim("NORM_ONES"):
+                raise ValueError("STRATA_GLIM_NORM_ONES requires loading with STRATA_GLIM_NORM_ONES enabled")
+            ones = ones_slot if (want_ones and ones_slot is not None) else None
 
         def finish_half(partial, residual, post_w, next_w):
             gathered = sm.all_gather_mesh(partial, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
             if self.norm_tiles:
                 result = fa.reduce4_post_pre_rmsnorm_tiles(
-                    gathered, residual, self.norm_bank, post_w, next_w, self.H, self.post_eps, self.eps
+                    gathered, residual, self.norm_bank, post_w, next_w, self.H, self.post_eps, self.eps,
+                    dma=dma, ones_slot=ones,
                 )
+                if dma:
+                    path_in_use("STRATA_GLIM_NORM_DMA")
+                if ones is not None:
+                    path_in_use("STRATA_GLIM_NORM_ONES")
                 path_in_use("STRATA_GLIM_NORM_TILES")
             else:
                 result = fa.reduce4_post_pre_rmsnorm(gathered, residual, post_w, next_w, self.H, self.post_eps, self.eps)
@@ -1057,7 +1170,7 @@ class GlimmerStrataHost:
             partial = layer["attn"].decode(x, pos, cos, sin, self.mcs, defer_reduce=True)
             ttnn.deallocate(x)
             residual, x = finish_half(partial, residual, layer["post_attn_norm" + sfx], layer["pre_ffn_norm" + sfx])
-            partial = layer["mlp"].forward_row(x, defer_reduce=True)
+            partial = layer["mlp"].forward_row(x, defer_reduce=True, decode_h128=decode_h128)
             ttnn.deallocate(x)
             next_w = (self.layers[index + 1]["in_norm" + sfx] if index + 1 < len(self.layers) else final_w)
             residual, x = finish_half(partial, residual, layer["post_ffn_norm" + sfx], next_w)

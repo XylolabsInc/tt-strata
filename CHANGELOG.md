@@ -3,6 +3,20 @@
 
 # Changelog
 
+## v0.1.12
+
+- Decode Muse-Glimmer-1.5-30B on four Blackhole chips in 19.37 ms per token,
+  down from 22.26 ms per token, with all eight decode paths enabled together.
+  180 compared full logit rows were bit-identical. The paths stream gate/up
+  weights and inputs, restrict expert dispatch to the four local experts per
+  chip, keep the FWHT-128 matrix in L1, read the norm-tiles all-ones page from
+  the norm bank, transfer norm-tiles outputs via NoC, fuse Q/K/V head split
+  and Q/K RMSNorm into one program, pack down-projection outputs in place, and
+  fuse single-row embedding RMSNorm into one program. Set
+  `STRATA_GLIM_GU_STREAM`, `STRATA_GLIM_LOCAL_EXPERTS`, `STRATA_GLIM_H128_L1`,
+  `STRATA_GLIM_NORM_ONES`, `STRATA_GLIM_NORM_DMA`, `STRATA_GLIM_PREP_ONE`,
+  `STRATA_GLIM_DOWN_PACK` or `STRATA_GLIM_EMB_RMS` to `0` to turn a path off.
+
 ## v0.1.11
 
 - Decode Muse-Glimmer-1.5-30B on four Blackhole chips at 38.5 tokens per

@@ -69,6 +69,10 @@ inline __attribute__((always_inline)) constexpr bool rs_is(uint32_t codec, uint3
 #include "strata_store_done.h"
 #endif
 
+#if defined(STRATA_GLIM_GU_STREAM) && defined(STRATA_GU_WRITER)
+#include "glimmer_weight_stream.h"
+#endif
+
 namespace smoe {
 
 inline uint32_t row_off(uint32_t r) {
@@ -1100,6 +1104,13 @@ void kernel_main() {
 
     noc_async_read(i_acc.get_noc_addr(0), ids_l1, 64);
     noc_async_read(w_acc.get_noc_addr(0), w_l1, 64);
+#if defined(STRATA_GLIM_GU_STREAM)
+    static_assert(KT == 208 && GT == 2 && NP == 4 && NC == 6);
+    // Two alternating 64-tile slots use the same row offsets. Every unit
+    // advances cb_s by four slots, so only slot three needs zero padding.
+    smoe::zero_l1(z, get_write_ptr(cb_xs), 128u * BF_TILE);
+    smoe::zero_l1(z, get_write_ptr(cb_s) + 3u * NC * BF_TILE, NC * BF_TILE);
+#endif
 
     cb_reserve_back(cb_one, 1);
     {
@@ -1214,11 +1225,52 @@ void kernel_main() {
     }
     cb_push_back(cb_meta, 1);
 
-    uint32_t x_ptr = 0, xs_ptr = 0;
+#if defined(STRATA_GLIM_GU_STREAM)
+    for (uint32_t u = 0; u < n_units; ++u) {
+        if constexpr (SPREAD) {
+            bank = u_bank[u];
+            vc = bank & 3u;
+        }
+        const uint32_t cols = 2u * u_pc[u];
+        for (uint32_t p = 0; p < NP; ++p) {
+            const bool tail = p == NP - 1;
+            cb_reserve_back(cb_xs, KT_PER_PASS);
+            cb_reserve_back(cb_s, NC);
+            const uint32_t xs = get_write_ptr(cb_xs);
+            const uint32_t scales = get_write_ptr(cb_s);
+            const uint32_t src = gu_addr + u_soff[u] + p * u_bcols[u] * BF_TILE
+                               + u_coloff[u] * (tail ? 512u : BF_TILE);
+            if (tail) {
+                // The eight live scale rows are stored as two compact faces.
+                for (uint32_t c = 0; c < cols; ++c) {
+                    smoe::read_dram_chunked(bank, src + c * 512u, scales + c * BF_TILE, 256u, vc);
+                    smoe::read_dram_chunked(bank, src + c * 512u + 256u, scales + c * BF_TILE + 512u, 256u, vc);
+                }
+            } else {
+                smoe::read_dram_chunked(bank, src, scales, cols * BF_TILE, vc);
+            }
+            for (uint32_t t = 0; t < (tail ? 16u : KT_PER_PASS); ++t) {
+                const uint64_t x = x_acc.get_noc_addr(p * KT_PER_PASS + t);
+                const uint32_t dst = xs + t * BF_TILE + smoe::row_off(t / GT);
+                noc_async_read(x, dst, 32);
+                noc_async_read(x + 512u, dst + 512u, 32);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_xs, KT_PER_PASS);
+            cb_push_back(cb_s, NC);
+        }
+    }
+#else
+
+    uint32_t xs_ptr = 0;
+#if !defined(STRATA_GLIM_NATIVE)
+    // Native images have no CODEC_BFP4_R. Their cb_x is an init-only page.
+    uint32_t x_ptr = 0;
     if (need_x) {
         cb_reserve_back(cb_x, KT);
         x_ptr = get_write_ptr(cb_x);
     }
+#endif
     if (need_xs) {
         cb_reserve_back(cb_xs, KT);
         xs_ptr = get_write_ptr(cb_xs);
@@ -1236,6 +1288,7 @@ void kernel_main() {
         noc_async_read_barrier();
     }
 
+#if !defined(STRATA_GLIM_NATIVE)
     if (need_x) {
         for (uint32_t kt = 0; kt < KT; ++kt) {
             const uint64_t sa = x_acc.get_noc_addr(kt);
@@ -1261,7 +1314,9 @@ void kernel_main() {
 #endif
             cb_push_back(cb_xs, KT);
         }
-    } else if (need_xs) {
+    } else
+#endif
+    if (need_xs) {
         for (uint32_t kt = 0; kt < KT; ++kt) {
             const uint64_t sa = x_acc.get_noc_addr(kt);
             const uint32_t ro = smoe::row_off((kt % KT_PER_PASS) / GT);
@@ -1508,6 +1563,7 @@ void kernel_main() {
             read_gu_tail_pairs(bank, vc, codec, wbase, gu_addr + u_hoff[u]);
         }
     }
+#endif
 }
 #endif
 
@@ -1870,6 +1926,40 @@ void kernel_main() {
         smoe::init_s15_5trit_lut(lut243);
     }
 
+#if defined(STRATA_GLIM_GU_STREAM)
+    // EP4 has four local experts. cb_out can hold all four 3-page
+    // results until the weight producer switches to draining output.
+    static_assert(KT == 208 && PAIRS == 40 && BANKS == 8 && OUT_STEP == 3);
+    GlimmerWeights<32> weights;
+    for (uint32_t u = 0; u < n_units; ++u) {
+        if constexpr (SPREAD) {
+            bank = u_bank[u];
+            vc = bank & 3u;
+        }
+        const uint32_t w = gu_addr + u_woff[u] + u_coloff[u] * KT * BFP4_TB;
+        const uint32_t cols = 2u * u_pc[u];
+        for (uint32_t pass = 0; pass < 3u; ++pass) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                for (uint32_t t = 0; t < 64u; t += 32u) {
+                    const uint32_t tile = c * KT + pass * 64u + t;
+                    smoe::read_dram_chunked(bank, w + tile * BFP4_TB, weights.begin(), 32u * BFP4_TB, vc);
+                    weights.end();
+                }
+            }
+        }
+        for (uint32_t c = 0; c < cols; c += 2u) {
+            const uint32_t dst = weights.begin();
+            const uint32_t src = w + (c * KT + 192u) * BFP4_TB;
+            smoe::read_dram_chunked(bank, src, dst, 16u * BFP4_TB, vc);
+            smoe::read_dram_chunked(bank, src + KT * BFP4_TB, dst + 16u * BFP4_TB, 16u * BFP4_TB, vc);
+            weights.end();
+        }
+    }
+    weights.finish();
+    for (uint32_t u = 0; u < n_units; ++u) {
+        const uint32_t pc = u_pc[u];
+        const uint32_t cols = pc * 2u;
+#else
     const uint32_t w4b_base = get_write_ptr(cb_w4b);
     const uint32_t stages[2] = {stage0_l1, stage1_l1};
     constexpr uint32_t M = NCH / 2u;
@@ -1957,6 +2047,7 @@ void kernel_main() {
             noc_async_read_set_trid(0);
         }
 
+#endif
         cb_wait_front(cb_out, OUT_STEP);
         const uint32_t rd = get_read_ptr(cb_out);
         if constexpr (ACT_MODE == 0u) {
@@ -3134,8 +3225,12 @@ void kernel_main() {
     }
     sm_ops::pop(cb_meta, 1);
 
+#if !defined(STRATA_GLIM_NATIVE)
     if (x_mask & 1u) cb_wait_front(cb_x, KT);
+#endif
+#if !defined(STRATA_GLIM_GU_STREAM)
     if (x_mask & 2u) cb_wait_front(cb_xs, KT);
+#endif
 
     constexpr uint32_t NC_FIXED = 6u;
     constexpr uint32_t OUT_STEP = (ACT_MODE == 0u) ? 3u : 6u;
@@ -3233,15 +3328,24 @@ void kernel_main() {
             cb_reserve_back(cb_ds, NC_FIXED);
             for (uint32_t pass = 0; pass < NP; ++pass) {
                 const uint32_t q0 = pass * Q_PER_PASS;
+#if defined(STRATA_GLIM_GU_STREAM)
+                cb_wait_front(cb_xs, 64);
+                const uint32_t first = q0;
+#else
+                constexpr uint32_t first = 0;
+#endif
                 cb_reserve_back(cb_d, NC_FIXED);
                 reconfig_data_format(cb_wu, cb_xs);
                 pack_reconfig_data_format(cb_d);
                 sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, KT);
                 for (uint32_t c = 0; c < cols; ++c) {
                     for (uint32_t q = q0; q < q0 + Q_PER_PASS && q < N_FULL16; ++q) {
-                        smoe_c::matmul_wu16<KT>(q * 16u, c, q > q0);
+                        smoe_c::matmul_wu16<KT>((q - first) * 16u, c, q > q0);
                     }
                 }
+#if defined(STRATA_GLIM_GU_STREAM)
+                sm_ops::pop(cb_xs, 64);
+#endif
                 cb_push_back(cb_d, NC_FIXED);
                 smoe_c::accum_pass_ds(cols, pass > 0u);
             }
@@ -3485,8 +3589,12 @@ void kernel_main() {
         }
     }
 
+#if !defined(STRATA_GLIM_NATIVE)
     if (x_mask & 1u) sm_ops::pop(cb_x, KT);
+#endif
+#if !defined(STRATA_GLIM_GU_STREAM)
     if (x_mask & 2u) sm_ops::pop(cb_xs, KT);
+#endif
     sm_ops::pop(cb_one, 1);
 }
 #endif

@@ -59,7 +59,7 @@ constexpr bool dn_routed(uint32_t c) {
 #include "strata_cb_order.h"
 #if (STRATA_CB_DN_S15_EXP || STRATA_CB_DN_COMPACT_SCALES || STRATA_CB_DN_ONES || \
     STRATA_CB_DN_META || STRATA_CB_DN_5TRIT_READER || STRATA_CB_DN_5TRIT_WRITER || \
-    defined(STRATA_DN_SPLIT) || defined(STRATA_PAIR_DN_CODES))
+    defined(STRATA_DN_SPLIT) || defined(STRATA_PAIR_DN_CODES) || defined(STRATA_GLIM_DOWN_PACK))
 #include "strata_store_done.h"
 #endif
 
@@ -1106,10 +1106,31 @@ void kernel_main() {
     }
 #endif
 
+#if defined(STRATA_GLIM_DOWN_PACK)
+    // 208 output tiles fill six pages and the top two faces of page 6.
+    // Only the first slice clears the two unused faces. No local stores.
+    if (col0 == 0u) {
+        const uint64_t tail = y_acc.get_noc_addr(6u) + 1024u;
+        for (uint32_t off = 0; off < 1024u; off += MEM_ZEROS_SIZE) {
+            const uint32_t n = 1024u - off < MEM_ZEROS_SIZE ? 1024u - off : MEM_ZEROS_SIZE;
+            strata::store_done(MEM_ZEROS_BASE + n - 4u);
+            noc_async_write(MEM_ZEROS_BASE, tail + off, n);
+        }
+    }
+#endif
     cb_wait_front(cb_out, ncols);
     const uint32_t rd = get_read_ptr(cb_out);
     for (uint32_t c = 0; c < ncols; ++c) {
+#if defined(STRATA_GLIM_DOWN_PACK)
+        const uint32_t t = col0 + c;
+        const uint64_t dst = y_acc.get_noc_addr(t / 32u) + smdn::row_off(t % 32u);
+        const uint32_t src = rd + c * BF_TILE;
+        strata::store_done(src + 540u);
+        noc_async_write(src, dst, 32u);
+        noc_async_write(src + 512u, dst + 512u, 32u);
+#else
         noc_async_write_page(col0 + c, y_acc, rd + c * BF_TILE);
+#endif
     }
     noc_async_write_barrier();
     cb_pop_front(cb_out, ncols);

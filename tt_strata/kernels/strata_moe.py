@@ -976,6 +976,10 @@ def gate_up(
         gu_row_split_enabled,
     )
     native = P.get("glimmer_gu_native", False)
+    stream = P.get("glimmer_gu_stream", False)
+    if stream and (not native or (H, I, banks, gt, P.get("chips")) != (6656, 1280, 8, 2, 4)
+                   or k not in (4, 16) or act_mode_id != 0 or workers < 80 or gu_ps < 2):
+        raise ValueError("STRATA_GLIM_GU_STREAM needs native Glimmer EP4 G64, >=80 workers and >=2 GU splits")
     row_split = (
         not native and gu_row_split_enabled()
         and "gu" not in P.get("trit_parts", ())
@@ -1249,7 +1253,11 @@ def gate_up(
     if native:
         reads = 2 if P.get("glimmer_gu_pair") else 1
         defs = ("STRATA_GLIM_NATIVE 1", f"STRATA_GLIM_GU_READS {reads}")
-        key = (*key, "glimmer_native", reads)
+        if stream:
+            defs += ("STRATA_GLIM_GU_STREAM 1",)
+            key = (*key, "glimmer_native", reads, "stream")
+        else:
+            key = (*key, "glimmer_native", reads)
 
     def set_runtime_args(rd, wr):
         gu_addr = P["gu"].buffer_address()
@@ -1274,11 +1282,11 @@ def gate_up(
             wu_pages = 48 if gu48 else (32 if fast_mode & mckp_dispatch.COALESCE else 16)
             cbs = [
                 _cb(cores, 0, ttnn.bfloat16, BF_TILE, 1 if native else kt),
-                _cb(cores, 1, ttnn.bfloat16, BF_TILE, kt),
+                _cb(cores, 1, ttnn.bfloat16, BF_TILE, 128 if stream else kt),
                 _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w4_pages),
                 _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w2_pages),
                 _cb(cores, 4, ttnn.uint32, U32_TILE, 12 if pair else 6),
-                _cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, 64) if native else
+                _cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, 128 if stream else 64) if native else
                 _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
                 _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
                 _cb(cores, 7, ttnn.float32, FP32_TILE, 2 * nc),
@@ -1311,7 +1319,8 @@ def gate_up(
                         core_ranges=cores,
                         compile_time_args=ct_r,
                         runtime_args=rd,
-                        config=ttnn.ReaderConfigDescriptor(),
+                        # Keep weight traffic on the original reader NoC.
+                        config=ttnn.WriterConfigDescriptor() if stream else ttnn.ReaderConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=gu_source("STRATA_GU_WRITER"),
@@ -1319,7 +1328,7 @@ def gate_up(
                         core_ranges=cores,
                         compile_time_args=ct_w,
                         runtime_args=wr,
-                        config=ttnn.WriterConfigDescriptor(),
+                        config=ttnn.ReaderConfigDescriptor() if stream else ttnn.WriterConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=mckp_dispatch.compute_source(gu_source("STRATA_GU_COMPUTE"), fast_mode),
@@ -1352,6 +1361,8 @@ def gate_up(
     except Exception:
         ttnn.deallocate(h)
         raise
+    if stream:
+        path_in_use("STRATA_GLIM_GU_STREAM")
     return h
 
 
@@ -1700,6 +1711,11 @@ def down(
     memory_config=None,
     flash_decode: bool = False,
 ):
+    packed = P.get("glimmer_down_pack", False)
+    if packed and (not P.get("glimmer_dn_native") or _uses_trits(P, "dn") or flash_decode
+                   or int(P.get("gt", 2)) != 2 or k not in (4, 16)
+                   or (P["H"], P["I"], P["banks"], P.get("chips")) != (6656, 1280, 8, 4)):
+        raise ValueError("STRATA_GLIM_DOWN_PACK requires native Glimmer EP4 G64 down")
     if _uses_trits(P, "dn"):
         from tt_strata.kernels.v2 import trit
 
@@ -1714,8 +1730,14 @@ def down(
     bank_cols = P["bank_cols"]
     nc_max = max(s[2] for s in core_slices)
     assert nc_max <= 6, f"dn_cpb={cpb} gives nc_max={nc_max} > 6"
-    mc = memory_config or ttnn.L1_MEMORY_CONFIG
-    y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    if packed:
+        # Same seven interleaved pages as bh_fast_aux.pack_decode_row.
+        mc = ttnn.L1_MEMORY_CONFIG
+        shape = [1, 1, TILE, math.ceil(H / (TILE * TILE)) * TILE]
+    else:
+        mc = memory_config or ttnn.L1_MEMORY_CONFIG
+        shape = [1, 1, 1, H]
+    y = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
 
     pair = flash_decode and os.environ.get("STRATA_NEMO_DN_PAIR") == "1"
     fast_unpack = flash_decode and os.environ.get("STRATA_NEMO_DN_UNPACK") == "1"
@@ -1781,6 +1803,8 @@ def down(
         key = (*key, "pair_dn_codes")
     if native:
         key = (*key, "glimmer_native")
+    if packed:
+        key = (*key, "glimmer_down_pack")
     if prefetch:
         key = (*key, "nemo_prefetch")
     if fast_unpack:
@@ -1923,6 +1947,11 @@ def down(
                 split_defs += ("STRATA_DN_PREFETCH 1",)
 
             reader_defs = (*split_defs, "STRATA_PAIR_DN_CODES 1") if pair_codes else split_defs
+            writer_defs = split_defs
+            if packed:
+                reader_defs += _DN_READ_BACKS
+                writer_defs += (*_DN_READ_BACKS, "STRATA_GLIM_DOWN_PACK 1")
+
             def dn_source(role, defines):
                 source = _source("strata_moe_dn.cpp", role, experimental=bool(native or pair_codes))
                 return _prepend_defines(source, defines)
@@ -1938,7 +1967,7 @@ def down(
                         config=ttnn.ReaderConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
-                        kernel_source=dn_source("STRATA_DN_WRITER", split_defs),
+                        kernel_source=dn_source("STRATA_DN_WRITER", writer_defs),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=ct_w,
@@ -2036,6 +2065,8 @@ def down(
         raise
     if prefetch:
         path_in_use("STRATA_GLIM_PREFETCH" if P.get("glimmer_prefetch") else bh_nemo_down.PREFETCH)
+    if packed:
+        path_in_use("STRATA_GLIM_DOWN_PACK")
     return y
 
 
@@ -2736,6 +2767,8 @@ def pack_layer_from_mixed_store(
     alloc_inv_sxd: bool = True,
     use_ep_sidecar: bool = True,
     glimmer_native: tuple[str, ...] = (),
+    glimmer_local: bool = False,
+    glimmer_local_strict: bool = True,
     prefill: tuple[int, tuple[int, ...]] | None = None,
 ) -> dict:
     """Zero-FWHT loader from pre-quantized .mckp.bin/.json (mixed S2_K + S3_K) into 1 chip (EP1) or 2/4-chip Mesh.
@@ -2766,11 +2799,19 @@ def pack_layer_from_mixed_store(
     banks = _dram_banks(device, max_banks)
     bank_cols = _dn_bank_cols(H, banks)
     native = {}
+    if glimmer_local and (chips != 4 or (banks, H, I, E, mode) != (8, 6656, 1280, 16, "swiglu")
+                          or extra_bfp4_experts):
+        if glimmer_local_strict:
+            if chips != 4:
+                raise ValueError("STRATA_GLIM_LOCAL_EXPERTS requires Glimmer EP4")
+            raise ValueError("native Glimmer images require the EP1 or EP4 SwiGLU layout")
+        glimmer_local = False
     if glimmer_native:
-        from . import glimmer_codes
         if (chips not in (1, 4) or (banks, H, I, E, mode) != (8, 6656, 1280, 16, "swiglu")
                 or extra_bfp4_experts):
             raise ValueError("native Glimmer images require the EP1 or EP4 SwiGLU layout")
+    if glimmer_native or glimmer_local:
+        from . import glimmer_codes
     trit_stock = {}
     from tt_strata.kernels.v2 import trit
 
@@ -2876,6 +2917,12 @@ def pack_layer_from_mixed_store(
                 if int(epm.get("group_size", 64)) != 64:
                     raise ValueError("native Glimmer images require G64")
                 native = glimmer_codes.upload(device, glimmer_native, gu_arr, gum_arr, dn_arr, dnm_arr)
+            if glimmer_local:
+                try:
+                    native["local_ids"] = glimmer_codes.local_ids(device, gum_arr, dnm_arr)
+                except ValueError:
+                    if glimmer_local_strict:
+                        raise
             gu_t, gu_mc = _bank_pages(gu_arr, gu_r, gu_wrow, banks)
             gu_dev = _upload(gu_t, gu_mc)
             ttnn.synchronize_device(device)
@@ -3160,6 +3207,12 @@ def pack_layer_from_mixed_store(
             )
         if glimmer_native:
             native = glimmer_codes.upload(device, glimmer_native, gu_stack, gum_stack, dn_stack, dnm_stack)
+        if glimmer_local:
+            try:
+                native["local_ids"] = glimmer_codes.local_ids(device, gum_stack, dnm_stack)
+            except ValueError:
+                if glimmer_local_strict:
+                    raise
         gu_t, gu_mc = _bank_pages(gu_stack, gu_r, gu_wrow, banks)
         del gu_stack
         dn_t, dn_mc = _bank_pages(dn_stack, dn_r, dn_wrow, banks)

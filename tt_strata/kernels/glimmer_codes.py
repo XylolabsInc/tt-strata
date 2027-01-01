@@ -84,6 +84,32 @@ def native_image(part, image, meta):
     return dst.reshape(chips, pages, -1), headers.view(np.uint8).reshape(meta.shape)
 
 
+def _local_ids(gu_meta, dn_meta):
+    # Derive ownership from the store, including non-contiguous placements.
+    def active(meta):
+        return meta.view("<u4").reshape(4, 16, 8, 16)[..., 0] != 255
+
+    gu, dn = active(gu_meta), active(dn_meta)
+    local = gu[:, :, 0]
+    if (not np.array_equal(gu, dn) or not np.all(gu == local[..., None])
+            or not np.all(local.sum(axis=1) == 4) or not np.all(local.sum(axis=0) == 1)):
+        raise ValueError("Glimmer requires the same four local experts in every GU and DN bank")
+    ids = np.full((4, 1, 1, 32), 0xFFFF, dtype=np.uint16)
+    for rank in range(4):
+        ids[rank, 0, 0, :4] = np.flatnonzero(local[rank])
+    return ids
+
+
+def local_ids(device, gu_meta, dn_meta):
+    import torch
+    import ttnn
+
+    return ttnn.from_torch(
+        torch.from_numpy(_local_ids(gu_meta, dn_meta)), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device, memory_config=ttnn.L1_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0),
+    )
+
+
 def upload(device, parts, gu, gum, dn, dnm):
     import torch
     import ttnn
