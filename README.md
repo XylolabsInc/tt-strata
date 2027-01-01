@@ -3,8 +3,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
-    <img src="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/assets/xylolabs-lockup-dark.svg">
+    <img src="https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
   </picture>
 </p>
 
@@ -68,7 +68,7 @@ TT-QuietBox 2, four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABR
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | W | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next | 125B | BFP4, calibrated | 25.58 | 452.7 | 63.05 | 62.16 | 183.0 | 2.90 |
+| Qwen3.8-Flash-Next | 180B | BFP4, calibrated | 25.58 | 452.7 | 63.05 | 62.16 | 183.0 | 2.90 |
 | NemoChonk-Nano-95B-A7B-Preview | 95B | BFP8 from MXFP4 | 24.96 | 550.5 | 33.18 | 27.01 | 164.2 | 4.95 |
 | hydra-1-flash | 321B | S2_K, S3_K, calibrated | 30.41 | 210.9 | 27.73 | 27.34 | 195.1 | 7.04 |
 | NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K, S3_K, calibrated, split over the chips | 31.32 | 202.6 | 25.31 | 19.92 | 189.8 | 7.50 |
