@@ -551,6 +551,16 @@ EXCEPTIONS = {
             "cb_push_back(cb_wu,Slot)",
         )),
     ),
+    "bh_fabric_glimmer_norm_data.cpp": (
+        (NOC, (
+            "cb_push_back(cb_y01,2)",
+            "cb_push_back(cb_y23,2)",
+            "cb_push_back(cb_res,1)",
+            "cb_push_back(cb_one,1)",
+            "cb_push_back(cb_post,1)",
+            "cb_push_back(cb_pre,1)",
+        )),
+    ),
     "q8_embedding.cpp": (
         ("The producer consumes its own scratch credit and no other core observes it.", (
             "cb_push_back(0,1)",

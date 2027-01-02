@@ -694,15 +694,36 @@ def test_norm_ones_and_norm_dma_kernel_and_fallbacks(glim_env):
         mcs={},
         layers=[layer],
     )
+    from tt_strata.kernels import bh_fabric_reduce4 as fab
+
     fn = glim_env.runner.GlimmerStrataHost._decode_fused_norm
     with patch.object(fa, "pack_decode_row", return_value=res), patch.object(
         glim_env.tp4, "fast_rms_norm", return_value=h,
-    ), patch.object(glim_env.sm, "all_gather_mesh", return_value=y_all), patch.object(
+    ), patch.object(glim_env.sm, "all_gather_mesh", return_value=y_all) as gather_fn, patch.object(
+        fab, "fabric_reduce4_post_pre_rmsnorm_tiles", return_value=(res, h),
+    ) as fab_fn, patch.object(
         fa, "reduce4_post_pre_rmsnorm_tiles", return_value=(res, h),
     ) as tiles_fn, patch.object(
         fa, "reduce4_post_pre_rmsnorm", return_value=(res, h),
     ) as stock_fn:
+        # Four-chip default uses fused single-kernel fabric exchange + norm without all_gather_mesh.
         fn(host, h, None, None, None, h)
+        assert fab_fn.call_count == 2
+        assert fab_fn.call_args.kwargs == {"dma": True, "ones_slot": 4}
+        assert gather_fn.call_count == 0
+        assert tiles_fn.call_count == 0
+
+        os.environ["STRATA_GLIM_NORM_DMA"] = "0"
+        os.environ["STRATA_GLIM_NORM_ONES"] = "0"
+        fn(host, h, None, None, None, h)
+        assert fab_fn.call_args.kwargs == {"dma": False, "ones_slot": None}
+
+        # STRATA_FABRIC_FUSED_NORM=0 falls back cleanly to all_gather_mesh + reduce4_post_pre_rmsnorm_tiles.
+        os.environ["STRATA_FABRIC_FUSED_NORM"] = "0"
+        del os.environ["STRATA_GLIM_NORM_DMA"]
+        del os.environ["STRATA_GLIM_NORM_ONES"]
+        fn(host, h, None, None, None, h)
+        assert gather_fn.call_count == 2
         assert tiles_fn.call_count == 2
         assert tiles_fn.call_args.kwargs == {"dma": True, "ones_slot": 4}
 
@@ -712,6 +733,7 @@ def test_norm_ones_and_norm_dma_kernel_and_fallbacks(glim_env):
         assert tiles_fn.call_args.kwargs == {"dma": False, "ones_slot": None}
 
         # norm_tiles=False: silent fallback when unset, raises when explicitly =1.
+        del os.environ["STRATA_FABRIC_FUSED_NORM"]
         del os.environ["STRATA_GLIM_NORM_DMA"]
         del os.environ["STRATA_GLIM_NORM_ONES"]
         host.norm_tiles = False
@@ -725,6 +747,25 @@ def test_norm_ones_and_norm_dma_kernel_and_fallbacks(glim_env):
         os.environ["STRATA_GLIM_NORM_ONES"] = "1"
         with pytest.raises(ValueError, match="NORM_TILES"):
             fn(host, h, None, None, None, h)
+
+
+def test_fabric_fused_norm_route_spec_covers_all_three_peers():
+    from tt_strata.kernels.bh_fabric_reduce4 import _route_spec
+
+    for is_ring in (True, False):
+        for r in range(4):
+            fwd_dst, fwd_range, bwd_dst, bwd_range = _route_spec(r, is_ring)
+            assert fwd_range + bwd_range == 3
+            reached = set()
+            if fwd_range > 0:
+                assert fwd_dst is not None
+                for hop in range(fwd_range):
+                    reached.add((r + 1 + hop) % 4 if is_ring else r + 1 + hop)
+            if bwd_range > 0:
+                assert bwd_dst is not None
+                for hop in range(bwd_range):
+                    reached.add((r - 1 - hop) % 4 if is_ring else r - 1 - hop)
+            assert reached == ({0, 1, 2, 3} - {r})
 
 
 def test_excluded_switches_not_shipped():

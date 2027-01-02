@@ -1237,7 +1237,24 @@ class GlimmerStrataHost:
                 raise ValueError("STRATA_GLIM_NORM_ONES requires loading with STRATA_GLIM_NORM_ONES enabled")
             ones = ones_slot if (want_ones and ones_slot is not None) else None
 
+        want_fabric_norm = (
+            self.norm_tiles
+            and self.chips == 4
+            and os.environ.get("STRATA_FABRIC_FUSED_NORM", "1") == "1"
+        )
+
         def finish_half(partial, residual, post_w, next_w):
+            if want_fabric_norm:
+                from tt_strata.kernels import bh_fabric_reduce4 as fab
+
+                result = fab.fabric_reduce4_post_pre_rmsnorm_tiles(
+                    partial, residual, self.norm_bank, post_w, next_w, self.H, self.post_eps, self.eps,
+                    dma=dma, ones_slot=ones,
+                )
+                ttnn.deallocate(partial)
+                ttnn.deallocate(residual)
+                path_in_use("STRATA_FABRIC_FUSED_NORM")
+                return result
             gathered = sm.all_gather_mesh(partial, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
             if self.norm_tiles:
                 result = fa.reduce4_post_pre_rmsnorm_tiles(

@@ -198,6 +198,24 @@ EXCEPTIONS = {
             "noc_semaphore_set(sem,0u)",
         )),
     ),
+    "bh_fabric_glimmer_norm_data.cpp": (
+        (PACKER, (
+            "noc_async_write(ssq_ptr,get_noc_addr(xy>>16,xy&0xFFFFu,dst_addr),mail_slot_bytes)",
+            "noc_async_write_page(my_p,x,get_read_ptr(cb_out_x))",
+        )),
+        (NOC_READ, (
+            "noc_async_write_page(first+base+j,h,staging+j*tile_bytes)",
+        )),
+        ("A completed NoC write barrier or fabric arrival wait has already ordered the transfer.", (
+            "noc_semaphore_inc(get_noc_addr(xy>>16,xy&0xFFFFu,sem_addr),1u)",
+            "noc_semaphore_inc(get_noc_addr(xy>>16,xy&0xFFFFu,wake_sem),1u)",
+        )),
+        ("A local semaphore reset after the wait; the store_done after it orders the reset.", (
+            "noc_semaphore_set(sem,0u)",
+            "noc_semaphore_set(gsem,0u)",
+            "noc_semaphore_set(lsem,0u)",
+        )),
+    ),
     "bh_nemo_wide_writer.cpp": ((PACKER, ("noc_async_write(src,dst,32)", "noc_async_write(src+512,dst+512,32)")),),
     "bh_dn_reduce_writer.cpp": ((PACKER, ("noc_async_write_page(col,y,get_read_ptr(16))",)),),
     "bh_dn_stage_writer.cpp": (
