@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Optional EP1 and EP4 decode images. Keep the Strata scales and expert order."""
 
 from concurrent.futures import ThreadPoolExecutor
@@ -113,16 +114,20 @@ def local_plan(device, gu_meta, dn_meta):
 
 
 def upload(device, parts, gu, gum, dn, dnm):
+    images = {"gu": (gu, gum), "dn": (dn, dnm)}
+    return upload_native(device, ((part, *native_image(part, *images[part])) for part in parts))
+
+
+def upload_native(device, images):
     import torch
     import ttnn
     from .strata_moe import _bank_pages
 
     result = {}
     size = 0
-    chips = gu.shape[0]
-    shard = {"mesh_mapper": ttnn.ShardTensorToMesh(device, dim=0)} if chips > 1 else {}
-    for part in parts:
-        image, meta = native_image(part, *{"gu": (gu, gum), "dn": (dn, dnm)}[part])
+    for part, image, meta in images:
+        chips = image.shape[0]
+        shard = {"mesh_mapper": ttnn.ShardTensorToMesh(device, dim=0)} if chips > 1 else {}
         data, mc = _bank_pages(image, image.shape[1], image.shape[2] // 8, 8)
         for suffix, tensor, config in (("", data, mc), ("_meta", torch.from_numpy(meta), ttnn.DRAM_MEMORY_CONFIG)):
             result[f"native_{part}{suffix}"] = ttnn.from_torch(

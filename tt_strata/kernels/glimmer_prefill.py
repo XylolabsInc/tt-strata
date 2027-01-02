@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2027 Jiyong Youn (hletrd), Xylolabs Inc.
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """All-expert, unit-weight Glimmer pieces. No routing inference from device tensors."""
 
 import os
@@ -12,7 +12,7 @@ def eligible(pack, rows, grid):
     # local_ids is only uploaded after glimmer_codes._local_ids validates the
     # ownership of every bank of both projections on all four ranks.
     return (
-        rows in (32, 128, 512)
+        (rows in (32, 128, 512) or (pack.get("calibrated_glimmer") and 0 < rows <= 512 and rows % 32 == 0))
         and grid.x * grid.y >= 104
         and pack.get("local_ids") is not None
         and pack.get("local_experts") is not None
@@ -21,7 +21,7 @@ def eligible(pack, rows, grid):
         and not pack.get("is_bfp4_only")
         and pack.get("inv_sxd_unit")
         and pack.get("act_mode") == "swiglu"
-        and pack.get("routed_codecs") == {CODEC_S3K}
+        and (pack.get("calibrated_glimmer") or pack.get("routed_codecs") == {CODEC_S3K})
         and pack.get("gt", 2) == 2
         and pack.get("group_size", 64) == 64
         and (pack["H"], pack["I"], pack["E"], pack["E_loc"], pack["chips"]) == (6656, 1280, 16, 4, 4)
@@ -29,6 +29,8 @@ def eligible(pack, rows, grid):
         and pack["bank_cols"] == [(26 * i, 26) for i in range(8)]
         and os.environ.get("STRATA_MATMUL_SCATTER") != "1"
         and os.environ.get("STRATA_GLIM_PREFILL", "1") == "1"
+        and (not pack.get("calibrated_glimmer") or all(
+            os.environ.get("STRATA_GLIM_PREFILL_" + part, "1") == "1" for part in ("GU", "DN")))
     )
 
 
@@ -84,11 +86,14 @@ def forward(x, pack, buckets, h128):
     from . import strata_moe as sm, strata_moe_prefill as batch
 
     path_in_use("STRATA_GLIM_PREFILL")
-    rows = int(x.shape[-2])
+    actual = int(x.shape[-2])
+    calibrated = pack.get("calibrated_glimmer", False)
+    rows = next(n for n in (32, 64, 128, 256, 512) if n >= actual) if calibrated else actual
+    src = ttnn.pad(x, [(0, 0), (0, 0), (0, rows - actual), (0, 0)], 0.0) if rows != actual else x
     count = 4 * (rows // 32)
-    reuse = (rows == 512 and pack.get("native_gu") is not None
+    reuse = calibrated or (rows == 512 and pack.get("native_gu") is not None
              and os.environ.get("STRATA_GLIM_PREFILL_GU", "1") == "1")
-    fuse = (rows == 512 and pack.get("native_dn") is not None
+    fuse = calibrated or (rows == 512 and pack.get("native_dn") is not None
             and os.environ.get("STRATA_GLIM_PREFILL_DN", "1") == "1")
     if not (reuse and fuse):
         if rows not in buckets:
@@ -98,9 +103,11 @@ def forward(x, pack, buckets, h128):
 
     tune_fwht = os.environ.get("STRATA_GLIM_PREFILL_FWHT", "1") == "1"
     xrot = batch._fwht128_batched_tile(
-        x, h128, rows_pad=rows, dim=6656, tile_view=True, tiled_output=reuse,
+        src, h128, rows_pad=rows, dim=6656, tile_view=True, tiled_output=reuse,
         tile_groups=1 if reuse and tune_fwht else None, l1_output=reuse and tune_fwht,
     )
+    if src is not x:
+        ttnn.deallocate(src)
     if reuse:
         h = project(xrot, pack, down=False)
     else:
@@ -118,7 +125,12 @@ def forward(x, pack, buckets, h128):
         local = ordered_sum(y, rows)
         ttnn.deallocate(y)
     ttnn.deallocate(hrot)
-    return reduce_prompt(local, 4)
+    result = reduce_prompt(local, 4)
+    if rows != actual:
+        short = ttnn.slice(result, [0, 0, 0, 0], [1, 1, actual, 6656])
+        ttnn.deallocate(result)
+        return short
+    return result
 
 
 _REDUCTIONS = {}

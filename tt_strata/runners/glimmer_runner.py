@@ -124,6 +124,13 @@ class GlimmerStore:
     def expert_prefix(self, lid: int) -> Path:
         return self.root / "experts" / f"layer_{lid:02d}.mckp"
 
+    def calibrated_experts(self, lid: int) -> Path | None:
+        from tt_strata.kernels.glimmer_calibrated import FORMAT
+
+        if self.meta.get("mlp_format") == FORMAT:
+            return self.root / "experts" / f"mlp_{lid:02d}.safetensors"
+        return None
+
 
 def _chat_ids(tok, msgs: list[dict], **options) -> list[int]:
     msgs = order_tool_results(msgs)
@@ -529,7 +536,7 @@ class BlackholeGlimmerAttention:
 
 
 class BlackholeGlimmerStrataMLP:
-    """100% on-NPU Strata S3_K/S2_K virtual-expert SwiGLU MLP (E=16, I_v=1280, 4 experts/chip EP4)."""
+    """On-chip Glimmer SwiGLU with 16 virtual experts and a width of 1280 per expert."""
 
     def __init__(self, dev, chips: int, store: GlimmerStore, lid: int, h128, ids_const, w_const, *, prefill_mode: str = "batch"):
         from tt_strata.kernels import strata_moe as sm
@@ -544,6 +551,14 @@ class BlackholeGlimmerStrataMLP:
         self.E = int(store.meta["E_virtual"])
         self.H = int(store.meta["H"])
         self.I_v = int(store.meta["I_virtual"])
+        calibrated = store.calibrated_experts(lid)
+        if calibrated is not None:
+            from tt_strata.kernels.glimmer_calibrated import pack_layer
+
+            if (self.E, self.H, self.I_v) != (16, 6656, 1280):
+                raise ValueError("unexpected virtual-expert dimensions for calibrated Glimmer")
+            self.P = pack_layer(dev, calibrated, chips)
+            return
         want_local = _glim("LOCAL_EXPERTS", chips)
         local_strict = _explicit_glim("LOCAL_EXPERTS")
         self.P = sm.pack_layer_from_mixed_store(
@@ -597,8 +612,9 @@ class BlackholeGlimmerStrataMLP:
         if _glim("DOWN13", self.chips):
             grid = self.dev.compute_with_storage_grid_size()
             if (self.H != 6656 or pack["banks"] != 8 or grid.x * grid.y < 104
-                    or not set(pack["routed_codecs"]) <= {sm.CODEC_S2K, sm.CODEC_S3K}):
-                raise ValueError("DOWN13 needs 104 workers and 8 banks of Glimmer S2/S3")
+                    or not (pack.get("calibrated_glimmer") or
+                            set(pack["routed_codecs"]) <= {sm.CODEC_S2K, sm.CODEC_S3K})):
+                raise ValueError("DOWN13 needs 104 workers and 8 banks of Glimmer weights")
             pack.update(dn_cpb=13, core_slices=sm._dn_core_slices(pack["bank_cols"], 13))
         if _glim("PREFETCH", self.chips):
             pack["glimmer_prefetch"] = True
@@ -661,7 +677,8 @@ class BlackholeGlimmerStrataMLP:
             from tt_strata.kernels import glimmer_prefill
 
             return glimmer_prefill.forward(x, self.P, self._prompt_buckets, self.h128)
-        if self.prefill_mode == "batch" and real_n <= 512 and ids_rm is not None and w_rm is not None:
+        if (not self.P.get("calibrated_glimmer") and self.prefill_mode == "batch"
+                and real_n <= 512 and ids_rm is not None and w_rm is not None):
             return smp.moe_prefill_mckp_ep(
                 x,
                 self.P,

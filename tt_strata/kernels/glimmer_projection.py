@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2027 Jiyong Youn (hletrd), Xylolabs Inc.
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Glimmer prompt projections over the resident native bank images."""
 
 from ._source import load_cpp, path_in_use
@@ -15,7 +15,10 @@ def project(x, pack, *, down):
     path_in_use("STRATA_GLIM_PREFILL_DN" if down else "STRATA_GLIM_PREFILL_GU")
     dev = x.device()
     weights = pack["native_dn" if down else "native_gu"]
-    shape = [1, 1, 512, 6656] if down else [1, 1, 2048, 1280]
+    rows = int(x.shape[-2]) // 4 if down else int(x.shape[-2])
+    if rows not in (32, 64, 128, 256, 512):
+        raise ValueError("native Glimmer projection needs a power-of-two prompt bucket from 32 to 512 rows")
+    shape = [1, 1, rows, 6656] if down else [1, 1, 4 * rows, 1280]
     ids = pack["local_ids"]
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
@@ -25,9 +28,11 @@ def project(x, pack, *, down):
     tiles = x if x.memory_config() == ttnn.L1_MEMORY_CONFIG else ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
     ra, wa = _accessor_args(tiles), _accessor_args(out, ids, tiles)
     fidelity = sm._moe_fidelity()
-    key = (id(dev), down, ra, wa, str(fidelity))
+    key = (id(dev), down, rows, ra, wa, str(fidelity))
     if key not in _PROGRAMS:
         work = sm._place_cores(dev, 8, 13 if down else 10)
+        if rows <= 128:
+            work = [item for item in work if item[1] % 2 == 0]
         cols = 4 if down else 8
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
         cbs = [
@@ -43,7 +48,9 @@ def project(x, pack, *, down):
 
         if down:
             cbs.append(_cb(cores, 6, ttnn.bfloat16, 2048, 4 * 32))
-        define = "#define GLIMMER_DOWN 1\n" if down else ""
+        define = f"#define GLIMMER_TILE_ROWS {rows // 32}\n"
+        if down:
+            define += "#define GLIMMER_DOWN 1\n"
 
         def kernel(role, args, config):
             return ttnn.KernelDescriptor(

@@ -3,6 +3,20 @@
 
 # Changelog
 
+## v0.1.15
+
+- Load the calibrated BFP4 MLP store for Muse-Glimmer-1.5-30B. Keep a single
+  native weight copy for prefill and decode. Attention and the LM head use
+  BFP8.
+- With archived BF16 as the reference, mean four-chip decode KL falls from
+  0.052 to 0.028 on 180 positions from 36 published wiki, chat and held-out texts.
+- In NVIDIA H200 emulation, mean KL falls from 0.144 to 0.059 on 2,000
+  positions from ten windows each of wiki, chat, code, Japanese and Korean,
+  with BF16 as the reference.
+- Both releases score 195/200 on the fixed answer check. BF16 scores 196/200.
+- Allocate 8.64 GiB per chip with a 16,896-position cache on four Blackhole
+  chips. Speed up prefill at 32 and 128 tokens.
+
 ## v0.1.14
 
 - Speed up Muse-Glimmer-1.5-30B decode on four Blackhole chips. Gate and up

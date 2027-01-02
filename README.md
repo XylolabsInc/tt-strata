@@ -35,7 +35,7 @@ The models need a TT-QuietBox 2 with its four Blackhole chips, but the planning 
 sudo apt update && sudo apt install -y curl git   # Ubuntu and Debian
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.1.14 --depth 1 https://github.com/XylolabsInc/tt-strata.git
+git clone --branch v0.1.15 --depth 1 https://github.com/XylolabsInc/tt-strata.git
 cd tt-strata
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --torch-backend cpu -e ".[quant]"
@@ -66,7 +66,7 @@ Changes per version are in [CHANGELOG.md](CHANGELOG.md).
 
 TT-QuietBox 2 with four Blackhole p300c chips at 180 W each on one `1x4` mesh (`FABRIC_1D_RING`), `ttnn` 0.83.0, traced decode, one user, MTP off and host CPU boost off. Chip power is summed over all four `hwmon` sensors at 4 Hz.
 
-The first five rows use tt-strata v0.1.7 on 30 December 2026. The prompt has 512 tokens of English prose. Decode generates 128 tokens near the start of the context (d0) or behind position 4,096 (d4096). The Muse-Glimmer-1.5-30B row uses the installed v0.1.14 bundle on 2 January 2027. Its decode rates time 127 replays after trace capture.
+The first five rows use tt-strata v0.1.7 on 30 December 2026. The prompt has 512 tokens of English prose. Decode generates 128 tokens near the start of the context (d0) or behind position 4,096 (d4096). The Muse-Glimmer-1.5-30B row uses the v0.1.15 store and runner on 2 January 2027. Its decode rates time 127 replays after trace capture.
 
 | Model | Params | Experts | GiB/chip | Prefill pp512 (tok/s) | Decode d0 (tok/s) | Decode d4096 (tok/s) | W | J/token d0 |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
@@ -75,29 +75,32 @@ The first five rows use tt-strata v0.1.7 on 30 December 2026. The prompt has 512
 | hydra-1-flash | 321B | S2_K, S3_K, calibrated | 30.41 | 210.9 | 27.73 | 27.34 | 195.1 | 7.04 |
 | NemoChonk-Flash-422B-A24B-Preview | 422B | S2_K, S3_K, calibrated, split over the chips | 31.32 | 202.6 | 25.31 | 19.92 | 189.8 | 7.50 |
 | INTELLECT-4 | 284B | S2_K, S3_K, calibrated | 29.24 | 274.2 | 21.09 | - | 182.5 | 8.65 |
-| Muse-Glimmer-1.5-30B | 30B | dense, S3_K, calibrated | 10.67 | 2,602.9 | 54.80 | 53.34 | 229.7 | 4.19 |
+| Muse-Glimmer-1.5-30B | 30B | dense, BFP4, calibrated | 8.64 | 2,602.0 | 54.73 | 53.29 | 238.0 | 4.35 |
 
 With traced decode, the servers record a decode step and replay it while the shape stays the same.
 DeepSeek can record again as the compressed cache grows during a long answer. Use `--no-trace` for eager decode.
 
-### Muse-Glimmer v0.1.14
+### Muse-Glimmer v0.1.15
 
-The installed bundle generated 54.80 tok/s after a 512-token prompt and
-53.34 tok/s after 4,096 tokens, up from 51.52 and 50.81 tok/s in
-v0.1.13. It allocated 10.67 GiB per chip with 16,896 cache positions on
-TT-QuietBox 2. Power is summed across all four chips.
+The 25.6 GB store uses BFP4 MLP weights rounded by GPTQ/OBS in the Hadamard basis from the original BF16 checkpoint. Attention and the LM head run in BFP8.
+
+On four chips, mean eager decode KL fell from **0.052 to 0.028** with archived BF16 as the reference, over 180 positions from 36 published wiki, chat and held-out texts.
+
+In NVIDIA H200 emulation, mean KL fell from **0.144 to 0.059** with BF16 as the reference, over 2,000 positions from ten windows each of wiki, chat, code, Japanese and Korean.
+
+The v0.1.15 runner allocated 8.64 GiB per chip with 16,896 cache positions. Compared with v0.1.14, throughput for prompts of 512 tokens or more and traced decode stayed within 0.07%. The native MLP prompt paths raised throughput at 32 and 128 tokens.
 
 | Phase | tok/s | W (4 chips) | J/token |
 | --- | ---: | ---: | ---: |
-| Prefill 512 | 2,602.93 | 325.5 | 0.125 |
-| Prefill 4,096 | 2,470.32 | 348.9 | 0.141 |
-| Prefill 16,384 | 2,254.74 | 346.0 | 0.153 |
-| Traced decode after 512 | 54.80 | 229.7 | 4.19 |
-| Traced decode after 4,096 | 53.34 | 233.0 | 4.37 |
+| Prefill 32 | 175.35 | 167.9 | 0.957 |
+| Prefill 128 | 702.75 | 205.8 | 0.293 |
+| Prefill 512 | 2,602.02 | 346.5 | 0.133 |
+| Prefill 4,096 | 2,471.72 | 327.7 | 0.133 |
+| Prefill 16,384 | 2,256.26 | 342.3 | 0.152 |
+| Traced decode after 512 | 54.73 | 238.0 | 4.35 |
+| Traced decode after 4,096 | 53.29 | 233.0 | 4.37 |
 
-Last-row logits and KV checksums matched v0.1.13 at the 512-, 4,096- and
-16,384-token boundaries, including padded tails. Eager decode and trace replays
-also matched.
+The bundle records the paired performance and power measurements, device clock, and accuracy on 2,000 additional wiki, chat, code, Japanese and Korean positions. [Glimmer benchmarks](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-Strata-tt-model/blob/main/BENCHMARKS.md)
 
 ### Fast expert unpack
 
@@ -123,7 +126,7 @@ These options shorten a decode step. The output tokens stay the same unless the 
 | `STRATA_STREAM_SPLIT`, `STRATA_I4_ATTN_IO` | split stream preparation and narrow the attention input and output | INTELLECT-4 |
 | `STRATA_QWEN38_FUSED_CCL_MHC` | fuses decode gather and mHC | Qwen3.8-Flash-Next with `--fast-kernels` |
 | `STRATA_Q38_PP_GDN`, `STRATA_Q38_PP_L1`, `STRATA_TILE_FWHT` | speed up prompt processing | Qwen3.8-Flash-Next |
-| `STRATA_GLIM_GU_NATIVE`, `STRATA_GLIM_DN_NATIVE` | keep a second BFP4 copy of expert codes; some tokens can change; set both to `0` before loading to skip it | Muse-Glimmer-1.5-30B |
+| `STRATA_GLIM_GU_NATIVE`, `STRATA_GLIM_DN_NATIVE` | for legacy S3_K stores, keep a second BFP4 copy of expert codes, which can change some tokens. Set both to `0` before loading to skip the second copy | Muse-Glimmer-1.5-30B |
 | `STRATA_GLIM_ATTN_FAST`, `STRATA_GLIM_TP4_POST_PRE` | one fast product for the attention projections and one program for two RMSNorms; rounds differently, so some tokens can change | Muse-Glimmer-1.5-30B |
 | `STRATA_GLIM_NORM_TILES` | seven-core RMSNorms with their weights in L1; rounds differently, so some tokens can change | Muse-Glimmer-1.5-30B |
 | `STRATA_GLIM_PACK`, `STRATA_GLIM_POST`, `STRATA_GLIM_SPREAD`, `STRATA_GLIM_GU_PAIR`, `STRATA_GLIM_PREFETCH`, `STRATA_GLIM_DOWN13` | pack and spread expert work, pair and prefetch reads, and shorten down projection and postprocessing | Muse-Glimmer-1.5-30B |
