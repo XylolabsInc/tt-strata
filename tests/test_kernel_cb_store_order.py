@@ -44,6 +44,7 @@ PACKER_ROLES = {
     "glimmer_reduce.cpp": ("GLIMMER_COMPUTE",),
     "glimmer_projection.cpp": ("GLIMMER_COMPUTE",),
     "bh_ds_fused_attn.cpp": ("STRATA_DS_ATTN_COMPUTE",),
+    "bh_fabric_reduce4.cpp": ("STRATA_FAB_COMPUTE", "STRATA_FAB_AR_ROW_COMPUTE"),
     "strata_moe_dn_mckp_split_batch.cpp": ("STRATA_BMDNS_COMPUTE",),
     "bh_glm53_mhc_collapse.cpp": ("MHC_COL_COMPUTE",),
     "bh_group_router_logits.cpp": ("STRATA_GRL_COMPUTE",),
@@ -157,6 +158,24 @@ GUARDED_FRAGMENTS = {
         }
         cb_push_back(cb_w, 1);
         """,
+    ),
+    "bh_fabric_rar_v2_writer.cpp": (
+        """
+        if (n_own > 0u) {
+            const uint32_t last = r0 + n_own - 1u;
+            const uint32_t right_face = last < 16u ? 1u : 3u;
+            strata::store_done(lw + right_face * 512u + (last & 15u) * 32u + 28u);
+        }
+        cb_push_back(cb_w, 1);
+        """,
+    ),
+    "strata_code_pipe.h": (
+        ((), """
+            if constexpr (STORE_DONE) {
+                strata::store_done(prev_done_addr);
+            }
+            cb_push_back(CB, STEP);
+        """, 2),
     ),
     "bh_reduce_add_rmsnorm_reader.cpp": (
         """
@@ -383,6 +402,28 @@ EXCEPTIONS = {
             "cb_push_back(cb_y23,2)",
             "cb_push_back(cb_post,1)",
             "cb_push_back(cb_pre,1)",
+        )),
+    ),
+    "bh_fabric_mhc_inject_reader.cpp": (
+        (NOC, (
+            "cb_push_back(cb_a,NA)",
+            "cb_push_back(cb_h,NH)",
+        )),
+    ),
+    "bh_fabric_rar_v2_reader.cpp": (
+        (NOC, (
+            "cb_push_back(cb_y0,NP)",
+            "cb_push_back(cb_y1,NP)",
+            "cb_push_back(cb_y2,NP)",
+            "cb_push_back(cb_y3,NP)",
+            "cb_push_back(cb_x,NP)",
+        )),
+    ),
+    "bh_fabric_reduce4.cpp": (
+        (NOC, (
+            "cb_push_back(cb_in,4u*t_cnt)",
+            "cb_push_back(cb_res,t_cnt)",
+            "cb_push_back(cb_in,4u*t_cnt)",
         )),
     ),
     "bh_nemo_rms_reader.cpp": ((NOC, ("cb_push_back(0,6)", "cb_push_back(1,1)")),),
@@ -619,9 +660,13 @@ EXCEPTIONS = {
             "cb_push_back(cb_xs,KT_PER_PASS)",
             "cb_push_back(cb_s,NC)",
             "cb_push_back(cb_wu,16u*batch)",
+            "cb_push_back(cb_wu,wu_step)",
+            "cb_push_back(cb_wu,wu_step)",
+            "cb_push_back(cb_wu,wu_step)",
             "cb_push_back(cb_code,3)",
             "cb_push_back(cb_code,6)",
             "cb_push_back(cb_code,6)",
+            "cb_push_back(cb_code2,3)",
         )),
         ("The writing branch ends with its own read-back.", (
             "cb_push_back(cb_meta,1)",
@@ -780,7 +825,7 @@ def test_cb_publications_are_ordered_when_enabled():
 
 def test_cb_loader_switches():
     defaults = {name for name, _ in DEFAULT.findall(POLICY.read_text())}
-    assert len(defaults) == 56
+    assert len(defaults) == 58
     kernels = [path for path in kernel_paths() if SWITCH.search(path.read_text())]
     individual = "STRATA_CB_WIDE_FACTORS"
     for env, enabled in (
@@ -794,4 +839,4 @@ def test_cb_loader_switches():
             assert load_cpp(kernels[0].relative_to(CPP).as_posix(), "TEST_ROLE").startswith("#define TEST_ROLE 1\n")
         overrides = set(re.findall(r"(?m)^#define (STRATA_CB_[A-Z0-9_]+) 1\n", "".join(sources)))
         assert overrides == enabled
-        assert log.getvalue().splitlines() == [f"[tt-strata] CB read-backs enabled {len(enabled)}/56"]
+        assert log.getvalue().splitlines() == [f"[tt-strata] CB read-backs enabled {len(enabled)}/58"]

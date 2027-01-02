@@ -62,6 +62,14 @@
 #define STRATA_CB_RAR_V2_GAMMA 0
 #endif
 
+// bh_fabric_rar_v2_writer.cpp
+#ifndef STRATA_CB_FABRIC_RAR_V2_ONES
+#define STRATA_CB_FABRIC_RAR_V2_ONES 0
+#endif
+#ifndef STRATA_CB_FABRIC_RAR_V2_GAMMA
+#define STRATA_CB_FABRIC_RAR_V2_GAMMA 0
+#endif
+
 // bh_reduce_add_rmsnorm_reader.cpp
 #ifndef STRATA_CB_RAR_OWN
 #define STRATA_CB_RAR_OWN 0

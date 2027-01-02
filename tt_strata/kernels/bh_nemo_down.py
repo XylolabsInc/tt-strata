@@ -28,8 +28,14 @@ def _reduce(d, scales, y, program):
 
 
 def down(h, p, ids, y, *, fast_unpack, prefetch):
+    import os
     import ttnn
     from . import mckp_dispatch, strata_moe as sm
+    wu_bfp4 = os.environ.get("STRATA_WU_BFP4") == "1"
+    s3k_v3 = os.environ.get("STRATA_S3K_V3") == "1"
+    dst_fuse_q = os.environ.get("STRATA_DST_FUSE_Q") == "1"
+    code_trid = os.environ.get("STRATA_CODE_TRID") == "1"
+    c64 = wu_bfp4 and dst_fuse_q and os.environ.get("STRATA_COALESCE_64") == "1"
 
     dev = h.device()
     def stage(dtype):
@@ -66,14 +72,24 @@ def down(h, p, ids, y, *, fast_unpack, prefetch):
                 cp[c.x][c.y] = [col]
         else:
             depth = 2 if prefetch else 1
+            use_coalesce = fast_unpack and (wu_bfp4 or dst_fuse_q)
+            wu_pages = (64 if c64 else 32) if use_coalesce else 16
+            wu_spec = (ttnn.bfloat4_b, sm.BFP4_TB, wu_pages) if wu_bfp4 else (ttnn.bfloat8_b, sm.BFP8_TB, wu_pages)
+            code_pages = 12 if code_trid else 6 * depth
             specs.update({1: (bf, 2048, 56*depth), 3: (ttnn.bfloat4_b, 320, 8),
-                          4: (ttnn.uint32, 4096, 6*depth), 5: (ttnn.bfloat8_b, sm.BFP8_TB, 16),
+                          4: (ttnn.uint32, 4096, code_pages), 5: wu_spec,
                           6: (bf, 2048, depth),
                           10: (bf, 2048, 1), 11: (bf, 2048, 22)})
             defines = ("STRATA_DN_STAGE 1", *sm._DN_READ_BACKS)
             if prefetch:
                 defines += ("STRATA_DN_PREFETCH 1",)
-            reader = sm._prepend_defines(sm._source("strata_moe_dn.cpp", "STRATA_DN_READER"), defines)
+            if dst_fuse_q:
+                defines += ("STRATA_DST_FUSE_Q 1",)
+            if c64:
+                defines += ("STRATA_COALESCE_64 1",)
+            r_defs = defines + (("STRATA_CODE_TRID 1",) if code_trid else ())
+            c_defs = defines + (("STRATA_S3K_V3 1",) if s3k_v3 else ())
+            reader = sm._prepend_defines(sm._source("strata_moe_dn.cpp", "STRATA_DN_READER"), r_defs)
             writer = load_cpp("bh_dn_stage_writer.cpp")
             ct_r = [10, 56, 4, 1, 8, 0, 8, depth, 4096, 2, *access(h, ids, p["dn_meta"])]
             ct_w = access(d, scales)
@@ -83,8 +99,8 @@ def down(h, p, ids, y, *, fast_unpack, prefetch):
                 rd[c.x][c.y] = [*src, bank, col, 1, 6, bank & 3, half]
                 wr[c.x][c.y] = [*addrs, index + half*240]
                 cp[c.x][c.y] = [col]
-        compute = sm._prepend_defines(sm._source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"), defines)
-        mode = mckp_dispatch.FAST_UNPACK if fast_unpack and not reduce else mckp_dispatch.STOCK
+        compute = sm._prepend_defines(sm._source("strata_moe_dn.cpp", "STRATA_DN_COMPUTE"), defines if reduce else c_defs)
+        mode = (mckp_dispatch.FAST_PAIRED if (wu_bfp4 or dst_fuse_q) else mckp_dispatch.FAST_UNPACK) if fast_unpack and not reduce else mckp_dispatch.STOCK
         compute = mckp_dispatch.compute_source(compute, mode)
         ct_c = mckp_dispatch.compute_args([10, 56, 4], mode)
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=sm._moe_fidelity(),

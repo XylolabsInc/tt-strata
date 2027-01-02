@@ -701,7 +701,7 @@ class BlackholeKDA:
                     ], dim=0).contiguous())
                 kda_fmt = os.environ.get("STRATA_KDA_FMT", "").strip().lower() or fmt
                 self.kda_qkv_fmt = kda_fmt
-                use_fl_qkv = (kda_fmt == "bfp4" and in_dim >= 4096)
+                use_fl_qkv = (kda_fmt == "bfp4" and in_dim >= 4096) or (os.environ.get("STRATA_FL_MODE", "opt") == "all")
                 self.w_qkvfgb = tp4.sharded_col_ranks(dev, ranks, kda_fmt, self.chips, force_stock=(not use_fl_qkv))
                 self.w_b = None
             else:
@@ -1973,7 +1973,18 @@ class BlackholeSinkhornMHC:
 
     def gather_inject_reduce4(self, hyper_4xh, y_local, post_4x1, comb_t_4x4, *, pack_row=False, already_packed=False):
         """Consume one partial row per rank and fold the reduction into mHC."""
+        import os as _os, ttnn
         from tt_strata.kernels import strata_moe as sm
+        if _os.environ.get("STRATA_FABRIC_MHC_INJECT") == "1" and self.chips == 4:
+            from tt_strata.kernels import bh_fast_aux as fa, bh_fabric_reduce4 as fab
+            y_pk = y_local
+            if not already_packed:
+                y_pk = fa.pack_decode_row(y_local)
+                ttnn.deallocate(y_local)
+            imc = ttnn.L1_MEMORY_CONFIG if _os.environ.get("STRATA_MHC_L1", "0") == "1" else None
+            out = fab.fabric_mhc_inject_reduce4(hyper_4xh, y_pk, post_4x1, comb_t_4x4, cores=32, memory_config=imc)
+            ttnn.deallocate(hyper_4xh); ttnn.deallocate(y_pk); ttnn.deallocate(post_4x1); ttnn.deallocate(comb_t_4x4)
+            return out
 
         mc = sm.ccl_mem_cfg()
         if pack_row:

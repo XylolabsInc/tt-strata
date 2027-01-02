@@ -112,6 +112,13 @@ ORDERED_SENDS = {
         noc_async_write(dst, oa, BF_TILE);
         """,
     ),
+    "bh_fabric_rar_v2_writer.cpp": (
+        """
+        strata::store_done(dr + 7u);
+        const uint64_t oa = next_l1_addr(out_addr, bank, boff);
+        noc_async_write(dst, oa, BF_TILE);
+        """,
+    ),
     "bh_sinkhorn_mhc_batch.cpp": (
         """
         strata::store_done(out_l1 + 23u * BF16_TILE + 1024u + 15u * 32u);
@@ -214,6 +221,38 @@ EXCEPTIONS = {
             "noc_semaphore_set(sem,0u)",
             "noc_semaphore_set(gsem,0u)",
             "noc_semaphore_set(lsem,0u)",
+        )),
+    ),
+    "bh_fabric_mhc_inject_reader.cpp": (
+        ("Remote fabric writes arrived before the semaphore wait returned.", (
+            "noc_semaphore_inc(get_noc_addr(xy>>16,xy&0xFFFFu,wake_sem),1u)",
+        )),
+        ("A local semaphore reset after the wait; the store_done after it orders the reset.", (
+            "noc_semaphore_set(gsem,0u)",
+            "noc_semaphore_set(lsem,0u)",
+        )),
+    ),
+    "bh_fabric_rar_v2_reader.cpp": (
+        ("Remote fabric writes arrived before the semaphore wait returned.", (
+            "noc_semaphore_inc(get_noc_addr(xy>>16,xy&0xFFFFu,wake_sem),1u)",
+        )),
+        ("A local semaphore reset after the wait; the store_done after it orders the reset.", (
+            "noc_semaphore_set(gsem,0u)",
+            "noc_semaphore_set(lsem,0u)",
+        )),
+    ),
+    "bh_fabric_reduce4.cpp": (
+        (NOC_READ, (
+            "noc_async_write_page(my_rank*np_tiles+t0+t,y_acc,my_dst+t*BF_TILE)",
+            "noc_async_write_page(r*np_tiles+t0+t,y_acc,src+t*BF_TILE)",
+            "noc_async_write_page(k0+i,y_acc,wscr+i*BF_TILE)",
+        )),
+        (PACKER, (
+            "noc_async_write_page(t0+t,y_acc,src+t*BF_TILE)",
+        )),
+        ("A local semaphore reset after the wait; the store_done after it orders the reset.", (
+            "noc_semaphore_set(sem_ptr,0u)",
+            "noc_semaphore_set(sem_ptr,0u)",
         )),
     ),
     "bh_nemo_wide_writer.cpp": ((PACKER, ("noc_async_write(src,dst,32)", "noc_async_write(src+512,dst+512,32)")),),

@@ -43,6 +43,12 @@ constexpr uint32_t cb_w4b = 13;
 constexpr uint32_t cb_w2b = 14;
 constexpr uint32_t cb_wscr = 15;
 constexpr uint32_t cb_out = 16;
+#ifdef STRATA_GLIM_DN_DUAL_NOC
+constexpr uint32_t cb_wu2 = 19;
+#endif
+#ifdef STRATA_CODE_DUAL_NOC
+constexpr uint32_t cb_code2 = 20;
+#endif
 #if defined(STRATA_DN_SPLIT)
 constexpr uint32_t cb_part = 18;
 // Bit c is set if the pack holds experts in codec c. A loop that leaves the other codecs out here
@@ -62,8 +68,12 @@ constexpr bool dn_routed(uint32_t c) {
     defined(STRATA_DN_SPLIT) || defined(STRATA_PAIR_DN_CODES) || defined(STRATA_GLIM_DOWN_PACK))
 #include "strata_store_done.h"
 #endif
+#if defined(STRATA_CODE_TRID) && (defined(STRATA_DN_READER) || (defined(STRATA_DN_WRITER) && defined(STRATA_CODE_DUAL_NOC)))
+#include "strata_store_done.h"
+#include "strata_code_pipe.h"
+#endif
 
-#if defined(STRATA_GLIM_DUAL_NOC) && defined(STRATA_DN_WRITER)
+#if defined(STRATA_GLIM_DUAL_NOC) && (defined(STRATA_DN_WRITER) || (defined(STRATA_DN_READER) && defined(STRATA_GLIM_DN_DUAL_NOC)))
 #include "glimmer_weight_stream.h"
 #endif
 
@@ -557,6 +567,17 @@ void kernel_main() {
         cb_push_back(cb_x, 1);
     }
 
+#if defined(STRATA_CODE_TRID)
+#if defined(STRATA_PAIR_DN_CODES)
+    StrataCodePipe<cb_code, 6u, U32_TILE, true> code_pipe;
+#else
+    StrataCodePipe<cb_code, 3u, U32_TILE, false> code_pipe;
+#endif
+    code_pipe.init();
+#endif
+#if defined(STRATA_GLIM_DN_DUAL_NOC)
+    GlimmerWeights<48, cb_wu2> weights_r;
+#endif
     const uint32_t w4_base = get_write_ptr(cb_w4);
     const uint32_t w4_lim = w4_base + W2_PAGES * BFP4_TB;
     const uint32_t ntiles = KW * ncols;
@@ -633,6 +654,9 @@ void kernel_main() {
             }
             noc_async_read_set_trid(0);
         } else {
+#if defined(STRATA_GLIM_DN_DUAL_NOC)
+            noc_async_read_set_trid(3);
+#endif
             cb_reserve_back(cb_xs, IT);
             const uint32_t xs_ptr = get_write_ptr(cb_xs);
             for (uint32_t kt = 0; kt < IT; ++kt) {
@@ -725,7 +749,11 @@ void kernel_main() {
                 }
                 noc_async_read_set_trid(0);
             } else {
+#if defined(STRATA_GLIM_DN_DUAL_NOC)
+                noc_async_read_barrier_with_trid(3);
+#else
                 noc_async_read_barrier();
+#endif
                 cb_push_back(cb_xs, IT);
                 if constexpr (R_ACT < 32u) {
                     smdn::unpack_compact_scales(scale_stg_l1, s_dst, ncols, R_ACT);
@@ -737,7 +765,14 @@ void kernel_main() {
 #endif
 #if defined(STRATA_GLIM_NATIVE)
                 if (codec == CODEC_S2K || codec == CODEC_S3K) {
-#if !defined(STRATA_GLIM_DUAL_NOC)
+#if defined(STRATA_GLIM_DN_DUAL_NOC)
+                    static_assert(IT == 40 && GT == 2);
+                    for (uint32_t c = 0; c < ncols; c += 2u) {
+                        const uint32_t src = wbase + (col_in_bank + c) * IT * BFP4_TB;
+                        smdn::read_dram_chunked(bank, src, weights_r.begin(), IT * BFP4_TB, vc);
+                        weights_r.end();
+                    }
+#elif !defined(STRATA_GLIM_DUAL_NOC)
                     static_assert(IT == 40 && GT == 2);
                     for (uint32_t c = 0; c < ncols; ++c) {
                         for (uint32_t k = 0; k < IT; k += 16u) {
@@ -755,49 +790,86 @@ void kernel_main() {
                 } else
 #endif
                 if (codec == CODEC_S2K) {
+#ifdef STRATA_CODE_DUAL_NOC
+                    for (uint32_t c = 0; c < ncols; c += 2u) {
+#else
                     for (uint32_t c = 0; c < ncols; ++c) {
+#endif
                         const uint32_t gc = col_in_bank + c;
 #ifdef STRATA_PAIR_DN_CODES
                         for (uint32_t q = 0; q < N_FULL16; q += 2u) {
+#if defined(STRATA_CODE_TRID)
+                            const uint32_t dst = code_pipe.begin();
+#else
                             cb_reserve_back(cb_code, 6);
                             const uint32_t dst = get_write_ptr(cb_code);
+#endif
                             const uint32_t src = wbase + (q * bank_cols + gc) * U32_TILE;
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, U32_TILE, noc_index, vc);
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, src + bank_cols * U32_TILE),
                                            dst + 3u * U32_TILE, U32_TILE, noc_index, vc);
+#if defined(STRATA_CODE_TRID)
+                            code_pipe.end(dst + 3u * U32_TILE);
+#else
                             noc_async_read_barrier();
                             strata::store_done(dst + 3u * U32_TILE);
                             cb_push_back(cb_code, 6);
+#endif
                         }
 #else
                         for (uint32_t q = 0; q < N_FULL16; ++q) {
+#if defined(STRATA_CODE_TRID)
+                            const uint32_t dst = code_pipe.begin();
+                            const uint32_t src = wbase + (q * bank_cols + gc) * U32_TILE;
+                            noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, U32_TILE, noc_index, vc);
+                            code_pipe.end();
+#else
                             cb_reserve_back(cb_code, 3);
                             const uint32_t src = wbase + (q * bank_cols + gc) * U32_TILE;
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), get_write_ptr(cb_code), U32_TILE, noc_index, vc);
                             noc_async_read_barrier();
                             cb_push_back(cb_code, 3);
+#endif
                         }
                         if constexpr (REM16 > 0u) {
+#if defined(STRATA_CODE_TRID)
+                            const uint32_t dst = code_pipe.begin();
+                            const uint32_t src = lo_tail_base + (gc / C_PER_LO) * U32_TILE;
+                            noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, U32_TILE, noc_index, vc);
+                            code_pipe.end();
+#else
                             cb_reserve_back(cb_code, 3);
                             const uint32_t src = lo_tail_base + (gc / C_PER_LO) * U32_TILE;
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), get_write_ptr(cb_code), U32_TILE, noc_index, vc);
                             noc_async_read_barrier();
                             cb_push_back(cb_code, 3);
+#endif
                         }
 #endif
                     }
+#if defined(STRATA_CODE_TRID)
+                    code_pipe.finish();
+#endif
                 } else if (codec == CODEC_S3K) {
                     const uint32_t hbase = dn_addr + s_hoff[s];
 #ifndef STRATA_PAIR_DN_CODES
                     const uint32_t h_half_base = hbase + N_FULL32 * bank_cols * U32_TILE;
                     const uint32_t h_tail_base = h_half_base + (HAS_HALF16 ? ((bank_cols + 1u) / 2u) : 0u) * U32_TILE;
 #endif
+#ifdef STRATA_CODE_DUAL_NOC
+                    for (uint32_t c = 0; c < ncols; c += 2u) {
+#else
                     for (uint32_t c = 0; c < ncols; ++c) {
+#endif
                         const uint32_t gc = col_in_bank + c;
 #ifdef STRATA_PAIR_DN_CODES
                         for (uint32_t h = 0; h < N_FULL32; h += 2u) {
+#if defined(STRATA_CODE_TRID)
+                            const uint32_t dst = code_pipe.begin();
+#else
                             cb_reserve_back(cb_code, 6);
                             const uint32_t dst = get_write_ptr(cb_code);
+#endif
                             for (uint32_t p = 0; p < 2u; ++p) {
                                 const uint32_t hp = h + p;
                                 const uint32_t at = dst + 3u * p * U32_TILE;
@@ -808,43 +880,77 @@ void kernel_main() {
                                 noc_async_read(get_noc_addr_from_bank_id<true>(bank, lo + bank_cols * U32_TILE),
                                                at + 2u * U32_TILE, U32_TILE, noc_index, vc);
                             }
+#if defined(STRATA_CODE_TRID)
+                            code_pipe.end(dst + 5u * U32_TILE);
+#else
                             noc_async_read_barrier();
                             strata::store_done(dst + 5u * U32_TILE);
                             cb_push_back(cb_code, 6);
+#endif
                         }
 #else
                         for (uint32_t h = 0; h < N_FULL32; ++h) {
+#if defined(STRATA_CODE_TRID)
+                            const uint32_t dst = code_pipe.begin();
+#else
                             cb_reserve_back(cb_code, 3);
                             const uint32_t dst = get_write_ptr(cb_code);
+#endif
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, hbase + (h * bank_cols + gc) * U32_TILE), dst, U32_TILE, noc_index, vc);
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h) * bank_cols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h + 1u) * bank_cols + gc) * U32_TILE), dst + 2u * U32_TILE, U32_TILE, noc_index, vc);
+#if defined(STRATA_CODE_TRID)
+                            code_pipe.end();
+#else
                             noc_async_read_barrier();
                             cb_push_back(cb_code, 3);
+#endif
                         }
                         if constexpr (HAS_HALF16) {
                             const uint32_t q_odd = 2u * N_FULL32;
+#if defined(STRATA_CODE_TRID)
+                            const uint32_t dst = code_pipe.begin();
+#else
                             cb_reserve_back(cb_code, 3);
                             const uint32_t dst = get_write_ptr(cb_code);
+#endif
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, h_half_base + (gc >> 1) * U32_TILE), dst, U32_TILE, noc_index, vc);
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + (q_odd * bank_cols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+#if defined(STRATA_CODE_TRID)
+                            code_pipe.end();
+#else
                             noc_async_read_barrier();
                             cb_push_back(cb_code, 3);
+#endif
                         }
                         if constexpr (REM16 > 0u) {
+#if defined(STRATA_CODE_TRID)
+                            const uint32_t dst = code_pipe.begin();
+#else
                             cb_reserve_back(cb_code, 3);
                             const uint32_t dst = get_write_ptr(cb_code);
+#endif
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, h_tail_base + (gc / C_PER_HI) * U32_TILE), dst, U32_TILE, noc_index, vc);
                             noc_async_read(get_noc_addr_from_bank_id<true>(bank, lo_tail_base + (gc / C_PER_LO) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+#if defined(STRATA_CODE_TRID)
+                            code_pipe.end();
+#else
                             noc_async_read_barrier();
                             cb_push_back(cb_code, 3);
+#endif
                         }
 #endif
                     }
+#if defined(STRATA_CODE_TRID)
+                    code_pipe.finish();
+#endif
                 }
             }
         }
     }
+#if defined(STRATA_GLIM_DN_DUAL_NOC)
+    weights_r.finish();
+#endif
 }
 
 // ============================================================================
@@ -869,6 +975,14 @@ void kernel_main() {
 
     constexpr uint32_t NCH = IT / KW;
     constexpr uint32_t M = NCH / 2u;
+#ifdef STRATA_CODE_DUAL_NOC
+    constexpr uint32_t N_FULL16 = IT / 16u;
+    constexpr uint32_t REM16 = IT % 16u;
+    constexpr uint32_t N_FULL32 = IT / 32u;
+    constexpr bool HAS_HALF16 = (N_FULL16 & 1u) != 0u;
+    constexpr uint32_t C_PER_LO = (REM16 > 0u) ? (16u / REM16) : 1u;
+    constexpr uint32_t C_PER_HI = (REM16 > 0u) ? (32u / REM16) : 1u;
+#endif
 
     uint32_t a = 0;
     const uint32_t y_addr = get_arg_val<uint32_t>(a++);
@@ -886,6 +1000,8 @@ void kernel_main() {
     const uint32_t split_cnt = get_arg_val<uint32_t>(a++);
     const uint32_t recv_xy = get_arg_val<uint32_t>(a++);
     const bool orig_match = smdn::is_orig_slice_match(col_in_bank, ncols, bank_cols, ORIG_CPB);
+#elif defined(STRATA_CODE_DUAL_NOC)
+    const uint32_t bank_cols = get_arg_val<uint32_t>(a++);
 #endif
 
     const auto y_acc = TensorAccessor(y_args, y_addr, BF_TILE);
@@ -917,18 +1033,27 @@ void kernel_main() {
     noc_async_read_barrier();
 
     uint32_t s_codec[16], s_woff[16];
+#ifdef STRATA_CODE_DUAL_NOC
+    uint32_t s_hoff[16];
+#endif
     bool need_s15 = false, need_5trit = false;
 #if defined(STRATA_DN_SPLIT)
     for (uint32_t s = 0; s < K; ++s) {
         if (s_eid[s] == 0xFFFFu) {
             s_codec[s] = CODEC_SKIP;
             s_woff[s] = 0u;
+#ifdef STRATA_CODE_DUAL_NOC
+            s_hoff[s] = 0u;
+#endif
             continue;
         }
         const volatile tt_l1_ptr uint32_t* m =
             reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta_l1 + s * 64u);
         s_codec[s] = m[0];
         s_woff[s] = m[1];
+#ifdef STRATA_CODE_DUAL_NOC
+        s_hoff[s] = m[3];
+#endif
     }
     smdn::assign_expert_split(s_codec, K, split_id, split_cnt);
     for (uint32_t s = 0; s < K; ++s) {
@@ -941,12 +1066,18 @@ void kernel_main() {
         if (s_eid[s] == 0xFFFFu) {
             s_codec[s] = CODEC_SKIP;
             s_woff[s] = 0u;
+#ifdef STRATA_CODE_DUAL_NOC
+            s_hoff[s] = 0u;
+#endif
             continue;
         }
         const volatile tt_l1_ptr uint32_t* m =
             reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta_l1 + s * 64u);
         s_codec[s] = m[0];
         s_woff[s] = m[1];
+#ifdef STRATA_CODE_DUAL_NOC
+        s_hoff[s] = m[3];
+#endif
         if (m[0] == CODEC_S15 || m[0] == CODEC_S15_5TRIT) need_s15 = true;
         if (m[0] == CODEC_S15_5TRIT) need_5trit = true;
     }
@@ -966,7 +1097,11 @@ void kernel_main() {
     GlimmerWeights<48> weights;
     for (uint32_t s = 0; s < K; ++s) {
         if (s_codec[s] == CODEC_SKIP) continue;
-        for (uint32_t c = 0; c < ncols; ++c) {
+#if defined(STRATA_GLIM_DN_DUAL_NOC)
+        for (uint32_t c = 1u; c < ncols; c += 2u) {
+#else
+        for (uint32_t c = 0u; c < ncols; ++c) {
+#endif
             const uint32_t src = dn_addr + s_woff[s] + (col_in_bank + c) * IT * BFP4_TB;
             smdn::read_dram_chunked(bank, src, weights.begin(), IT * BFP4_TB, vc);
             weights.end();
@@ -978,6 +1113,14 @@ void kernel_main() {
     const uint32_t w4b_lim = w4b_base + W2_PAGES * BFP4_TB;
     const uint32_t ntiles = KW * ncols;
     const uint32_t stages[2] = {stage0_l1, stage1_l1};
+#ifdef STRATA_CODE_DUAL_NOC
+#if defined(STRATA_PAIR_DN_CODES)
+    StrataCodePipe<cb_code2, 6u, U32_TILE, true> code_pipe2;
+#else
+    StrataCodePipe<cb_code2, 3u, U32_TILE, false> code_pipe2;
+#endif
+    code_pipe2.init();
+#endif
     for (uint32_t s = 0; s < K; ++s) {
         const uint32_t codec = s_codec[s];
 #if defined(STRATA_DN_SPLIT)
@@ -1092,6 +1235,87 @@ void kernel_main() {
                 cb_push_back(cb_w2b, ntiles);
             }
             noc_async_read_set_trid(0);
+#ifdef STRATA_CODE_DUAL_NOC
+        } else if (codec == CODEC_S2K) {
+#ifndef STRATA_PAIR_DN_CODES
+            const uint32_t lo_tail_base = wbase + N_FULL16 * bank_cols * U32_TILE;
+#endif
+            for (uint32_t c = 1; c < ncols; c += 2u) {
+                const uint32_t gc = col_in_bank + c;
+#ifdef STRATA_PAIR_DN_CODES
+                for (uint32_t q = 0; q < N_FULL16; q += 2u) {
+                    const uint32_t dst = code_pipe2.begin();
+                    const uint32_t src = wbase + (q * bank_cols + gc) * U32_TILE;
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, U32_TILE, noc_index, vc);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, src + bank_cols * U32_TILE),
+                                   dst + 3u * U32_TILE, U32_TILE, noc_index, vc);
+                    code_pipe2.end(dst + 3u * U32_TILE);
+                }
+#else
+                for (uint32_t q = 0; q < N_FULL16; ++q) {
+                    const uint32_t dst = code_pipe2.begin();
+                    const uint32_t src = wbase + (q * bank_cols + gc) * U32_TILE;
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, U32_TILE, noc_index, vc);
+                    code_pipe2.end();
+                }
+                if constexpr (REM16 > 0u) {
+                    const uint32_t dst = code_pipe2.begin();
+                    const uint32_t src = lo_tail_base + (gc / C_PER_LO) * U32_TILE;
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, U32_TILE, noc_index, vc);
+                    code_pipe2.end();
+                }
+#endif
+            }
+            code_pipe2.finish();
+        } else if (codec == CODEC_S3K) {
+            const uint32_t hbase = dn_addr + s_hoff[s];
+#ifndef STRATA_PAIR_DN_CODES
+            const uint32_t lo_tail_base = wbase + N_FULL16 * bank_cols * U32_TILE;
+            const uint32_t h_half_base = hbase + N_FULL32 * bank_cols * U32_TILE;
+            const uint32_t h_tail_base = h_half_base + (HAS_HALF16 ? ((bank_cols + 1u) / 2u) : 0u) * U32_TILE;
+#endif
+            for (uint32_t c = 1; c < ncols; c += 2u) {
+                const uint32_t gc = col_in_bank + c;
+#ifdef STRATA_PAIR_DN_CODES
+                for (uint32_t h = 0; h < N_FULL32; h += 2u) {
+                    const uint32_t dst = code_pipe2.begin();
+                    for (uint32_t p = 0; p < 2u; ++p) {
+                        const uint32_t hp = h + p;
+                        const uint32_t at = dst + 3u * p * U32_TILE;
+                        const uint32_t hi = hbase + (hp * bank_cols + gc) * U32_TILE;
+                        const uint32_t lo = wbase + (2u * hp * bank_cols + gc) * U32_TILE;
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, hi), at, U32_TILE, noc_index, vc);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, lo), at + U32_TILE, U32_TILE, noc_index, vc);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank, lo + bank_cols * U32_TILE),
+                                       at + 2u * U32_TILE, U32_TILE, noc_index, vc);
+                    }
+                    code_pipe2.end(dst + 5u * U32_TILE);
+                }
+#else
+                for (uint32_t h = 0; h < N_FULL32; ++h) {
+                    const uint32_t dst = code_pipe2.begin();
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, hbase + (h * bank_cols + gc) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h) * bank_cols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + ((2u * h + 1u) * bank_cols + gc) * U32_TILE), dst + 2u * U32_TILE, U32_TILE, noc_index, vc);
+                    code_pipe2.end();
+                }
+                if constexpr (HAS_HALF16) {
+                    const uint32_t q_odd = 2u * N_FULL32;
+                    const uint32_t dst = code_pipe2.begin();
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, h_half_base + (gc >> 1) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, wbase + (q_odd * bank_cols + gc) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+                    code_pipe2.end();
+                }
+                if constexpr (REM16 > 0u) {
+                    const uint32_t dst = code_pipe2.begin();
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, h_tail_base + (gc / C_PER_HI) * U32_TILE), dst, U32_TILE, noc_index, vc);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, lo_tail_base + (gc / C_PER_LO) * U32_TILE), dst + U32_TILE, U32_TILE, noc_index, vc);
+                    code_pipe2.end();
+                }
+#endif
+            }
+            code_pipe2.finish();
+#endif
         }
     }
 
@@ -1399,6 +1623,101 @@ inline void smdn_s2k_pass_fast8() {
 }
 
 // Fast 8-tile in-place DST unpack for S3_K (decode: DST[0]=lo -> LReg[4], DST[1]=hi -> LReg[3]).
+#if defined(STRATA_S3K_V3)
+template <int K0, int H0>
+inline void smdn_s3k_pass_fast8() {
+    TTI_SFPLOADI(5, 0, 0x4000);  // +2.0
+    TTI_SFPLOADI(6, 0, 0xC0E0);  // -7.0
+    TTI_SFPLOADI(7, sfpi::SFPLOADI_MOD0_USHORT, 4);  // 0b100 mask for hi << 2
+    constexpr int slo0 = 30 - 2 * (K0 + 0), shi0 = 31 - (H0 + 0);
+    constexpr int slo1 = 30 - 2 * (K0 + 1), shi1 = 31 - (H0 + 1);
+    constexpr int slo2 = 30 - 2 * (K0 + 2), shi2 = 31 - (H0 + 2);
+    constexpr int slo3 = 30 - 2 * (K0 + 3), shi3 = 31 - (H0 + 3);
+    constexpr int slo4 = 30 - 2 * (K0 + 4), shi4 = 31 - (H0 + 4);
+    constexpr int slo5 = 30 - 2 * (K0 + 5), shi5 = 31 - (H0 + 5);
+    constexpr int slo6 = 30 - 2 * (K0 + 6), shi6 = 31 - (H0 + 6);
+    constexpr int slo7 = 30 - 2 * (K0 + 7), shi7 = 31 - (H0 + 7);
+#pragma GCC unroll 0
+    for (int it = 0; it < 8; ++it) {
+        TTI_SFPLOAD(4, 4, ADDR_MOD_7, 0);
+        TTI_SFPLOAD(3, 4, ADDR_MOD_7, 64);
+        TTI_SFPSHFT(slo2, 4, 0, 5);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPSHFT(shi2, 3, 2, 5);
+        TTI_SFPSHFT((-29) & 0xFFF, 2, 2, 1);
+        TTI_SFPAND(0, 7, 2, 0);
+        TTI_SFPOR(0, 2, 0, 0);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(slo3, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 2);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPSHFT(shi3, 3, 2, 5);
+        TTI_SFPSHFT((-29) & 0xFFF, 2, 2, 1);
+        TTI_SFPAND(0, 7, 2, 0);
+        TTI_SFPOR(0, 2, 0, 0);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(slo4, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 3);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPSHFT(shi4, 3, 2, 5);
+        TTI_SFPSHFT((-29) & 0xFFF, 2, 2, 1);
+        TTI_SFPAND(0, 7, 2, 0);
+        TTI_SFPOR(0, 2, 0, 0);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(slo5, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 4);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPSHFT(shi5, 3, 2, 5);
+        TTI_SFPSHFT((-29) & 0xFFF, 2, 2, 1);
+        TTI_SFPAND(0, 7, 2, 0);
+        TTI_SFPOR(0, 2, 0, 0);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(slo6, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 5);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPSHFT(shi6, 3, 2, 5);
+        TTI_SFPSHFT((-29) & 0xFFF, 2, 2, 1);
+        TTI_SFPAND(0, 7, 2, 0);
+        TTI_SFPOR(0, 2, 0, 0);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(slo7, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 6);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPSHFT(shi7, 3, 2, 5);
+        TTI_SFPSHFT((-29) & 0xFFF, 2, 2, 1);
+        TTI_SFPAND(0, 7, 2, 0);
+        TTI_SFPOR(0, 2, 0, 0);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(slo0, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 7);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPSHFT(shi0, 3, 2, 5);
+        TTI_SFPSHFT((-29) & 0xFFF, 2, 2, 1);
+        TTI_SFPAND(0, 7, 2, 0);
+        TTI_SFPOR(0, 2, 0, 0);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPSHFT(slo1, 4, 0, 5);
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 0);
+        TTI_SFPSHFT((-30) & 0xFFF, 0, 0, 1);
+        TTI_SFPSHFT(shi1, 3, 2, 5);
+        TTI_SFPSHFT((-29) & 0xFFF, 2, 2, 1);
+        TTI_SFPAND(0, 7, 2, 0);
+        TTI_SFPOR(0, 2, 0, 0);
+        TTI_SFPCAST(0, 0, 0);
+        TTI_SFPMAD(0, 5, 6, 1, 0);
+        TTI_SFPNOP;
+        TTI_SFPSTORE(1, 3, ADDR_MOD_7, 64 * 1);
+        sfpi::dst_reg++;
+    }
+}
+#else
 template <int K0, int H0>
 inline void smdn_s3k_pass_fast8() {
     TTI_SFPLOADI(5, 0, 0x4000);  // +2.0
@@ -1500,6 +1819,7 @@ inline void smdn_s3k_pass_fast8() {
         sfpi::dst_reg++;
     }
 }
+#endif
 
 // Fast 4-tile unpack for REM16==4 tail (unrolling is disabled to limit the code footprint).
 template <int K0>
@@ -1639,13 +1959,13 @@ ALWI void run_s2k_fast4() { MATH((run_s2k_fast4_math<K0>())); }
 template <int K0, int H0>
 ALWI void run_s3k_fast4() { MATH((run_s3k_fast4_math<K0, H0>())); }
 
-ALWI void unpack_s2k_16() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s2k_16(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
 
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k<0, 6>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 6);
@@ -1655,7 +1975,7 @@ ALWI void unpack_s2k_16() {
     cb_push_back(cb_wu, 6);
 
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k<6, 6>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 6);
@@ -1665,7 +1985,7 @@ ALWI void unpack_s2k_16() {
     cb_push_back(cb_wu, 6);
 
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k<12, 4>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 4);
@@ -1677,12 +1997,12 @@ ALWI void unpack_s2k_16() {
 
 // Tail unpacks ALWAYS push 16 pages to cb_wu so rd_ptr/wr_ptr stay aligned at 0!
 template <int K0>
-ALWI void unpack_s2k_4() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s2k_4(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k<K0, 4>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 16);
@@ -1693,12 +2013,12 @@ ALWI void unpack_s2k_4() {
 }
 
 template <int K0>
-ALWI void unpack_s2k_8() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s2k_8(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k<K0, 6>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 6);
@@ -1708,7 +2028,7 @@ ALWI void unpack_s2k_8() {
     cb_push_back(cb_wu, 6);
 
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k<K0 + 6, 2>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 10);
@@ -1719,14 +2039,14 @@ ALWI void unpack_s2k_8() {
 }
 
 template <int H_BASE>
-ALWI void unpack_s3k_16(uint32_t lo_idx) {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s3k_16(uint32_t lo_idx, uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
 
     tile_regs_acquire();
-    copy_tile(cb_code, lo_idx, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, lo_idx, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k<0, H_BASE + 0, 6>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 6);
@@ -1736,8 +2056,8 @@ ALWI void unpack_s3k_16(uint32_t lo_idx) {
     cb_push_back(cb_wu, 6);
 
     tile_regs_acquire();
-    copy_tile(cb_code, lo_idx, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, lo_idx, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k<6, H_BASE + 6, 6>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 6);
@@ -1747,8 +2067,8 @@ ALWI void unpack_s3k_16(uint32_t lo_idx) {
     cb_push_back(cb_wu, 6);
 
     tile_regs_acquire();
-    copy_tile(cb_code, lo_idx, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, lo_idx, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k<12, H_BASE + 12, 4>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 4);
@@ -1759,13 +2079,13 @@ ALWI void unpack_s3k_16(uint32_t lo_idx) {
 }
 
 template <int K0, int H0>
-ALWI void unpack_s3k_4() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s3k_4(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
     tile_regs_acquire();
-    copy_tile(cb_code, 1, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, 1, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k<K0, H0, 4>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 16);
@@ -1776,13 +2096,13 @@ ALWI void unpack_s3k_4() {
 }
 
 template <int K0, int H0>
-ALWI void unpack_s3k_8() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s3k_8(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
     tile_regs_acquire();
-    copy_tile(cb_code, 1, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, 1, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k<K0, H0, 6>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 6);
@@ -1792,8 +2112,8 @@ ALWI void unpack_s3k_8() {
     cb_push_back(cb_wu, 6);
 
     tile_regs_acquire();
-    copy_tile(cb_code, 1, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, 1, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k<K0 + 6, H0 + 6, 2>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 10);
@@ -1803,9 +2123,9 @@ ALWI void unpack_s3k_8() {
     cb_push_back(cb_wu, 10);
 }
 
-static __attribute__((noinline)) void unpack_s2k_16_body_fast() {
+static __attribute__((noinline)) void unpack_s2k_16_body_fast(uint32_t code_cb = cb_code) {
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k_fast8<0>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 8);
@@ -1815,7 +2135,7 @@ static __attribute__((noinline)) void unpack_s2k_16_body_fast() {
     cb_push_back(cb_wu, 8);
 
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k_fast8<8>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 8);
@@ -1825,20 +2145,20 @@ static __attribute__((noinline)) void unpack_s2k_16_body_fast() {
     cb_push_back(cb_wu, 8);
 }
 
-ALWI void unpack_s2k_16_fast() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s2k_16_fast(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
-    unpack_s2k_16_body_fast();
+    sm_ops::copy_init(code_cb);
+    unpack_s2k_16_body_fast(code_cb);
 }
 
 template <int K0>
-ALWI void unpack_s2k_4_fast() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s2k_4_fast(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k_fast4<K0>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 16);
@@ -1849,12 +2169,12 @@ ALWI void unpack_s2k_4_fast() {
 }
 
 template <int K0>
-ALWI void unpack_s2k_8_fast() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s2k_8_fast(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
     tile_regs_acquire();
-    copy_tile(cb_code, 0, 0);
+    copy_tile(code_cb, 0, 0);
     run_s2k_fast8<K0>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 16);
@@ -1865,10 +2185,10 @@ ALWI void unpack_s2k_8_fast() {
 }
 
 template <int H_BASE>
-static __attribute__((noinline)) void unpack_s3k_16_body_fast(uint32_t lo_idx) {
+static __attribute__((noinline)) void unpack_s3k_16_body_fast(uint32_t lo_idx, uint32_t code_cb = cb_code) {
     tile_regs_acquire();
-    copy_tile(cb_code, lo_idx, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, lo_idx, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k_fast8<0, H_BASE + 0>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 8);
@@ -1878,8 +2198,8 @@ static __attribute__((noinline)) void unpack_s3k_16_body_fast(uint32_t lo_idx) {
     cb_push_back(cb_wu, 8);
 
     tile_regs_acquire();
-    copy_tile(cb_code, lo_idx, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, lo_idx, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k_fast8<8, H_BASE + 8>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 8);
@@ -1890,21 +2210,21 @@ static __attribute__((noinline)) void unpack_s3k_16_body_fast(uint32_t lo_idx) {
 }
 
 template <int H_BASE>
-ALWI void unpack_s3k_16_fast(uint32_t lo_idx) {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s3k_16_fast(uint32_t lo_idx, uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
-    unpack_s3k_16_body_fast<H_BASE>(lo_idx);
+    sm_ops::copy_init(code_cb);
+    unpack_s3k_16_body_fast<H_BASE>(lo_idx, code_cb);
 }
 
 template <int K0, int H0>
-ALWI void unpack_s3k_4_fast() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s3k_4_fast(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
     tile_regs_acquire();
-    copy_tile(cb_code, 1, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, 1, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k_fast4<K0, H0>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 16);
@@ -1915,13 +2235,13 @@ ALWI void unpack_s3k_4_fast() {
 }
 
 template <int K0, int H0>
-ALWI void unpack_s3k_8_fast() {
-    reconfig_data_format_srca(cb_code);
+ALWI void unpack_s3k_8_fast(uint32_t code_cb = cb_code) {
+    reconfig_data_format_srca(code_cb);
     pack_reconfig_data_format(cb_wu);
-    sm_ops::copy_init(cb_code);
+    sm_ops::copy_init(code_cb);
     tile_regs_acquire();
-    copy_tile(cb_code, 1, 0);
-    copy_tile(cb_code, 0, 1);
+    copy_tile(code_cb, 1, 0);
+    copy_tile(code_cb, 0, 1);
     run_s3k_fast8<K0, H0>();
     tile_regs_commit();
     cb_reserve_back(cb_wu, 16);
@@ -1930,6 +2250,26 @@ ALWI void unpack_s3k_8_fast() {
     tile_regs_release();
     cb_push_back(cb_wu, 16);
 }
+
+#if defined(STRATA_DST_FUSE_Q)
+template <uint32_t IT>
+ALWI void matmul_wu_multi(uint32_t x_k0, uint32_t n_q, uint32_t c, bool acc) {
+    tile_regs_acquire();
+    for (uint32_t qi = 0; qi < n_q; ++qi) {
+        cb_wait_front(cb_wu, 16);
+        for (uint32_t k = 0; k < 16u; ++k) {
+            sm_ops::lofi_mm(cb_xs, cb_wu, x_k0 + qi * 16u + k, k, 1, IT);
+        }
+        sm_ops::pop(cb_wu, 16);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_l1_acc(acc ? 1 : 0);
+    pack_tile<true>(0, cb_d, c);
+    pack_reconfig_l1_acc(0);
+    tile_regs_release();
+}
+#endif
 
 template <uint32_t IT, uint32_t K_TILES>
 ALWI void matmul_wu(uint32_t x_k0, uint32_t c, bool acc) {
@@ -2091,11 +2431,89 @@ void kernel_main() {
             reconfig_data_format(cb_wu, cb_xs);
             pack_reconfig_data_format(cb_d);
             sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+#if defined(STRATA_GLIM_DN_DUAL_NOC)
+            uint32_t c = 0;
+            for (; c + 1u < ncols; c += 2u) {
+                tile_regs_acquire();
+                cb_wait_front(cb_wu2, 16);
+                cb_wait_front(cb_wu, 16);
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    sm_ops::lofi_mm_dst(cb_xs, cb_wu2, k, k, 0, 1, IT);
+                    sm_ops::lofi_mm_dst(cb_xs, cb_wu, k, k, 1, 1, IT);
+                }
+                sm_ops::pop(cb_wu2, 16);
+                sm_ops::pop(cb_wu, 16);
+                cb_wait_front(cb_wu2, 16);
+                cb_wait_front(cb_wu, 16);
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    sm_ops::lofi_mm_dst(cb_xs, cb_wu2, 16u + k, k, 0, 1, IT);
+                    sm_ops::lofi_mm_dst(cb_xs, cb_wu, 16u + k, k, 1, 1, IT);
+                }
+                sm_ops::pop(cb_wu2, 16);
+                sm_ops::pop(cb_wu, 16);
+                cb_wait_front(cb_wu2, 16);
+                cb_wait_front(cb_wu, 16);
+                for (uint32_t k = 0; k < 8u; ++k) {
+                    sm_ops::lofi_mm_dst(cb_xs, cb_wu2, 32u + k, k, 0, 1, IT);
+                    sm_ops::lofi_mm_dst(cb_xs, cb_wu, 32u + k, k, 1, 1, IT);
+                }
+                sm_ops::pop(cb_wu2, 16);
+                sm_ops::pop(cb_wu, 16);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_l1_acc(0);
+                pack_tile<true>(0, cb_d, c);
+                pack_tile<true>(1, cb_d, c + 1u);
+                tile_regs_release();
+            }
+            if (c < ncols) {
+                tile_regs_acquire();
+                cb_wait_front(cb_wu2, 16);
+                for (uint32_t k = 0; k < 16u; ++k) sm_ops::lofi_mm_dst(cb_xs, cb_wu2, k, k, 0, 1, IT);
+                sm_ops::pop(cb_wu2, 16);
+                cb_wait_front(cb_wu2, 16);
+                for (uint32_t k = 0; k < 16u; ++k) sm_ops::lofi_mm_dst(cb_xs, cb_wu2, 16u + k, k, 0, 1, IT);
+                sm_ops::pop(cb_wu2, 16);
+                cb_wait_front(cb_wu2, 16);
+                for (uint32_t k = 0; k < 8u; ++k) sm_ops::lofi_mm_dst(cb_xs, cb_wu2, 32u + k, k, 0, 1, IT);
+                sm_ops::pop(cb_wu2, 16);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_l1_acc(0);
+                pack_tile<true>(0, cb_d, c);
+                tile_regs_release();
+            }
+#else
             for (uint32_t c = 0; c < ncols; ++c) {
+#if defined(STRATA_DST_FUSE_Q)
+                tile_regs_acquire();
+                cb_wait_front(cb_wu, 16);
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    sm_ops::lofi_mm(cb_xs, cb_wu, k, k, 1, IT);
+                }
+                sm_ops::pop(cb_wu, 16);
+                cb_wait_front(cb_wu, 16);
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    sm_ops::lofi_mm(cb_xs, cb_wu, 16u + k, k, 1, IT);
+                }
+                sm_ops::pop(cb_wu, 16);
+                cb_wait_front(cb_wu, 16);
+                for (uint32_t k = 0; k < 8u; ++k) {
+                    sm_ops::lofi_mm(cb_xs, cb_wu, 32u + k, k, 1, IT);
+                }
+                sm_ops::pop(cb_wu, 16);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_l1_acc(0);
+                pack_tile<true>(0, cb_d, c);
+                tile_regs_release();
+#else
                 smdn_c::matmul_wu<IT, 16u>(0, c, false);
                 smdn_c::matmul_wu<IT, 16u>(16, c, true);
                 smdn_c::matmul_wu<IT, 8u>(32, c, true);
+#endif
             }
+#endif
             cb_push_back(cb_d, ncols);
             sm_ops::pop(cb_xs, IT);
             smdn_c::accum_ds(ncols, has_strata);
@@ -2105,33 +2523,59 @@ void kernel_main() {
             cb_wait_front(cb_xs, IT);
             cb_reserve_back(cb_d, ncols);
             for (uint32_t c = 0; c < ncols; ++c) {
+#ifdef STRATA_CODE_DUAL_NOC
+                const uint32_t code_cb = (c & 1u) ? cb_code2 : cb_code;
+#else
+                constexpr uint32_t code_cb = cb_code;
+#endif
                 const uint32_t gc = col_in_bank + c;
                 if constexpr (FAST_UNPACK) {
                     if constexpr (COALESCE_32) {
-                        for (uint32_t q = 0; q < 2u * N_FULL32; q += 2u) {
-                            reconfig_data_format_srca(cb_code);
+                        uint32_t q = 0;
+#if defined(STRATA_COALESCE_64) && defined(STRATA_DST_FUSE_Q)
+                        for (; q + 3u < 2u * N_FULL32; q += 4u) {
+                            reconfig_data_format_srca(code_cb);
                             pack_reconfig_data_format(cb_wu);
-                            sm_ops::copy_init(cb_code);
+                            sm_ops::copy_init(code_cb);
+                            for (uint32_t jj = 0; jj < 4u; ++jj) {
+                                cb_wait_front(code_cb, 3);
+                                smdn_c::unpack_s2k_16_body_fast(code_cb);
+                                sm_ops::pop(code_cb, 3);
+                            }
+                            reconfig_data_format(cb_wu, cb_xs);
+                            pack_reconfig_data_format(cb_d);
+                            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                            smdn_c::matmul_wu_multi<IT>(q * 16u, 4u, c, q > 0u);
+                        }
+#endif
+                        for (; q < 2u * N_FULL32; q += 2u) {
+                            reconfig_data_format_srca(code_cb);
+                            pack_reconfig_data_format(cb_wu);
+                            sm_ops::copy_init(code_cb);
 
-                            cb_wait_front(cb_code, 3);
-                            smdn_c::unpack_s2k_16_body_fast();
-                            sm_ops::pop(cb_code, 3);
+                            cb_wait_front(code_cb, 3);
+                            smdn_c::unpack_s2k_16_body_fast(code_cb);
+                            sm_ops::pop(code_cb, 3);
 
-                            cb_wait_front(cb_code, 3);
-                            smdn_c::unpack_s2k_16_body_fast();
-                            sm_ops::pop(cb_code, 3);
+                            cb_wait_front(code_cb, 3);
+                            smdn_c::unpack_s2k_16_body_fast(code_cb);
+                            sm_ops::pop(code_cb, 3);
 
                             reconfig_data_format(cb_wu, cb_xs);
                             pack_reconfig_data_format(cb_d);
                             sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+#if defined(STRATA_DST_FUSE_Q)
+                            smdn_c::matmul_wu_multi<IT>(q * 16u, 2u, c, q > 0u);
+#else
                             smdn_c::matmul_wu<IT, 16u>(q * 16u, c, q > 0u);
                             smdn_c::matmul_wu<IT, 16u>((q + 1u) * 16u, c, true);
+#endif
                         }
                         if constexpr (HAS_HALF16) {
                             const uint32_t q = 2u * N_FULL32;
-                            cb_wait_front(cb_code, 3);
-                            smdn_c::unpack_s2k_16_fast();
-                            sm_ops::pop(cb_code, 3);
+                            cb_wait_front(code_cb, 3);
+                            smdn_c::unpack_s2k_16_fast(code_cb);
+                            sm_ops::pop(code_cb, 3);
 
                             reconfig_data_format(cb_wu, cb_xs);
                             pack_reconfig_data_format(cb_d);
@@ -2140,9 +2584,9 @@ void kernel_main() {
                         }
                     } else {
                         for (uint32_t q = 0; q < N_FULL16; ++q) {
-                            cb_wait_front(cb_code, 3);
-                            smdn_c::unpack_s2k_16_fast();
-                            sm_ops::pop(cb_code, 3);
+                            cb_wait_front(code_cb, 3);
+                            smdn_c::unpack_s2k_16_fast(code_cb);
+                            sm_ops::pop(code_cb, 3);
 
                             reconfig_data_format(cb_wu, cb_xs);
                             pack_reconfig_data_format(cb_d);
@@ -2151,26 +2595,26 @@ void kernel_main() {
                         }
                     }
                     if constexpr (REM16 == 4u) {
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         switch (gc & 3u) {
-                            case 0u: smdn_c::unpack_s2k_4_fast<0>(); break;
-                            case 1u: smdn_c::unpack_s2k_4_fast<4>(); break;
-                            case 2u: smdn_c::unpack_s2k_4_fast<8>(); break;
-                            default: smdn_c::unpack_s2k_4_fast<12>(); break;
+                            case 0u: smdn_c::unpack_s2k_4_fast<0>(code_cb); break;
+                            case 1u: smdn_c::unpack_s2k_4_fast<4>(code_cb); break;
+                            case 2u: smdn_c::unpack_s2k_4_fast<8>(code_cb); break;
+                            default: smdn_c::unpack_s2k_4_fast<12>(code_cb); break;
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
                         smdn_c::matmul_wu<IT, 4u>(N_FULL16 * 16u, c, N_FULL16 != 0u);
                     } else if constexpr (REM16 == 8u) {
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         if ((gc & 1u) == 0u) {
-                            smdn_c::unpack_s2k_8_fast<0>();
+                            smdn_c::unpack_s2k_8_fast<0>(code_cb);
                         } else {
-                            smdn_c::unpack_s2k_8_fast<8>();
+                            smdn_c::unpack_s2k_8_fast<8>(code_cb);
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2178,9 +2622,9 @@ void kernel_main() {
                     }
                 } else {
                     for (uint32_t q = 0; q < N_FULL16; ++q) {
-                        cb_wait_front(cb_code, 3);
-                        smdn_c::unpack_s2k_16();
-                        sm_ops::pop(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
+                        smdn_c::unpack_s2k_16(code_cb);
+                        sm_ops::pop(code_cb, 3);
 
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
@@ -2199,14 +2643,14 @@ void kernel_main() {
                         sm_ops::pop(cb_wu, 16);
                     }
                     if constexpr (REM16 == 4u) {
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         switch (gc & 3u) {
-                            case 0u: smdn_c::unpack_s2k_4<0>(); break;
-                            case 1u: smdn_c::unpack_s2k_4<4>(); break;
-                            case 2u: smdn_c::unpack_s2k_4<8>(); break;
-                            default: smdn_c::unpack_s2k_4<12>(); break;
+                            case 0u: smdn_c::unpack_s2k_4<0>(code_cb); break;
+                            case 1u: smdn_c::unpack_s2k_4<4>(code_cb); break;
+                            case 2u: smdn_c::unpack_s2k_4<8>(code_cb); break;
+                            default: smdn_c::unpack_s2k_4<12>(code_cb); break;
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2223,13 +2667,13 @@ void kernel_main() {
                         tile_regs_release();
                         sm_ops::pop(cb_wu, 16);
                     } else if constexpr (REM16 == 8u) {
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         if ((gc & 1u) == 0u) {
-                            smdn_c::unpack_s2k_8<0>();
+                            smdn_c::unpack_s2k_8<0>(code_cb);
                         } else {
-                            smdn_c::unpack_s2k_8<8>();
+                            smdn_c::unpack_s2k_8<8>(code_cb);
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2259,35 +2703,69 @@ void kernel_main() {
             cb_wait_front(cb_xs, IT);
             cb_reserve_back(cb_d, ncols);
             for (uint32_t c = 0; c < ncols; ++c) {
+#ifdef STRATA_CODE_DUAL_NOC
+                const uint32_t code_cb = (c & 1u) ? cb_code2 : cb_code;
+#else
+                constexpr uint32_t code_cb = cb_code;
+#endif
                 const uint32_t gc = col_in_bank + c;
                 bool first_q = true;
                 if constexpr (FAST_UNPACK) {
-                    for (uint32_t h = 0; h < N_FULL32; ++h) {
-                        cb_wait_front(cb_code, 3);
-                        if constexpr (COALESCE_32) {
-                            reconfig_data_format_srca(cb_code);
+                    uint32_t h = 0;
+#if defined(STRATA_COALESCE_64) && defined(STRATA_DST_FUSE_Q)
+                    if constexpr (COALESCE_32) {
+                        for (; h + 1u < N_FULL32; h += 2u) {
+                            reconfig_data_format_srca(code_cb);
                             pack_reconfig_data_format(cb_wu);
-                            sm_ops::copy_init(cb_code);
-                            smdn_c::unpack_s3k_16_body_fast<0>(1);
-                            smdn_c::unpack_s3k_16_body_fast<16>(2);
-                            sm_ops::pop(cb_code, 3);
+                            sm_ops::copy_init(code_cb);
+                            cb_wait_front(code_cb, 3);
+                            smdn_c::unpack_s3k_16_body_fast<0>(1, code_cb);
+                            smdn_c::unpack_s3k_16_body_fast<16>(2, code_cb);
+                            sm_ops::pop(code_cb, 3);
+                            cb_wait_front(code_cb, 3);
+                            smdn_c::unpack_s3k_16_body_fast<0>(1, code_cb);
+                            smdn_c::unpack_s3k_16_body_fast<16>(2, code_cb);
+                            sm_ops::pop(code_cb, 3);
 
                             reconfig_data_format(cb_wu, cb_xs);
                             pack_reconfig_data_format(cb_d);
                             sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+                            smdn_c::matmul_wu_multi<IT>((2u * h) * 16u, 4u, c, !first_q);
+                            first_q = false;
+                        }
+                    }
+#endif
+                    for (; h < N_FULL32; ++h) {
+                        cb_wait_front(code_cb, 3);
+                        if constexpr (COALESCE_32) {
+                            reconfig_data_format_srca(code_cb);
+                            pack_reconfig_data_format(cb_wu);
+                            sm_ops::copy_init(code_cb);
+                            smdn_c::unpack_s3k_16_body_fast<0>(1, code_cb);
+                            smdn_c::unpack_s3k_16_body_fast<16>(2, code_cb);
+                            sm_ops::pop(code_cb, 3);
+
+                            reconfig_data_format(cb_wu, cb_xs);
+                            pack_reconfig_data_format(cb_d);
+                            sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
+#if defined(STRATA_DST_FUSE_Q)
+                            smdn_c::matmul_wu_multi<IT>((2u * h) * 16u, 2u, c, !first_q);
+                            first_q = false;
+#else
                             smdn_c::matmul_wu<IT, 16u>((2u * h) * 16u, c, !first_q);
                             first_q = false;
                             smdn_c::matmul_wu<IT, 16u>((2u * h + 1u) * 16u, c, true);
+#endif
                         } else {
-                            smdn_c::unpack_s3k_16_fast<0>(1);
+                            smdn_c::unpack_s3k_16_fast<0>(1, code_cb);
                             reconfig_data_format(cb_wu, cb_xs);
                             pack_reconfig_data_format(cb_d);
                             sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
                             smdn_c::matmul_wu<IT, 16u>((2u * h) * 16u, c, !first_q);
                             first_q = false;
 
-                            smdn_c::unpack_s3k_16_fast<16>(2);
-                            sm_ops::pop(cb_code, 3);
+                            smdn_c::unpack_s3k_16_fast<16>(2, code_cb);
+                            sm_ops::pop(code_cb, 3);
                             reconfig_data_format(cb_wu, cb_xs);
                             pack_reconfig_data_format(cb_d);
                             sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2296,44 +2774,44 @@ void kernel_main() {
                     }
                     if constexpr (HAS_HALF16) {
                         const uint32_t q_odd = 2u * N_FULL32;
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         if ((gc & 1u) == 0u) {
-                            smdn_c::unpack_s3k_16_fast<0>(1);
+                            smdn_c::unpack_s3k_16_fast<0>(1, code_cb);
                         } else {
-                            smdn_c::unpack_s3k_16_fast<16>(1);
+                            smdn_c::unpack_s3k_16_fast<16>(1, code_cb);
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
                         smdn_c::matmul_wu<IT, 16u>(q_odd * 16u, c, !first_q);
                     }
                     if constexpr (REM16 == 4u) {
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         switch (gc & 7u) {
-                            case 0u: smdn_c::unpack_s3k_4_fast<0, 0>(); break;
-                            case 1u: smdn_c::unpack_s3k_4_fast<4, 4>(); break;
-                            case 2u: smdn_c::unpack_s3k_4_fast<8, 8>(); break;
-                            case 3u: smdn_c::unpack_s3k_4_fast<12, 12>(); break;
-                            case 4u: smdn_c::unpack_s3k_4_fast<0, 16>(); break;
-                            case 5u: smdn_c::unpack_s3k_4_fast<4, 20>(); break;
-                            case 6u: smdn_c::unpack_s3k_4_fast<8, 24>(); break;
-                            default: smdn_c::unpack_s3k_4_fast<12, 28>(); break;
+                            case 0u: smdn_c::unpack_s3k_4_fast<0, 0>(code_cb); break;
+                            case 1u: smdn_c::unpack_s3k_4_fast<4, 4>(code_cb); break;
+                            case 2u: smdn_c::unpack_s3k_4_fast<8, 8>(code_cb); break;
+                            case 3u: smdn_c::unpack_s3k_4_fast<12, 12>(code_cb); break;
+                            case 4u: smdn_c::unpack_s3k_4_fast<0, 16>(code_cb); break;
+                            case 5u: smdn_c::unpack_s3k_4_fast<4, 20>(code_cb); break;
+                            case 6u: smdn_c::unpack_s3k_4_fast<8, 24>(code_cb); break;
+                            default: smdn_c::unpack_s3k_4_fast<12, 28>(code_cb); break;
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
                         smdn_c::matmul_wu<IT, 4u>(N_FULL16 * 16u, c, N_FULL16 != 0u);
                     } else if constexpr (REM16 == 8u) {
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         switch (gc & 3u) {
-                            case 0u: smdn_c::unpack_s3k_8_fast<0, 0>(); break;
-                            case 1u: smdn_c::unpack_s3k_8_fast<8, 8>(); break;
-                            case 2u: smdn_c::unpack_s3k_8_fast<0, 16>(); break;
-                            default: smdn_c::unpack_s3k_8_fast<8, 24>(); break;
+                            case 0u: smdn_c::unpack_s3k_8_fast<0, 0>(code_cb); break;
+                            case 1u: smdn_c::unpack_s3k_8_fast<8, 8>(code_cb); break;
+                            case 2u: smdn_c::unpack_s3k_8_fast<0, 16>(code_cb); break;
+                            default: smdn_c::unpack_s3k_8_fast<8, 24>(code_cb); break;
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2341,8 +2819,8 @@ void kernel_main() {
                     }
                 } else {
                     for (uint32_t h = 0; h < N_FULL32; ++h) {
-                        cb_wait_front(cb_code, 3);
-                        smdn_c::unpack_s3k_16<0>(1);
+                        cb_wait_front(code_cb, 3);
+                        smdn_c::unpack_s3k_16<0>(1, code_cb);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2360,7 +2838,7 @@ void kernel_main() {
                         sm_ops::pop(cb_wu, 16);
                         first_q = false;
 
-                        smdn_c::unpack_s3k_16<16>(2);
+                        smdn_c::unpack_s3k_16<16>(2, code_cb);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2376,17 +2854,17 @@ void kernel_main() {
                         pack_reconfig_l1_acc(0);
                         tile_regs_release();
                         sm_ops::pop(cb_wu, 16);
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                     }
                     if constexpr (HAS_HALF16) {
                         const uint32_t q_odd = 2u * N_FULL32;
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         if ((gc & 1u) == 0u) {
-                            smdn_c::unpack_s3k_16<0>(1);
+                            smdn_c::unpack_s3k_16<0>(1, code_cb);
                         } else {
-                            smdn_c::unpack_s3k_16<16>(1);
+                            smdn_c::unpack_s3k_16<16>(1, code_cb);
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2404,18 +2882,18 @@ void kernel_main() {
                         sm_ops::pop(cb_wu, 16);
                     }
                     if constexpr (REM16 == 4u) {
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         switch (gc & 7u) {
-                            case 0u: smdn_c::unpack_s3k_4<0, 0>(); break;
-                            case 1u: smdn_c::unpack_s3k_4<4, 4>(); break;
-                            case 2u: smdn_c::unpack_s3k_4<8, 8>(); break;
-                            case 3u: smdn_c::unpack_s3k_4<12, 12>(); break;
-                            case 4u: smdn_c::unpack_s3k_4<0, 16>(); break;
-                            case 5u: smdn_c::unpack_s3k_4<4, 20>(); break;
-                            case 6u: smdn_c::unpack_s3k_4<8, 24>(); break;
-                            default: smdn_c::unpack_s3k_4<12, 28>(); break;
+                            case 0u: smdn_c::unpack_s3k_4<0, 0>(code_cb); break;
+                            case 1u: smdn_c::unpack_s3k_4<4, 4>(code_cb); break;
+                            case 2u: smdn_c::unpack_s3k_4<8, 8>(code_cb); break;
+                            case 3u: smdn_c::unpack_s3k_4<12, 12>(code_cb); break;
+                            case 4u: smdn_c::unpack_s3k_4<0, 16>(code_cb); break;
+                            case 5u: smdn_c::unpack_s3k_4<4, 20>(code_cb); break;
+                            case 6u: smdn_c::unpack_s3k_4<8, 24>(code_cb); break;
+                            default: smdn_c::unpack_s3k_4<12, 28>(code_cb); break;
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);
@@ -2432,14 +2910,14 @@ void kernel_main() {
                         tile_regs_release();
                         sm_ops::pop(cb_wu, 16);
                     } else if constexpr (REM16 == 8u) {
-                        cb_wait_front(cb_code, 3);
+                        cb_wait_front(code_cb, 3);
                         switch (gc & 3u) {
-                            case 0u: smdn_c::unpack_s3k_8<0, 0>(); break;
-                            case 1u: smdn_c::unpack_s3k_8<8, 8>(); break;
-                            case 2u: smdn_c::unpack_s3k_8<0, 16>(); break;
-                            default: smdn_c::unpack_s3k_8<8, 24>(); break;
+                            case 0u: smdn_c::unpack_s3k_8<0, 0>(code_cb); break;
+                            case 1u: smdn_c::unpack_s3k_8<8, 8>(code_cb); break;
+                            case 2u: smdn_c::unpack_s3k_8<0, 16>(code_cb); break;
+                            default: smdn_c::unpack_s3k_8<8, 24>(code_cb); break;
                         }
-                        sm_ops::pop(cb_code, 3);
+                        sm_ops::pop(code_cb, 3);
                         reconfig_data_format(cb_wu, cb_xs);
                         pack_reconfig_data_format(cb_d);
                         sm_ops::lofi_mm_init(cb_xs, cb_wu, 1, IT);

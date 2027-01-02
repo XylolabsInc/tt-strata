@@ -1077,14 +1077,16 @@ def gate_up(
                 cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _ in rs_work])
                 w4_pages = 2 * kw * nc  # 96
                 w2_pages = 2 * kw * nc  # 96
-                wu_pages = 32 if fast_mode & mckp_dispatch.COALESCE else 16
+                wu_pages = (64 if dn_c64 else 32) if fast_mode & mckp_dispatch.COALESCE else 16
                 cbs = [
                     _cb(cores, 0, ttnn.bfloat16, BF_TILE, kt),
                     _cb(cores, 1, ttnn.bfloat16, BF_TILE, kt),
                     _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w4_pages),
                     _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w2_pages),
                     _cb(cores, 4, ttnn.uint32, U32_TILE, 6),
-                    _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
+                    (_cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, wu_pages)
+                     if os.environ.get("STRATA_WU_BFP4") == "1"
+                     else _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages)),
                     _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
                     _cb(cores, 7, ttnn.float32, FP32_TILE, 2 * nc),
                     _cb(cores, 8, ttnn.float32, FP32_TILE, 2 * nc),
@@ -1168,9 +1170,15 @@ def gate_up(
                             config=ttnn.WriterConfigDescriptor(),
                         ),
                         ttnn.KernelDescriptor(
-                            kernel_source=mckp_dispatch.compute_source(
-                                _row_split_source(_source("strata_moe_gu.cpp", "STRATA_GU_COMPUTE"), codec_mask),
-                                fast_mode,
+                            kernel_source=_prepend_defines(
+                                mckp_dispatch.compute_source(
+                                    _row_split_source(_source("strata_moe_gu.cpp", "STRATA_GU_COMPUTE"), codec_mask),
+                                    fast_mode,
+                                ),
+                                tuple(
+                                    f"{d} 1" for d in ("STRATA_DST_FUSE_Q", "STRATA_S3K_V3")
+                                    if os.environ.get(d) == "1"
+                                ),
                             ),
                             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                             core_ranges=cores,
@@ -1258,11 +1266,51 @@ def gate_up(
     if native:
         reads = 2 if P.get("glimmer_gu_pair") else 1
         defs = ("STRATA_GLIM_NATIVE 1", f"STRATA_GLIM_GU_READS {reads}")
+        gu_pair_noc = stream and os.environ.get("STRATA_GLIM_GU_PAIR_NOC") == "1"
+        gu_dual_noc = gu_pair_noc or (stream and os.environ.get("STRATA_GLIM_GU_DUAL_NOC") == "1")
         if stream:
             defs += ("STRATA_GLIM_GU_STREAM 1",)
             key = (*key, "glimmer_native", reads, "stream", workers)
+            if gu_pair_noc:
+                defs += ("STRATA_GLIM_GU_DUAL_NOC 1", "STRATA_GLIM_GU_PAIR_NOC 1")
+                key = (*key, "gu_pair_noc")
+                path_in_use("STRATA_GLIM_GU_PAIR_NOC")
+            elif gu_dual_noc:
+                defs += ("STRATA_GLIM_GU_DUAL_NOC 1",)
+                key = (*key, "gu_dual_noc")
+                path_in_use("STRATA_GLIM_GU_DUAL_NOC")
         else:
             key = (*key, "glimmer_native", reads)
+        if os.environ.get("STRATA_GLIM_TRID") == "1":
+            defs += ("STRATA_GLIM_TRID 1",)
+            key = (*key, "glim_trid")
+            path_in_use("STRATA_GLIM_TRID")
+    if os.environ.get("STRATA_DST_FUSE_Q") == "1":
+        defs += ("STRATA_DST_FUSE_Q 1",)
+        key = (*key, "dst_fuse_q")
+        path_in_use("STRATA_DST_FUSE_Q")
+    if os.environ.get("STRATA_S3K_V3") == "1":
+        defs += ("STRATA_S3K_V3 1",)
+        key = (*key, "s3k_v3")
+        path_in_use("STRATA_S3K_V3")
+    wu_bfp4 = (not native) and os.environ.get("STRATA_WU_BFP4") == "1"
+    gu_c64 = wu_bfp4 and os.environ.get("STRATA_DST_FUSE_Q") == "1" and os.environ.get("STRATA_COALESCE_64") == "1"
+    if wu_bfp4:
+        key = (*key, "wu_bfp4")
+        path_in_use("STRATA_WU_BFP4")
+    if gu_c64:
+        defs += ("STRATA_COALESCE_64 1",)
+        key = (*key, "c64")
+        path_in_use("STRATA_COALESCE_64")
+    gu_code_dual_noc = (not native) and (kt != 24) and os.environ.get("STRATA_CODE_DUAL_NOC") == "1"
+    gu_code_trid = (not native) and (kt != 24) and (gu_code_dual_noc or os.environ.get("STRATA_CODE_TRID") == "1")
+    if gu_code_trid:
+        key = (*key, "code_trid")
+        path_in_use("STRATA_CODE_TRID")
+    if gu_code_dual_noc:
+        defs += ("STRATA_CODE_DUAL_NOC 1", f"STRATA_WRITER_GT {gt}")
+        key = (*key, "code_dual_noc")
+        path_in_use("STRATA_CODE_DUAL_NOC")
 
     def set_runtime_args(rd, wr):
         gu_addr = P["gu"].buffer_address()
@@ -1284,15 +1332,16 @@ def gate_up(
             cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _, _ in work])
             w4_pages = 2 * kw * nc  # 96
             w2_pages = 2 * kw * nc  # 96
-            wu_pages = 48 if gu48 else (32 if fast_mode & mckp_dispatch.COALESCE else 16)
+            wu_pages = 48 if gu48 else ((64 if gu_c64 else 32) if fast_mode & mckp_dispatch.COALESCE else 16)
             cbs = [
                 _cb(cores, 0, ttnn.bfloat16, BF_TILE, 1 if native else kt),
                 _cb(cores, 1, ttnn.bfloat16, BF_TILE, 128 if stream else kt),
                 _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w4_pages),
                 _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w2_pages),
-                _cb(cores, 4, ttnn.uint32, U32_TILE, 12 if pair else 6),
+                _cb(cores, 4, ttnn.uint32, U32_TILE, (24 if pair else 12) if gu_code_trid else (12 if pair else 6)),
                 _cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, 128 if stream else 64) if native else
-                _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
+                (_cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, wu_pages) if wu_bfp4 else
+                 _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages)),
                 _cb(cores, 6, ttnn.bfloat16, BF_TILE, np_cnt * nc),
                 _cb(cores, 7, ttnn.float32, FP32_TILE, 2 * nc),
                 _cb(cores, 8, ttnn.float32, FP32_TILE, 2 * nc),
@@ -1303,6 +1352,8 @@ def gate_up(
                 _cb(cores, 13, ttnn.bfloat4_b, BFP4_TB, w4_pages),
                 _cb(cores, 14, ttnn.bfloat4_b, BFP2_TB, w2_pages),
                 _cb(cores, 16, ttnn.bfloat16, BF_TILE, 12),
+                *([_cb(cores, 19, ttnn.bfloat4_b, BFP4_TB, 128)] if (native and gu_dual_noc) else []),
+                *([_cb(cores, 20, ttnn.uint32, U32_TILE, 24 if pair else 12)] if gu_code_dual_noc else []),
             ]
             ct_r = [kt, kw, nc, k, exp_cpb, banks, pairs, int(ids32), w2_pages, gu_ps, gt, schedule]
             for t in (x_rot, ids, w, P["gu_meta"]):
@@ -1319,6 +1370,7 @@ def gate_up(
                 kernels=[
                     ttnn.KernelDescriptor(
                         kernel_source=("#define STRATA_PAIR_GU 1\n" if pair else "")
+                                      + ("#define STRATA_CODE_TRID 1\n" if gu_code_trid else "")
                                       + gu_source("STRATA_GU_READER"),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
@@ -1328,7 +1380,9 @@ def gate_up(
                         config=ttnn.WriterConfigDescriptor() if stream else ttnn.ReaderConfigDescriptor(),
                     ),
                     ttnn.KernelDescriptor(
-                        kernel_source=gu_source("STRATA_GU_WRITER"),
+                        kernel_source=(("#define STRATA_PAIR_GU 1\n" if pair else "")
+                                       + ("#define STRATA_CODE_TRID 1\n" if gu_code_dual_noc else "")
+                                       + gu_source("STRATA_GU_WRITER")),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=cores,
                         compile_time_args=ct_w,
@@ -1817,6 +1871,34 @@ def down(
         key = (*key, "nemo_prefetch")
     if fast_unpack:
         key = (*key, "nemo_unpack")
+    dn_wu_bfp4 = (not native) and os.environ.get("STRATA_WU_BFP4") == "1"
+    dn_s3k_v3 = os.environ.get("STRATA_S3K_V3") == "1"
+    dn_code_dual_noc = (not native) and (not dual) and os.environ.get("STRATA_CODE_DUAL_NOC") == "1"
+    dn_code_trid = (not native) and (dn_code_dual_noc or os.environ.get("STRATA_CODE_TRID") == "1")
+    dn_dst_fuse_q = os.environ.get("STRATA_DST_FUSE_Q") == "1"
+    dn_c64 = dn_wu_bfp4 and dn_dst_fuse_q and os.environ.get("STRATA_COALESCE_64") == "1"
+    if dn_c64:
+        key = (*key, "c64")
+        path_in_use("STRATA_COALESCE_64")
+    dn_glim_dual_noc = bool(native and dual and os.environ.get("STRATA_GLIM_DN_DUAL_NOC") == "1")
+    if dn_glim_dual_noc:
+        key = (*key, "glim_dn_dual_noc")
+        path_in_use("STRATA_GLIM_DN_DUAL_NOC")
+    if dn_wu_bfp4:
+        key = (*key, "wu_bfp4")
+        path_in_use("STRATA_WU_BFP4")
+    if dn_s3k_v3:
+        key = (*key, "s3k_v3")
+        path_in_use("STRATA_S3K_V3")
+    if dn_code_trid:
+        key = (*key, "code_trid")
+        path_in_use("STRATA_CODE_TRID")
+    if dn_code_dual_noc:
+        key = (*key, "code_dual_noc")
+        path_in_use("STRATA_CODE_DUAL_NOC")
+    if dn_dst_fuse_q:
+        key = (*key, "dst_fuse_q")
+        path_in_use("STRATA_DST_FUSE_Q")
 
     def build_program(fast_mode):
         cache_key = (*key, ("fast_mckp", fast_mode)) if fast_mode else key
@@ -1842,9 +1924,10 @@ def down(
                 _cb(cores, 1, ttnn.bfloat16, BF_TILE, it * depth),
                 _cb(cores, 2, ttnn.bfloat4_b, BFP4_TB, w_pages),
                 _cb(cores, 3, ttnn.bfloat4_b, BFP2_TB, w_pages),
-                _cb(cores, 4, ttnn.uint32, U32_TILE, 12 if pair_codes else 6 * depth),
+                _cb(cores, 4, ttnn.uint32, U32_TILE, (24 if pair_codes else 12) if dn_code_trid else (12 if pair_codes else 6 * depth)),
                 _cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, 4 * 48 if dual else 64) if native else
-                _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages),
+                (_cb(cores, 5, ttnn.bfloat4_b, BFP4_TB, wu_pages) if dn_wu_bfp4 else
+                 _cb(cores, 5, ttnn.bfloat8_b, BFP8_TB, wu_pages)),
                 _cb(cores, 6, ttnn.bfloat16, BF_TILE, nc_lcm * depth),
                 _cb(cores, 7, ttnn.float32, FP32_TILE, nc_lcm),
                 _cb(cores, 8, ttnn.float32, FP32_TILE, plan_nc_max),
@@ -1859,6 +1942,10 @@ def down(
             ]
             if use_split:
                 cbs.append(_cb(cores, 18, ttnn.float32, FP32_TILE, (max_splits - 1) * plan_nc_max))
+            if dn_glim_dual_noc:
+                cbs.append(_cb(cores, 19, ttnn.bfloat4_b, BFP4_TB, 4 * 48))
+            if dn_code_dual_noc:
+                cbs.append(_cb(cores, 20, ttnn.uint32, U32_TILE, 24 if pair_codes else 12))
             ct_r = [k, it, kw, plan_nc_max, banks, int(ids32), w_pages, nc_lcm * depth, stage_bytes, gt]
             for t in (h_rot, ids, P["dn_meta"]):
                 ct_r.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
@@ -1928,6 +2015,7 @@ def down(
                         gcol0,
                         ncols,
                         vc,
+                        *([bank_cols[b][1]] if dn_code_dual_noc else []),
                     ]
                     cp[c.x][c.y] = [coff]
 
@@ -1954,8 +2042,20 @@ def down(
             if prefetch:
                 split_defs += ("STRATA_DN_PREFETCH 1",)
 
+            if dn_code_dual_noc:
+                split_defs += ("STRATA_CODE_DUAL_NOC 1",)
+            if dn_dst_fuse_q:
+                split_defs += ("STRATA_DST_FUSE_Q 1",)
+            if dn_c64:
+                split_defs += ("STRATA_COALESCE_64 1",)
+            if dn_glim_dual_noc:
+                split_defs += ("STRATA_GLIM_DN_DUAL_NOC 1",)
             reader_defs = (*split_defs, "STRATA_PAIR_DN_CODES 1") if pair_codes else split_defs
-            writer_defs = split_defs
+            if dn_code_trid:
+                reader_defs += ("STRATA_CODE_TRID 1",)
+            writer_defs = (*split_defs, "STRATA_PAIR_DN_CODES 1") if (dn_code_dual_noc and pair_codes) else split_defs
+            if dn_code_dual_noc:
+                writer_defs += ("STRATA_CODE_TRID 1",)
             if packed:
                 reader_defs += _DN_READ_BACKS
                 writer_defs += (*_DN_READ_BACKS, "STRATA_GLIM_DOWN_PACK 1")
@@ -1988,7 +2088,7 @@ def down(
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=mckp_dispatch.compute_source(
-                            dn_source("STRATA_DN_COMPUTE", split_defs),
+                            dn_source("STRATA_DN_COMPUTE", split_defs + (("STRATA_S3K_V3 1",) if dn_s3k_v3 else ())),
                             fast_mode,
                         ),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
@@ -2060,6 +2160,7 @@ def down(
                         gcol0,
                         ncols,
                         vc,
+                        *([bank_cols[b][1]] if dn_code_dual_noc else []),
                     ]
                     cp[c.x][c.y] = [coff]
         return prog
@@ -2587,6 +2688,14 @@ def _gather_partials(y, mc, *, can_pack=True, force_pack: bool = False, num_link
         packed = fa.pack_decode_row(y)
         ttnn.deallocate(y)
         y = packed
+    if os.environ.get("STRATA_FABRIC_AG") == "1":
+        from tt_strata.kernels import bh_fabric_reduce4 as fab
+        dev_y = y.device() if hasattr(y, "device") else None
+        n_dev = dev_y.get_num_devices() if (dev_y is not None and hasattr(dev_y, "get_num_devices")) else 1
+        if fab.can_fabric_allgather(y, n_dev):
+            gathered = fab.fabric_allgather4_packed(y, memory_config=mc)
+            ttnn.deallocate(y)
+            return gathered, packed_width
     gathered = ccl.all_gather(y, dim=3, **_ccl_kw(mc, num_links=num_links))
     ttnn.deallocate(y)
     return gathered, packed_width
@@ -2608,6 +2717,12 @@ def reduce_sum_mesh(y_part, chips: int, *, memory_config=None, pack_row: bool = 
     if chips <= 1:
         return y_part if y_part.memory_config() == mc else ttnn.to_memory_config(y_part, mc)
     if ccl_mode == "ag_r4" and chips == 4 and R == 1:
+        if os.environ.get("STRATA_FABRIC_REDUCE4") == "1":
+            from tt_strata.kernels import bh_fabric_reduce4 as fab
+            if fab.can_fabric_allreduce_row(y_part, chips):
+                y_sum = fab.fabric_allreduce_row(y_part, memory_config=mc)
+                ttnn.deallocate(y_part)
+                return y_sum
         from tt_strata.kernels import bh_fast_aux as fa
         ag_mc = ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG
         H = int(y_part.shape[-1])
@@ -2663,6 +2778,12 @@ def reduce_add_mesh(y_part, x_res, chips: int, *, memory_config=None):
         ttnn.deallocate(y_part)
         return out
     if ccl_mode == "ag_r4" and chips == 4 and R == 1:
+        if os.environ.get("STRATA_FABRIC_REDUCE4") == "1":
+            from tt_strata.kernels import bh_fabric_reduce4 as fab
+            if fab.can_fabric_allreduce_row(y_part, chips, x_res=x_res):
+                out = fab.fabric_allreduce_row(y_part, x_res=x_res, memory_config=mc)
+                ttnn.deallocate(y_part)
+                return out
         from tt_strata.kernels import bh_fast_aux as fa
         ag_mc = ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG
         H = int(y_part.shape[-1])
@@ -2684,6 +2805,12 @@ def all_gather_mesh(y_part, chips: int, *, memory_config=None):
     mc = memory_config or (ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG)
     if chips <= 1:
         return y_part
+    if chips == 4 and os.environ.get("STRATA_FABRIC_AG") == "1":
+        from tt_strata.kernels import bh_fabric_reduce4 as fab
+        if fab.can_fabric_allgather(y_part, chips):
+            y_all = fab.fabric_allgather4_packed(y_part, memory_config=mc)
+            ttnn.deallocate(y_part)
+            return y_all
     y_all = ccl.all_gather(y_part, dim=3, **_ccl_kw(mc))
     ttnn.deallocate(y_part)
     return y_all
@@ -2699,6 +2826,12 @@ def gather_packed_for_mhc(y_part, chips: int, *, already_packed: bool = False):
         y_part = packed
     if chips <= 1:
         return y_part
+    if chips == 4 and os.environ.get("STRATA_FABRIC_AG") == "1":
+        from tt_strata.kernels import bh_fabric_reduce4 as fab
+        if fab.can_fabric_allgather(y_part, chips):
+            y_all = fab.fabric_allgather4_packed(y_part, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(y_part)
+            return y_all
     y_all = ccl.all_gather(y_part, dim=3, **_ccl_kw(ttnn.L1_MEMORY_CONFIG))
     ttnn.deallocate(y_part)
     return y_all
@@ -2710,6 +2843,21 @@ def reduce_add_rmsnorm_mesh(y_part, x_res, w_norm, eps: float, chips: int, *, co
     ccl_l1 = (os.environ.get("STRATA_CCL_L1", "0") == "1")
     mc = memory_config or (ttnn.L1_MEMORY_CONFIG if ccl_l1 else ttnn.DRAM_MEMORY_CONFIG)
     from tt_strata.kernels import bh_fast_aux as fa
+    if (
+        chips == 4
+        and os.environ.get("STRATA_FABRIC_RAR") == "1"
+        and mc == ttnn.L1_MEMORY_CONFIG
+        and x_res.memory_config() == ttnn.L1_MEMORY_CONFIG
+        and _packable_row(y_part, force_pack=True)
+    ):
+        from tt_strata.kernels import bh_fabric_reduce4 as fab
+        packed = fa.pack_decode_row(y_part)
+        ttnn.deallocate(y_part)
+        nc_env = os.environ.get("STRATA_RAR_CORES", "").strip()
+        nc_arg = int(cores) if cores is not None else (int(nc_env) if nc_env else None)
+        x_new, h_norm = fab.fabric_reduce_add_rmsnorm_v2(packed, x_res, w_norm, eps, cores=nc_arg, memory_config=mc)
+        ttnn.deallocate(packed)
+        return x_new, h_norm
     if chips == 4 and os.environ.get("STRATA_RAR_V2", "0") == "1":
         y_all, packed_width = _gather_partials(y_part, mc, can_pack=x_res.memory_config() == ttnn.L1_MEMORY_CONFIG)
         nc_env = os.environ.get("STRATA_RAR_CORES", "").strip()

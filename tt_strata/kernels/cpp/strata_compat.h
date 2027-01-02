@@ -52,4 +52,8 @@ ALWI void lofi_mm(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t
     matmul_block(in0, in1, i0, i1, 0, 0, ct, 1, kt);
 }
 
+ALWI void lofi_mm_dst(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst, uint32_t ct, uint32_t kt) {
+    matmul_block(in0, in1, i0, i1, dst, 0, ct, 1, kt);
+}
+
 }  // namespace sm_ops
