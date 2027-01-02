@@ -109,7 +109,7 @@ def fabric_reduce4_post_pre_rmsnorm_tiles(
     cbs = [
         *[_cb(crs, cb, ttnn.bfloat16, BF_TILE, pages) for cb, pages in (
             (0, 2), (1, 2), (2, 1), (3, 1), (4, 1), (5, 1),
-            (6, 1), (7, 1), (16, 1), (17, 1), (18, 16),
+            (6, 1), (7, 1), (16, 1), (17, 1), (18, 32),
         )],
         *[_cb(crs, cb, ttnn.float32, FP32_TILE, 1) for cb in (8, 9, 10, 11, 12, 13, 14)],
         _cb(crs, 15, ttnn.uint8, mail_bytes, 1),

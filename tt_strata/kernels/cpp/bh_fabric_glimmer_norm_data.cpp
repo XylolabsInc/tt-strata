@@ -12,7 +12,7 @@
 constexpr uint32_t kt = get_compile_time_arg_val(0);
 constexpr uint32_t np = get_compile_time_arg_val(1);
 constexpr uint32_t tile_bytes = 2048u, face_bytes = 512u, face_row_bytes = 32u;
-constexpr uint32_t fp32_tile_bytes = 4096u, mail_slot_bytes = 64u, stg_tiles = 16u;
+constexpr uint32_t fp32_tile_bytes = 4096u, mail_slot_bytes = 64u, stg_tiles = 32u;
 constexpr uint32_t cb_y01 = 0u, cb_y23 = 1u, cb_res = 2u, cb_post = 3u, cb_pre = 4u, cb_one = 5u;
 constexpr uint32_t cb_ssq_post = 11u, cb_all_post = 12u, cb_ssq_next = 13u, cb_all_next = 14u, cb_mail = 15u;
 constexpr uint32_t cb_out_x = 16u, cb_out_h = 17u, cb_staging = 18u;
